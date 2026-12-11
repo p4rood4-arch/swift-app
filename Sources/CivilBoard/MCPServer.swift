@@ -941,7 +941,7 @@ enum MCPTools {
                               "text": prop("string", "Substring of the line to point at"),
                               "label": prop("string", "Optional explanation label for this step"),
                               "seconds": prop("number", "Seconds on this step, default 5")
-                          ], "required": ["text"]]]
+                          ], "required": ["text"]]],
                 "pace": prop("number", "Speech pace multiplier, default 0.55 (smaller = slower)"),
                 "start_delay_ms": prop("number", "Delay before first step ms, default 600")
              ], required: ["steps"])],
