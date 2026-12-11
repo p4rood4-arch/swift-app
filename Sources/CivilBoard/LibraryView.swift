@@ -95,7 +95,6 @@ struct LibraryView: View {
     @State private var showTemplates = false
     @State private var targetedFolderID: UUID?
     @ObservedObject private var museWindow = ClaudeWindowState.shared
-    @State private var museDragStart: [Double]? = nil
     
     private let columns = [GridItem(.adaptive(minimum: 140, maximum: 140), spacing: 24)]
     
@@ -145,6 +144,10 @@ struct LibraryView: View {
             }
         }
         .onChange(of: library.lastErrorMessage) { if let error = library.lastErrorMessage { message = error; library.lastErrorMessage = nil } }
+        // execute_action: نقر أزرار المكتبة وفتح شاشاتها عن بُعد (MCPToolsExtra7).
+        .onReceive(NotificationCenter.default.publisher(for: .civilBoardUIControl)) { note in
+            handleUIControl(note.userInfo ?? [:])
+        }
     }
     
     @ViewBuilder
@@ -185,32 +188,43 @@ struct LibraryView: View {
             GeometryReader { geometry in
                 let W = geometry.size.width, H = geometry.size.height
                 let disp = museWindow.clampedCurrent(width: W, height: H)
+                let panelW = W * CGFloat(disp.w), panelH = H * CGFloat(disp.h)
+                let mx = Double(8 / max(W, 1)), my = Double(8 / max(H, 1))
+                // السحب الحي داخل اللوحة (offset/scaleEffect)؛ هنا تثبيت واحد في النهاية فقط.
                 MuseChatPanelView(onClose: { withAnimation { museWindow.isVisible = false } },
-                    onMove: { t in
-                        if museDragStart == nil { museDragStart = [disp.x, disp.y, disp.w, disp.h] }
-                        let st = museDragStart ?? [disp.x, disp.y, disp.w, disp.h]
-                        museWindow.apply(x: st[0] + Double(t.width / max(W, 1)),
-                                         y: st[1] + Double(t.height / max(H, 1)),
-                                         w: st[2], h: st[3], width: W, height: H)
-                    }, onMoveEnded: { museDragStart = nil; museWindow.clamp(width: W, height: H) },
-                    onResize: { t, leading in
-                        if museDragStart == nil { museDragStart = [disp.x, disp.y, disp.w, disp.h] }
-                        let st = museDragStart ?? [disp.x, disp.y, disp.w, disp.h]
+                    onDragEnded: { delta in
+                        let maxH = max(1 - my - disp.y, 0.18)
+                        let newH = min(max(disp.h + Double(delta / max(H, 1)), 0.18), maxH)
+                        museWindow.apply(x: disp.x, y: disp.y, w: disp.w, h: newH, width: W, height: H)
+                    }, onSnapToHalf: {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                            museWindow.reset(width: W, height: H)
+                        }
+                    }, onMoveEnded: { t in
+                        museWindow.apply(x: disp.x + Double(t.width / max(W, 1)),
+                                         y: disp.y + Double(t.height / max(H, 1)),
+                                         w: disp.w, h: disp.h, width: W, height: H)
+                    }, onResizeEnded: { t, leading in
                         let dw = Double(t.width / max(W, 1)) * (leading ? -1 : 1)
-                        let newW = min(max(st[2] + dw, 0.24), 1 - (leading ? 0 : st[0]))
-                        let newX = leading ? min(max(st[0] + st[2] - newW, 0), 1 - newW) : st[0]
-                        museWindow.apply(x: newX, y: st[1], w: newW,
-                                         h: st[3] + Double(t.height / max(H, 1)), width: W, height: H)
-                    }, onResizeEnded: { museDragStart = nil; museWindow.clamp(width: W, height: H) },
+                        let newW = min(max(disp.w + dw, 0.24), leading ? disp.x + disp.w - mx : 1 - mx - disp.x)
+                        let newX = leading ? min(max(disp.x + disp.w - newW, mx), 1 - mx - newW) : disp.x
+                        museWindow.apply(x: newX, y: disp.y, w: newW,
+                                         h: disp.h + Double(t.height / max(H, 1)), width: W, height: H)
+                    },
                     isMinimized: museWindow.minimized,
                     onToggleMinimize: {
                         museWindow.screenSize = geometry.size
                         museWindow.toggleMinimize(animated: true)
-                    })
-                .frame(width: W * CGFloat(disp.w), height: H * CGFloat(disp.h))
+                    },
+                    dragLimits: .onScreen(panelSize: CGSize(width: panelW, height: panelH),
+                                          left: W * CGFloat(disp.x), top: H * CGFloat(disp.y),
+                                          screen: geometry.size))
+                .frame(width: panelW, height: panelH)
                 .position(x: W * CGFloat(disp.x + disp.w / 2), y: H * CGFloat(disp.y + disp.h / 2))
                 .onAppear { museWindow.screenSize = geometry.size; museWindow.validate(width: W, height: H) }
             }
+            // إحداثيات فيزيائية دائماً كما في المحرر؛ اللوحة تعيد RTL داخلياً.
+            .environment(\.layoutDirection, .leftToRight)
         }
     }
 
@@ -541,6 +555,82 @@ struct LibrarySearchView: View {
                 hits = indexer.search(session: session, query: current, limit: 30)
             }
             isSearching = false
+        }
+    }
+}
+
+// MARK: - execute_action UI handler (MCPToolsExtra7)
+extension LibraryView {
+
+    func handleUIControl(_ info: [AnyHashable: Any]) {
+        let kind = info["kind"] as? String ?? ""
+        let value = info["value"] as? String ?? ""
+        switch kind {
+        case "library":
+            tapLibraryItem(value)
+        case "screen":
+            switch value {
+            case "library":
+                showSearch = false; showTemplates = false
+                withAnimation { showTrash = false }
+            case "trash":
+                showSearch = false; showTemplates = false
+                withAnimation { showTrash = true }
+            case "templates":
+                showSearch = false
+                withAnimation { showTrash = false }
+                presentLibrarySheet { showTemplates = true }
+            case "search":
+                showTemplates = false
+                presentLibrarySheet { showSearch = true }
+            case "import":
+                presentLibrarySheet { showFileImporter = true }
+            default:
+                break // شاشات المحرر يعالجها BoardEditorView
+            }
+        case "dismiss":
+            showSearch = false; showTemplates = false
+            withAnimation { showTrash = false }
+        case "message":
+            message = value
+        default:
+            break
+        }
+    }
+
+    /// يغلق نافذة مفتوحة أولاً حتى تظهر الجديدة فعلاً.
+    private func presentLibrarySheet(_ open: @escaping () -> Void) {
+        let wasOpen = showSearch || showTemplates || showFileImporter
+        showSearch = false; showTemplates = false; showFileImporter = false
+        if wasOpen {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { open() }
+        } else {
+            open()
+        }
+    }
+
+    /// نفس سلوك شريط أزرار المكتبة السفلي تماماً.
+    private func tapLibraryItem(_ item: String) {
+        switch item {
+        case "trash": withAnimation { showTrash.toggle() }
+        case "import": presentLibrarySheet { showFileImporter = true }
+        case "new_document": createNewDocument()
+        case "new_folder": createNewFolder()
+        case "templates": presentLibrarySheet { showTemplates = true }
+        case "muse": withAnimation { museWindow.isVisible.toggle() }
+        case "search": presentLibrarySheet { showSearch = true }
+        case "back": goBack()
+        case let value where value.hasPrefix("folder:"):
+            let raw = String(value.dropFirst("folder:".count))
+            withAnimation {
+                showTrash = false
+                currentFolderID = raw == "root" ? nil : UUID(uuidString: raw)
+            }
+        case "empty_trash":
+            let docIDs = library.emptyTrash()
+            for id in docIDs { session.removeDocumentFromSession(id: id) }
+            withAnimation { showTrash = false }
+        default: break
         }
     }
 }

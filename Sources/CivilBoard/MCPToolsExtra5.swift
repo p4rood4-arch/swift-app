@@ -307,6 +307,10 @@ extension MCPTools {
             + "داخل السطور (write_lined/get_line_grid/set_paper_style)، قلم جميل متحرك (pen_write)، "
             + "ترجمة تحت السطر (add_translation_under_line/annotate_lines)، جداول وأشكال وصور ومخططات، "
             + "تسجيل درس فيديو (record_lesson) وصوت بجانب السطر، تصدير PDF/صورة ومشاركة.")
+        lines.append("execute_action {action, params}: باب واحد لأي طلب مفاجئ — أي أداة بالاسم، "
+            + "أو tap_toolbar/tap_library/open_screen/open_settings/set_setting/toggle_setting/"
+            + "get_setting/close_sheet/show_message/toggle_youtube/toggle_muse_window/"
+            + "copy_connection_info/list_actions، ويتنقل بين المكتبة والمحرر بنفسه.")
         lines.append("كل الأدوات (\(toolNames.count)): " + toolNames.joined(separator: ", "))
         return lines.joined(separator: "\n")
     }

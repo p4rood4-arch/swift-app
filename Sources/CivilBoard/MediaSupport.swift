@@ -155,22 +155,35 @@ struct FloatingYouTubeView: View {
             GeometryReader { geo in
                 // العرض محصور داخل الشاشة، والفيديو يملأ هذا العرض بالكامل دائماً.
                 let maxScale = max(min(geo.size.width / baseWidth, (geo.size.height - topBarHeight) / (baseWidth * 9 / 16)), 0.5)
+                // الإطار من المقياس المثبّت فقط؛ أثناء سحب تغيير الحجم لا يتغير الإطار
+                // (فلا يُعاد تحجيم WKWebView لكل إطار) بل scaleEffect حي فقط.
+                let committedScale = min(max(scale, 0.5), maxScale)
                 let liveScale = min(max(scale + resizeTranslation, 0.5), maxScale)
+                let liveVisualScale: CGFloat = (minimized || browseMode || resizeTranslation == 0) ? 1 : liveScale / committedScale
                 // مصغّرة: مشغّل صغير في الزاوية والفيديو يعمل. تصفح: نافذة طويلة لتصفح يوتيوب.
-                let width = minimized ? min(230, geo.size.width - 16) : (browseMode ? min(max(baseWidth * liveScale, 520), geo.size.width - 16) : baseWidth * liveScale)
+                let width = minimized ? min(230, geo.size.width - 16) : (browseMode ? min(max(baseWidth * committedScale, 520), geo.size.width - 16) : baseWidth * committedScale)
                 let contentHeight = browseMode ? min(geo.size.height - topBarHeight - 16, 760) : width * 9 / 16
                 let height = contentHeight + topBarHeight
                 VStack(spacing: 0) {
                     HStack(spacing: 8) {
                         Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 10, weight: .bold)).foregroundStyle(.gray).padding(.leading, 8).contentShape(Rectangle())
-                            .gesture(DragGesture(minimumDistance: 0)
+                            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
                                 .updating($resizeTranslation) { value, state, transaction in
                                     transaction.animation = nil
                                     state = -value.translation.width / 200
                                 }
                                 .onEnded { value in
                                     scale = min(max(scale + (-value.translation.width / 200), 0.5), maxScale)
-                                    offset = clamped(offset, containerSize: geo.size, windowSize: CGSize(width: baseWidth * scale, height: baseWidth * scale * 9 / 16 + topBarHeight))
+                                    let newW = baseWidth * scale
+                                    let newH = newW * 9 / 16 + topBarHeight
+                                    // تثبيت الزاوية السفلية اليمنى (مرساة scaleEffect الحي)
+                                    // حتى لا تقفز النافذة عند انتهاء السحب.
+                                    var proposed = offset
+                                    if !minimized && !browseMode {
+                                        proposed = CGSize(width: offset.width + (width - newW) / 2,
+                                                          height: offset.height + (height - newH) / 2)
+                                    }
+                                    offset = clamped(proposed, containerSize: geo.size, windowSize: CGSize(width: newW, height: newH))
                                     YouTubeSession.saveWindow(offset: offset, scale: scale)
                                     YouTubeSession.shared.refreshLayout()
                                 })
@@ -226,6 +239,8 @@ struct FloatingYouTubeView: View {
                 }
                 .frame(width: width, height: height).clipShape(RoundedRectangle(cornerRadius: 12))
                 .background(RoundedRectangle(cornerRadius: 12).fill(Color.black).shadow(color: .black.opacity(0.3), radius: 10, y: 5))
+                // مقبض تغيير الحجم أعلى اليسار: المرساة أسفل اليمين فيتبع المقبض الإصبع.
+                .scaleEffect(liveVisualScale, anchor: UnitPoint(x: 1, y: 1))
                 .position(x: geo.size.width / 2, y: geo.size.height / 2)
                 .offset(x: offset.width + dragTranslation.width, y: offset.height + dragTranslation.height)
                 .transaction { $0.animation = nil }

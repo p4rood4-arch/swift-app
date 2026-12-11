@@ -517,6 +517,9 @@ struct BoardPageEditor: View {
             // مؤشر Muse: يشير بالماوس إلى النص أثناء الشرح (عبر MCP/الترحيل)
             ClaudePointerOverlay(documentID: documentID, pageIndex: pageIndex, pageSize: page.pageSize)
                 .zIndex(1100)
+            // مؤشر كلمة-كلمة متزامن مع النطق (point_words/explain_line)
+            WordPointerOverlay(documentID: documentID, pageIndex: pageIndex, pageSize: page.pageSize)
+                .zIndex(1101)
         }
         .frame(width: page.pageSize.width, height: page.pageSize.height)
         .coordinateSpace(name: BoardPageSpace.name)

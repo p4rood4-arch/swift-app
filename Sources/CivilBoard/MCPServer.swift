@@ -1248,7 +1248,39 @@ enum MCPTools {
                 "wait": prop("boolean", "Wait for completion")
              ])]
         ]
-        return part1 + part2 + part3 + part4 + part5 + part6 + part7 + part8 + part9 + part10 + part11 + part12 + part13
+        let part14: [[String: Any]] = [
+            ["name": "point_words",
+             "description": "WORD-BY-WORD pointer synced to pronunciation (not a line sweep): OCRs the current page, finds the line by text or line_index, then the cursor glides word to word in reading order (RTL for Arabic), dwelling on each word ~0.35s + 0.045s/char (diacritics count half), current word strongly highlighted with its name in a bubble, previous words faint. Give seconds to stretch/compress the whole line to exactly that speaking time (distributed by word length), or pace (default 1, smaller = slower).",
+             "inputSchema": schema([
+                "text": prop("string", "Substring of the line to point at word by word"),
+                "line_index": prop("integer", "0-based OCR line index from top of page (alternative to text)"),
+                "seconds": prop("number", "Optional total seconds for the whole line, synced to speech"),
+                "pace": prop("number", "Optional pace multiplier, default 1 (smaller = slower)"),
+                "label": prop("string", "Optional explanation label bubble above the line"),
+                "start_delay_ms": prop("number", "Delay before first word ms, default 400")
+             ])],
+            ["name": "explain_line",
+             "description": "Explain one line WORD BY WORD: same as point_words, plus speech (the spoken explanation) sets the total dwell so words advance exactly with your voice, and label/speech shows above the line while the current word is highlighted. Use while pronouncing/explaining a line so Omar follows each word.",
+             "inputSchema": schema([
+                "text": prop("string", "Substring of the line to explain"),
+                "line_index": prop("integer", "0-based OCR line index (alternative to text)"),
+                "speech": prop("string", "Spoken explanation words; total dwell = speaking time at pace (default 0.55)"),
+                "seconds": prop("number", "Optional explicit total seconds (overrides speech timing)"),
+                "pace": prop("number", "Speech pace for speech timing, default 0.55"),
+                "label": prop("string", "Optional short label above the line (defaults to speech)"),
+                "start_delay_ms": prop("number", "Delay before first word ms, default 400")
+             ])]
+        ]
+        let part15: [[String: Any]] = [
+            ["name": "execute_action",
+             "description": "ONE CALL FOR ANY SURPRISE REQUEST: execute_action {action, params} runs ANY existing MCP tool by name (params = that tool's arguments) PLUS UI actions that were not tools: tap_toolbar {item: pages/split/record/audioRecord/camera/shapes/tables/select/pen/handwriting/highlighter/pointer/prev/next/search/muse/settings/undo/redo, long_press?}, tap_library {item: trash/import/new_document/new_folder/templates/muse/search/back/empty_trash}, open_screen {screen: library/editor/search/templates/trash/recordings/page_list/deleted_pages/audio_clips/shapes/tables/photos/camera/split_options/second_document/import/youtube/muse}, open_settings {section: pen/highlighter/eraser/page/paper/margins/template/mcp/writing/toolbar}, set_setting/toggle_setting/get_setting {key, value?} for handwriting/finger_drawing/shape_recognition/erase_highlighter/keyboard_arabic/drag_margins/youtube_open/pen_width/highlighter_width/page_zoom/font_size/line_spacing/youtube_scale/panel_tab/pen_color/highlighter_color/recognition_language/theme/youtube_url/toolbar_order + writing_guides/edge_guides/center_guides/spacing_guides/paper_style/orientation/split/muse_visible/window_minimized/mcp_enabled/tool (or a known raw CivilBoard.* key), close_sheet, show_message {text}, rename_library_item {item_id|document_id|name, new_name}, open_folder {folder_id|name|root}, toggle_youtube, toggle_muse_window, copy_connection_info, list_actions. Navigates between library/editor by itself when needed. Unknown action returns the full action list. Use this first for anything Omar asks that has no obvious tool.",
+             "inputSchema": schema([
+                "action": prop("string", "Tool name or UI action (see description); list_actions returns everything"),
+                "params": ["type": "object", "description": "Arguments for that tool/action",
+                           "additionalProperties": true]
+             ], required: ["action"])]
+        ]
+        return part1 + part2 + part3 + part4 + part5 + part6 + part7 + part8 + part9 + part10 + part11 + part12 + part13 + part14 + part15
     }
 
     // MARK: Tool implementations
@@ -1955,6 +1987,9 @@ enum MCPTools {
     }
 
     static func callTool(name: String, args: [String: Any]) async throws -> String {
+        if name == "execute_action" {
+            return try await executeAction(args: args)
+        }
         if let windowResult = try windowTool(name: name, args: args) {
             return windowResult
         }
@@ -2185,9 +2220,16 @@ enum MCPTools {
         case "clear_pointer":
             sequenceTask?.cancel()
             ClaudePointerState.shared.clear()
+            WordPointerState.shared.clear()
             return "أُخفي مؤشر Muse والتظليل."
 
+        case "point_words", "explain_line":
+            return try await wordTool(name: name, args: args, session: session) ?? ""
+
         case "point_sequence", "explain_sync":
+            if sequenceWantsWords(args: args) {
+                return try await wordPointSequence(session: session, args: args)
+            }
             return try await pointSequence(session: session, args: args)
 
         case "move_pointer":
@@ -2859,17 +2901,80 @@ struct MuseWebView: UIViewRepresentable {
 
 /// لوحة محادثة Muse: تحتل النصف العلوي تقريباً فيبقى الملف ظاهراً تحتها،
 /// والإدخال بكيبورد التطبيق المصنوع (لا كيبورد الجهاز).
+/// حدود السحب الحي لنافذة Muse: يحسبها المضيف من الإطار المعروض حتى تبقى
+/// النافذة داخل الشاشة أثناء السحب دون أي كتابة حالة لكل إطار.
+struct MusePanelDragLimits {
+    var panelSize: CGSize = .zero
+    var minOffset: CGSize = CGSize(width: -10000, height: -10000)
+    var maxOffset: CGSize = CGSize(width: 10000, height: 10000)
+    var minSize: CGSize = CGSize(width: 260, height: 300)
+    var maxWidthLeading: CGFloat = 10000
+    var maxWidthTrailing: CGFloat = 10000
+    var maxHeight: CGFloat = 10000
+
+    static func onScreen(panelSize: CGSize, left: CGFloat, top: CGFloat, screen: CGSize) -> MusePanelDragLimits {
+        let W = screen.width, H = screen.height
+        return MusePanelDragLimits(
+            panelSize: panelSize,
+            minOffset: CGSize(width: 8 - left, height: 8 - top),
+            maxOffset: CGSize(width: W - 8 - left - panelSize.width,
+                              height: H - 8 - top - panelSize.height),
+            minSize: CGSize(width: min(max(W * 0.24, 300), max(W - 16, 1)),
+                            height: min(max(H * 0.18, 320), max(H - 16, 1))),
+            maxWidthLeading: left + panelSize.width - 8,
+            maxWidthTrailing: W - 8 - left,
+            maxHeight: H - 8 - top)
+    }
+}
+
 struct MuseChatPanelView: View {
     let onClose: () -> Void
-    var onDragHeight: ((CGFloat) -> Void)? = nil
-    var onDragEnded: (() -> Void)? = nil
+    /// تُستدعى مرة واحدة عند انتهاء السحب بالترجمة النهائية؛ لا كتابة حالة أثناء السحب.
+    var onDragEnded: ((CGFloat) -> Void)? = nil
     var onSnapToHalf: (() -> Void)? = nil
-    var onMove: ((CGSize) -> Void)? = nil
-    var onMoveEnded: (() -> Void)? = nil
-    var onResize: ((CGSize, Bool) -> Void)? = nil
-    var onResizeEnded: (() -> Void)? = nil
+    var onMoveEnded: ((CGSize) -> Void)? = nil
+    var onResizeEnded: ((CGSize, Bool) -> Void)? = nil
     var isMinimized: Bool = false
     var onToggleMinimize: (() -> Void)? = nil
+    var dragLimits = MusePanelDragLimits()
+
+    // حالة إيماءة محلية فقط: الحركة الحية offset/scaleEffect، فلا إعادة تخطيط
+    // ولا تغيير حجم WKWebView لكل إطار، والتثبيت مرة واحدة في onEnded.
+    private struct ResizeDrag { var translation: CGSize = .zero; var leading = false }
+    @GestureState private var moveTranslation: CGSize = .zero
+    @GestureState private var resizeDrag = ResizeDrag()
+    @GestureState private var heightTranslation: CGFloat = 0
+
+    private func rubber(_ v: CGFloat, _ lo: CGFloat, _ hi: CGFloat) -> CGFloat {
+        if v < lo { return lo + (v - lo) * 0.25 }
+        if v > hi { return hi + (v - hi) * 0.25 }
+        return v
+    }
+
+    private var liveOffset: CGSize {
+        CGSize(width: rubber(moveTranslation.width, dragLimits.minOffset.width, dragLimits.maxOffset.width),
+               height: rubber(moveTranslation.height, dragLimits.minOffset.height, dragLimits.maxOffset.height))
+    }
+
+    /// مقياس حي لتغيير الحجم/الارتفاع مع مرساة فيزيائية (UnitPoint صريح لا يتأثر بـ RTL):
+    /// الحافة المقابلة للمقبض ثابتة وحافة المقبض تتبع الإصبع.
+    private var liveScale: (x: CGFloat, y: CGFloat, anchor: UnitPoint) {
+        let pw = max(dragLimits.panelSize.width, 1)
+        let ph = max(dragLimits.panelSize.height, 1)
+        let minW = dragLimits.minSize.width, minH = dragLimits.minSize.height
+        if resizeDrag.translation != .zero {
+            let dw = resizeDrag.leading ? -resizeDrag.translation.width : resizeDrag.translation.width
+            let maxW = resizeDrag.leading ? dragLimits.maxWidthLeading : dragLimits.maxWidthTrailing
+            let newW = min(max(pw + dw, minW), max(maxW, minW))
+            let newH = min(max(ph + resizeDrag.translation.height, minH), max(dragLimits.maxHeight, minH))
+            return (newW / pw, newH / ph, UnitPoint(x: resizeDrag.leading ? 1 : 0, y: 0))
+        }
+        if heightTranslation != 0 {
+            let newH = min(max(ph + heightTranslation, minH), max(dragLimits.maxHeight, minH))
+            return (1, newH / ph, UnitPoint(x: 0.5, y: 0))
+        }
+        return (1, 1, UnitPoint(x: 0.5, y: 0.5))
+    }
 
     @ObservedObject private var relay = MuseRelayManager.shared
     @ObservedObject private var server = MCPServerManager.shared
@@ -2884,7 +2989,8 @@ struct MuseChatPanelView: View {
     @ObservedObject private var web = MuseWebSession.shared
 
     var body: some View {
-        VStack(spacing: 0) {
+        let s = liveScale
+        return VStack(spacing: 0) {
             topMoveGrip
             header
             Divider()
@@ -2913,6 +3019,8 @@ struct MuseChatPanelView: View {
         .overlay(alignment: .bottomLeading) { resizeHandle(leading: false) }
         .overlay(alignment: .bottomTrailing) { resizeHandle(leading: true) }
         .shadow(color: .black.opacity(0.22), radius: 14, y: 5)
+        .scaleEffect(x: s.x, y: s.y, anchor: s.anchor)
+        .offset(liveOffset)
         .environment(\.layoutDirection, .rightToLeft)
         .sheet(isPresented: $showSettings) {
             NavigationStack {
@@ -2999,10 +3107,16 @@ struct MuseChatPanelView: View {
         .accessibilityLabel("اسحب من الجانب لتحريك نافذة Muse يميناً ويساراً")
     }
 
-    private var moveGesture: some Gesture {
-        DragGesture(minimumDistance: 1)
-            .onChanged { value in onMove?(value.translation) }
-            .onEnded { _ in onMoveEnded?() }
+    private var moveGesture: some Gesture { makeMoveGesture(minimumDistance: 1) }
+
+    private func makeMoveGesture(minimumDistance: CGFloat) -> some Gesture {
+        // .global: ترجمة فيزيائية لا تتأثر بـ offset/scaleEffect الحي.
+        DragGesture(minimumDistance: minimumDistance, coordinateSpace: .global)
+            .updating($moveTranslation) { value, state, transaction in
+                transaction.animation = nil
+                state = value.translation
+            }
+            .onEnded { value in onMoveEnded?(value.translation) }
     }
 
     private func resizeHandle(leading: Bool) -> some View {
@@ -3012,9 +3126,12 @@ struct MuseChatPanelView: View {
                 .font(.system(size: 11, weight: .bold)).foregroundStyle(.white))
             .frame(width: 44, height: 44)
             .contentShape(Rectangle())
-            .highPriorityGesture(DragGesture(minimumDistance: 1)
-                .onChanged { onResize?($0.translation, leading) }
-                .onEnded { _ in onResizeEnded?() })
+            .highPriorityGesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .updating($resizeDrag) { value, state, transaction in
+                    transaction.animation = nil
+                    state = ResizeDrag(translation: value.translation, leading: leading)
+                }
+                .onEnded { onResizeEnded?($0.translation, leading) })
             .accessibilityLabel("تغيير حجم نافذة Muse بحرية")
     }
 
@@ -3029,9 +3146,12 @@ struct MuseChatPanelView: View {
         .frame(height: 28)
         .contentShape(Rectangle())
         .highPriorityGesture(
-            DragGesture(minimumDistance: 1)
-                .onChanged { value in onDragHeight?(value.translation.height) }
-                .onEnded { _ in onDragEnded?() }
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .updating($heightTranslation) { value, state, transaction in
+                    transaction.animation = nil
+                    state = value.translation.height
+                }
+                .onEnded { value in onDragEnded?(value.translation.height) }
         )
         .onTapGesture(count: 2) { onSnapToHalf?() }
         .accessibilityLabel("مقبض تقسيم الشاشة: اسحب لتغيير الحجم، نقر مزدوج للنصف تماماً")
@@ -3116,11 +3236,7 @@ struct MuseChatPanelView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .contentShape(Rectangle())
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 8)
-                .onChanged { value in onMove?(value.translation) }
-                .onEnded { _ in onMoveEnded?() }
-        )
+        .simultaneousGesture(makeMoveGesture(minimumDistance: 8))
         .onTapGesture(count: 2) { onSnapToHalf?() }
     }
 

@@ -46,7 +46,6 @@ struct BoardEditorView: View {
     @StateObject private var lessonRecorder = LessonVideoRecorder.shared
     /// حالة نافذة Muse المشتركة مع أدوات MCP: Muse يحرك نافذته بنفسه عبر الربط وعمر يتفرج.
     @ObservedObject private var museWindow = ClaudeWindowState.shared
-    @State private var museDragStart: [Double]? = nil
     @StateObject private var mcpServer = MCPServerManager.shared
     @StateObject private var museRelay = MuseRelayManager.shared
     @StateObject private var audioRecorder = AudioAnchorRecorder.shared
@@ -103,7 +102,6 @@ struct BoardEditorView: View {
     }
 
     private func resetMuseFrame(width W: CGFloat, height H: CGFloat) {
-        museDragStart = nil
         museWindow.reset(width: W, height: H)
     }
 
@@ -147,51 +145,50 @@ struct BoardEditorView: View {
                     // Render with clamped values so the window is never drawn off-screen,
                     // even before onAppear validation runs.
                     let disp = museClampedValues(x: museWindow.x, y: museWindow.y, w: museWindow.w, h: museWindow.h, width: W, height: H)
+                    let panelW = museWindow.minimized ? min(max(W * CGFloat(disp.w), 340), max(W - 16, 200)) : W * CGFloat(disp.w)
+                    let panelH = museWindow.minimized ? min(max(H * CGFloat(disp.h), 360), max(H - 16, 220)) : H * CGFloat(disp.h)
+                    let centerX = min(max(W * CGFloat(disp.x + disp.w / 2), 178), max(W - 178, 178))
+                    let centerY = min(max(H * CGFloat(disp.y + disp.h / 2), 188), max(H - 188, 188))
+                    // السحب الحي داخل اللوحة (offset/scaleEffect)؛ هنا تثبيت واحد في النهاية فقط.
                     MuseChatPanelView(onClose: { withAnimation { museWindow.isVisible = false } },
-                        onDragHeight: { delta in
-                            if museDragStart == nil { museDragStart = [disp.x, disp.y, disp.w, disp.h] }
-                            let st = museDragStart ?? [disp.x, disp.y, disp.w, disp.h]
-                            let maxH = max(1 - my - st[1], 0.18)
-                            let newH = min(max(st[3] + Double(delta / max(H, 1)), 0.18), maxH)
-                            applyMuseFrame(x: st[0], y: st[1], w: st[2], h: newH, width: W, height: H)
-                        }, onDragEnded: { museDragStart = nil; clampMuseFrame(width: W, height: H) }, onSnapToHalf: {
+                        onDragEnded: { delta in
+                            let maxH = max(1 - my - disp.y, 0.18)
+                            let newH = min(max(disp.h + Double(delta / max(H, 1)), 0.18), maxH)
+                            applyMuseFrame(x: disp.x, y: disp.y, w: disp.w, h: newH, width: W, height: H)
+                        }, onSnapToHalf: {
                             withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
                                 resetMuseFrame(width: W, height: H)
                             }
-                        }, onMove: { t in
-                            if museDragStart == nil { museDragStart = [disp.x, disp.y, disp.w, disp.h] }
-                            let st = museDragStart ?? [disp.x, disp.y, disp.w, disp.h]
-                            // Fully inside the screen at all times (>= 8pt margins).
-                            let newX = min(max(st[0] + Double(t.width / max(W, 1)), mx), max(mx, 1 - mx - st[2]))
-                            let newY = min(max(st[1] + Double(t.height / max(H, 1)), my), max(my, 1 - my - st[3]))
-                            applyMuseFrame(x: newX, y: newY, w: st[2], h: st[3], width: W, height: H)
-                        }, onMoveEnded: { museDragStart = nil; clampMuseFrame(width: W, height: H) },
-                        onResize: { t, leading in
-                            if museDragStart == nil { museDragStart = [disp.x, disp.y, disp.w, disp.h] }
-                            let st = museDragStart ?? [disp.x, disp.y, disp.w, disp.h]
-                            let maxH = max(1 - my - st[1], 0.18)
-                            let newH = min(max(st[3] + Double(t.height / max(H, 1)), 0.18), maxH)
+                        }, onMoveEnded: { t in
+                            // Fully inside the screen (>= 8pt margins).
+                            let newX = min(max(disp.x + Double(t.width / max(W, 1)), mx), max(mx, 1 - mx - disp.w))
+                            let newY = min(max(disp.y + Double(t.height / max(H, 1)), my), max(my, 1 - my - disp.h))
+                            applyMuseFrame(x: newX, y: newY, w: disp.w, h: disp.h, width: W, height: H)
+                        }, onResizeEnded: { t, leading in
+                            let maxH = max(1 - my - disp.y, 0.18)
+                            let newH = min(max(disp.h + Double(t.height / max(H, 1)), 0.18), maxH)
                             if leading {
                                 // Right edge stays fixed; left edge never crosses the margin.
-                                let right = st[0] + st[2]
+                                let right = disp.x + disp.w
                                 let maxW = max(right - mx, 0.24)
-                                let newW = min(max(st[2] - Double(t.width / max(W, 1)), 0.24), maxW)
-                                applyMuseFrame(x: right - newW, y: st[1], w: newW, h: newH, width: W, height: H)
+                                let newW = min(max(disp.w - Double(t.width / max(W, 1)), 0.24), maxW)
+                                applyMuseFrame(x: right - newW, y: disp.y, w: newW, h: newH, width: W, height: H)
                             } else {
-                                let maxW = max(1 - mx - st[0], 0.24)
-                                let newW = min(max(st[2] + Double(t.width / max(W, 1)), 0.24), maxW)
-                                applyMuseFrame(x: st[0], y: st[1], w: newW, h: newH, width: W, height: H)
+                                let maxW = max(1 - mx - disp.x, 0.24)
+                                let newW = min(max(disp.w + Double(t.width / max(W, 1)), 0.24), maxW)
+                                applyMuseFrame(x: disp.x, y: disp.y, w: newW, h: newH, width: W, height: H)
                             }
-                        }, onResizeEnded: { museDragStart = nil; clampMuseFrame(width: W, height: H) },
+                        },
                         isMinimized: museWindow.minimized,
                         onToggleMinimize: {
                             museWindow.screenSize = CGSize(width: W, height: H)
                             museWindow.toggleMinimize(animated: true)
-                        })
-                    .frame(width: museWindow.minimized ? min(max(W * CGFloat(disp.w), 340), max(W - 16, 200)) : W * CGFloat(disp.w),
-                           height: museWindow.minimized ? min(max(H * CGFloat(disp.h), 360), max(H - 16, 220)) : H * CGFloat(disp.h))
-                    .position(x: min(max(W * CGFloat(disp.x + disp.w / 2), 178), max(W - 178, 178)),
-                              y: min(max(H * CGFloat(disp.y + disp.h / 2), 188), max(H - 188, 188)))
+                        },
+                        dragLimits: .onScreen(panelSize: CGSize(width: panelW, height: panelH),
+                                              left: centerX - panelW / 2, top: centerY - panelH / 2,
+                                              screen: geometry.size))
+                    .frame(width: panelW, height: panelH)
+                    .position(x: centerX, y: centerY)
                     .transition(.opacity)
                     .onAppear {
                         museWindow.screenSize = geometry.size
@@ -307,6 +304,10 @@ struct BoardEditorView: View {
             if let v = info["highlighterColorHex"] as? String, let c = UIColor(hex: v) { highlighterColor = c }
             if let v = info["highlighterWidth"] as? Double { highlighterWidth = CGFloat(v) }
             if let v = info["eraseHighlighterWithEraser"] as? Bool { eraseHighlighterWithEraser = v }
+        }
+        // execute_action: نقر أزرار وفتح شاشات/إعدادات عن بُعد (MCPToolsExtra7).
+        .onReceive(NotificationCenter.default.publisher(for: .civilBoardUIControl)) { note in
+            handleUIControl(note.userInfo ?? [:])
         }
         .onAppear {
             let defaults = UserDefaults.standard
@@ -545,5 +546,156 @@ struct SecondDocumentPickerView: View {
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("إغلاق") { onClose() } } }
         }
         .environment(\.layoutDirection, .rightToLeft)
+    }
+}
+
+// MARK: - execute_action UI handler (MCPToolsExtra7)
+extension BoardEditorView {
+
+    private var anySheetOpen: Bool {
+        showPenSettings || showHighlighterSettings || showPageSettings
+            || showSplitOptions || showSecondDocPicker || showRecordings
+            || showAudioClips || showShapeGallery || showTableGallery
+            || showSearch || showPhotos || showCamera
+    }
+
+    private func closeSheets() {
+        showPenSettings = false; showHighlighterSettings = false
+        showPageSettings = false; showSplitOptions = false
+        showSecondDocPicker = false; showRecordings = false
+        showAudioClips = false; showShapeGallery = false
+        showTableGallery = false; showSearch = false
+        showPhotos = false; showCamera = false
+    }
+
+    /// يغلق أي نافذة مفتوحة أولاً حتى تظهر الجديدة فعلاً.
+    private func presentSheet(_ open: @escaping () -> Void) {
+        let wasOpen = anySheetOpen
+        closeSheets()
+        if wasOpen {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { open() }
+        } else {
+            open()
+        }
+    }
+
+    func handleUIControl(_ info: [AnyHashable: Any]) {
+        let kind = info["kind"] as? String ?? ""
+        let value = info["value"] as? String ?? ""
+        let longPress = info["longPress"] as? Bool ?? false
+        switch kind {
+        case "toolbar": tapToolbarItem(value, longPress: longPress)
+        case "settings":
+            presentSheet {
+                switch value {
+                case "pen": showPenSettings = true
+                case "highlighter": showHighlighterSettings = true
+                default: showPageSettings = true
+                }
+            }
+        case "screen": openEditorScreen(value)
+        case "dismiss":
+            closeSheets()
+            withAnimation { showPageList = false }
+        case "message":
+            presentSheet { message = value }
+        default:
+            break // أفعال المكتبة يعالجها LibraryView
+        }
+    }
+
+    private func openEditorScreen(_ screen: String) {
+        switch screen {
+        case "editor":
+            closeSheets()
+            withAnimation { showPageList = false }
+        case "page_list":
+            closeSheets()
+            withAnimation { showPageList = true }
+        case "deleted_pages":
+            closeSheets()
+            withAnimation { showPageList = true }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                showDeletedPages = true
+            }
+        case "recordings": presentSheet { showRecordings = true }
+        case "audio_clips": presentSheet { showAudioClips = true }
+        case "shapes": presentSheet { commitPageText(); showShapeGallery = true }
+        case "tables": presentSheet { commitPageText(); showTableGallery = true }
+        case "search": presentSheet { commitPageText(); showSearch = true }
+        case "photos": presentSheet { commitPageText(); showPhotos = true }
+        case "camera": presentSheet { openCamera() }
+        case "split_options": presentSheet { showSplitOptions = true }
+        case "second_document": presentSheet { showSecondDocPicker = true }
+        default: break
+        }
+    }
+
+    /// نفس سلوك أزرار شريط الأدوات تماماً، نقراً وضغطاً مطوّلاً.
+    private func tapToolbarItem(_ item: String, longPress: Bool) {
+        switch item {
+        case "pages":
+            if longPress {
+                session.save(); library.syncDocuments(session.documents)
+                onBackToLibrary()
+            } else {
+                closeSheets()
+                withAnimation { showPageList = true }
+            }
+        case "split":
+            if longPress { sameDocumentInSplit.toggle() }
+            else { presentSheet { showSplitOptions = true } }
+        case "record":
+            if longPress { presentSheet { showRecordings = true } }
+            else { recorder.toggleRecording() }
+        case "audioRecord":
+            if longPress { presentSheet { showAudioClips = true } }
+            else { toggleAudioRecording() }
+        case "camera":
+            if longPress { presentSheet { commitPageText(); showPhotos = true } }
+            else { presentSheet { openCamera() } }
+        case "shapes": presentSheet { commitPageText(); showShapeGallery = true }
+        case "tables": presentSheet { commitPageText(); showTableGallery = true }
+        case "search": presentSheet { commitPageText(); showSearch = true }
+        case "select":
+            if longPress { showYouTube = true }
+            else { tool = (tool == .select) ? .none : .select }
+        case "pen":
+            if longPress { tool = .pen; presentSheet { showPenSettings = true } }
+            else { tool = (tool == .pen) ? .none : .pen }
+        case "handwriting":
+            if longPress {
+                tool = .pen; presentSheet { showPenSettings = true }
+            } else {
+                handwritingEnabled.toggle()
+                if handwritingEnabled { tool = .pen }
+                message = handwritingEnabled
+                    ? "تحويل خط اليد مفعّل: اكتب كلمة، وابتعد عنها بمقدار مربع الممحاة لكتابة الكلمة التالية، وستتحول لنص مباشرة."
+                    : "أُوقف تحويل خط اليد."
+            }
+        case "highlighter":
+            if longPress {
+                tool = .highlighter
+                presentSheet { showHighlighterSettings = true }
+            } else {
+                tool = (tool == .highlighter) ? .none : .highlighter
+            }
+        case "pointer": tool = (tool == .mouse) ? .none : .mouse
+        case "prev": previousPage()
+        case "next": nextPageOrCreate()
+        case "undo": undoActivePage()
+        case "redo": redoActivePage()
+        case "muse":
+            mcpServer.start()
+            if longPress {
+                mcpServer.copyConnectionInfo()
+                message = "نُسخت معلومات الربط التلقائي كاملة (الرمز + موضوعا ntfy)."
+            } else {
+                commitPageText()
+                withAnimation { museWindow.isVisible.toggle() }
+            }
+        case "settings": presentSheet { showPageSettings = true }
+        default: break
+        }
     }
 }
