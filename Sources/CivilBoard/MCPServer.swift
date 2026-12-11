@@ -163,73 +163,96 @@ struct ClaudePointerOverlay: View {
 
     var body: some View {
         Group {
-            if state.documentID == documentID, state.pageIndex == pageIndex,
-               !state.rects.isEmpty || state.freePoint != nil {
+            if isVisible {
                 TimelineView(.animation) { timeline in
-                    let date = timeline.date
-                    let elapsed = max(date.timeIntervalSince(state.startedAt), 0)
-                    let pulse = 0.5 + 0.5 * sin(elapsed * 4.4)
-                    let cursor = cursorPoint(at: date)
-                    ZStack {
-                        ForEach(Array(state.rects.enumerated()), id: \.offset) { _, rect in
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(Color.yellow.opacity(0.22 + 0.20 * pulse))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 4)
-                                        .stroke(Color.orange, lineWidth: CGFloat(1.5 + 1.2 * pulse))
-                                )
-                                .frame(width: rect.width, height: rect.height)
-                                .position(x: rect.midX, y: rect.midY)
-                        }
-                        // لمعة تظليل تتبع المؤشر على السطر
-                        if let cursor, let first = state.rects.first {
-                            RoundedRectangle(cornerRadius: 5)
-                                .fill(Color.orange.opacity(0.38))
-                                .frame(width: 64, height: first.height + 8)
-                                .position(x: min(max(cursor.x, first.minX + 20), max(first.maxX - 20, first.minX + 20)),
-                                          y: first.midY)
-                                .blur(radius: 6)
-                        }
-                        if let cursor {
-                            // حلقة نابضة عند رأس السهم تتبعه أثناء حركته
-                            Circle()
-                                .stroke(Color.orange.opacity(0.35 + 0.55 * pulse), lineWidth: 2)
-                                .frame(width: CGFloat(20 + 16 * pulse), height: CGFloat(20 + 16 * pulse))
-                                .position(x: cursor.x, y: cursor.y)
-                            // سهم الماوس المتحرك باستمرار
-                            Image(systemName: "cursorarrow.fill")
-                                .font(.system(size: 32))
-                                .foregroundStyle(Color.white)
-                                .shadow(color: .black.opacity(0.55), radius: 2, x: 1, y: 1)
-                                .overlay(
-                                    Image(systemName: "cursorarrow")
-                                        .font(.system(size: 32))
-                                        .foregroundStyle(Color.black)
-                                )
-                                .rotationEffect(.degrees(-8 + 4 * sin(elapsed * 3.1)))
-                                .position(x: cursor.x - 4, y: cursor.y + 16)
-                        }
-                        if let label = state.label, !label.isEmpty {
-                            let anchor = state.rects.first
-                                ?? CGRect(x: (state.freePoint?.x ?? 80) - 40,
-                                          y: (state.freePoint?.y ?? 60) - 12, width: 80, height: 24)
-                            Text(label)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(Color.white)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(Capsule().fill(Color.orange))
-                                .shadow(radius: 3)
-                                .position(x: min(max(anchor.midX, 70), max(pageSize.width - 70, 70)),
-                                          y: max(anchor.minY - 24, 16))
-                                .environment(\.layoutDirection, .rightToLeft)
-                        }
-                    }
-                    .frame(width: pageSize.width, height: pageSize.height)
+                    overlayContent(date: timeline.date)
                 }
                 .allowsHitTesting(false)
                 .transition(.opacity)
             }
+        }
+    }
+
+    private var isVisible: Bool {
+        state.documentID == documentID && state.pageIndex == pageIndex
+            && (!state.rects.isEmpty || state.freePoint != nil)
+    }
+
+    private func overlayContent(date: Date) -> some View {
+        let elapsed = max(date.timeIntervalSince(state.startedAt), 0)
+        let pulse = 0.5 + 0.5 * sin(elapsed * 4.4)
+        let cursor = cursorPoint(at: date)
+        return ZStack {
+            highlightRects(pulse: pulse)
+            cursorGlow(cursor: cursor)
+            cursorArrow(cursor: cursor, pulse: pulse, elapsed: elapsed)
+            labelBubble
+        }
+        .frame(width: pageSize.width, height: pageSize.height)
+    }
+
+    private func highlightRects(pulse: Double) -> some View {
+        ForEach(Array(state.rects.enumerated()), id: \.offset) { _, rect in
+            RoundedRectangle(cornerRadius: 4)
+                .fill(Color.yellow.opacity(0.22 + 0.20 * pulse))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4)
+                        .stroke(Color.orange, lineWidth: CGFloat(1.5 + 1.2 * pulse))
+                )
+                .frame(width: rect.width, height: rect.height)
+                .position(x: rect.midX, y: rect.midY)
+        }
+    }
+
+    @ViewBuilder
+    private func cursorGlow(cursor: CGPoint?) -> some View {
+        if let cursor, let first = state.rects.first {
+            let x = min(max(cursor.x, first.minX + 20), max(first.maxX - 20, first.minX + 20))
+            RoundedRectangle(cornerRadius: 5)
+                .fill(Color.orange.opacity(0.38))
+                .frame(width: 64, height: first.height + 8)
+                .position(x: x, y: first.midY)
+                .blur(radius: 6)
+        }
+    }
+
+    @ViewBuilder
+    private func cursorArrow(cursor: CGPoint?, pulse: Double, elapsed: TimeInterval) -> some View {
+        if let cursor {
+            Circle()
+                .stroke(Color.orange.opacity(0.35 + 0.55 * pulse), lineWidth: 2)
+                .frame(width: CGFloat(20 + 16 * pulse), height: CGFloat(20 + 16 * pulse))
+                .position(x: cursor.x, y: cursor.y)
+            Image(systemName: "cursorarrow.fill")
+                .font(.system(size: 32))
+                .foregroundStyle(Color.white)
+                .shadow(color: .black.opacity(0.55), radius: 2, x: 1, y: 1)
+                .overlay(
+                    Image(systemName: "cursorarrow")
+                        .font(.system(size: 32))
+                        .foregroundStyle(Color.black)
+                )
+                .rotationEffect(.degrees(-8 + 4 * sin(elapsed * 3.1)))
+                .position(x: cursor.x - 4, y: cursor.y + 16)
+        }
+    }
+
+    @ViewBuilder
+    private var labelBubble: some View {
+        if let label = state.label, !label.isEmpty {
+            let anchor = state.rects.first
+                ?? CGRect(x: (state.freePoint?.x ?? 80) - 40,
+                          y: (state.freePoint?.y ?? 60) - 12, width: 80, height: 24)
+            Text(label)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(Color.orange))
+                .shadow(radius: 3)
+                .position(x: min(max(anchor.midX, 70), max(pageSize.width - 70, 70)),
+                          y: max(anchor.minY - 24, 16))
+                .environment(\.layoutDirection, .rightToLeft)
         }
     }
 }
@@ -558,7 +581,7 @@ enum MCPTools {
 
     static func toolDefinitions() -> [[String: Any]] {
         let shapeKinds = BoardShapeKind.allCases.map(\.rawValue).joined(separator: ", ")
-        return [
+        let part1: [[String: Any]] = [
             ["name": "get_current_page",
              "description": "Current document name, page index/count, typed text, table cells and cached handwriting OCR of the open page.",
              "inputSchema": schema([:])],
@@ -576,7 +599,9 @@ enum MCPTools {
              "inputSchema": schema([
                 "document_id": prop("string", "Optional document UUID"),
                 "max_pages": prop("integer", "Optional page cap, default 30")
-             ])],
+             ])]
+        ]
+        let part2: [[String: Any]] = [
             ["name": "insert_text",
              "description": "Append formatted text to the current page body. Optional colorHex (#RRGGBB), fontSize, bold, italic.",
              "inputSchema": schema([
@@ -620,7 +645,9 @@ enum MCPTools {
              "inputSchema": schema([
                 "query": prop("string", "Search query"),
                 "url": prop("string", "YouTube URL")
-             ])],
+             ])]
+        ]
+        let part3: [[String: Any]] = [
             ["name": "goto_page",
              "description": "Go to a page (1-based) in current document, optionally opening document_id first.",
              "inputSchema": schema([
@@ -645,7 +672,9 @@ enum MCPTools {
              ], required: ["text"])],
             ["name": "clear_pointer",
              "description": "Hide Muse's mouse pointer and highlight from the page.",
-             "inputSchema": schema([:])],
+             "inputSchema": schema([:])]
+        ]
+        let part4: [[String: Any]] = [
             ["name": "point_sequence",
              "description": "Explain line by line: pointer glides smoothly from step to step, tracing each line like a teacher's pen while its label shows. steps: array of {text, label?, seconds?} (seconds per step default 5). Returns total duration; steps run sequentially in the background.",
              "inputSchema": schema([
@@ -685,7 +714,9 @@ enum MCPTools {
                 "text": prop("string", "Substring of the text to highlight"),
                 "colorHex": prop("string", "Optional hex color, default yellow"),
                 "width": prop("number", "Optional highlighter width, default line height")
-             ], required: ["text"])],
+             ], required: ["text"])]
+        ]
+        let part5: [[String: Any]] = [
             ["name": "draw_stroke",
              "description": "Draw a freehand PencilKit stroke on the current page. points: array of [x,y] normalized 0-1 page coordinates. tool: pen|highlighter|pencil. Optional colorHex, width. Undoable.",
              "inputSchema": schema([
@@ -711,7 +742,9 @@ enum MCPTools {
              "inputSchema": schema([:])],
             ["name": "redo",
              "description": "Redo the last undone page edit.",
-             "inputSchema": schema([:])],
+             "inputSchema": schema([:])]
+        ]
+        let part6: [[String: Any]] = [
             ["name": "write_note",
              "description": "Write a note/summary/translation/explanation as a new text box at the page margin below existing content. Optional colorHex, fontSize, bold. Undoable.",
              "inputSchema": schema([
@@ -732,6 +765,7 @@ enum MCPTools {
                              ], "required": ["text"]]]
              ], required: ["segments"])]
         ]
+        return part1 + part2 + part3 + part4 + part5 + part6
     }
 
     // MARK: Tool implementations
@@ -1576,6 +1610,22 @@ struct MCPSettingsView: View {
 
     var body: some View {
         Form {
+            serverSection
+            webSection
+            LessonVideoSettingsSection()
+            tokenSection
+            howToSection
+            if copied {
+                Section {
+                    Text("نُسخ بنجاح").foregroundStyle(.green)
+                }
+            }
+        }
+        .navigationTitle("خادم MCP")
+        .environment(\.layoutDirection, .rightToLeft)
+    }
+
+    private var serverSection: some View {
             Section("خادم MCP داخل التطبيق") {
                 Toggle("تشغيل الخادم", isOn: Binding(
                     get: { server.isRunning },
@@ -1603,6 +1653,9 @@ struct MCPSettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
+    }
+
+    private var webSection: some View {
             Section("نافذة Muse (الموقع)") {
                 TextField("رابط محادثة Muse", text: $threadURL)
                     .font(.footnote)
@@ -1623,7 +1676,9 @@ struct MCPSettingsView: View {
                 Text("تسجيل دخولك في موقع Muse محفوظ داخل التطبيق ولا يضيع عند إغلاقه، والربط التلقائي (MCP) يعمل في الخلفية أثناء تصفحك الموقع من النافذة العلوية.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
-            LessonVideoSettingsSection()
+    }
+
+    private var tokenSection: some View {
             Section("رمز الوصول (Token)") {
                 Text(server.token)
                     .font(.system(.footnote, design: .monospaced))
@@ -1640,6 +1695,9 @@ struct MCPSettingsView: View {
                     Label("إنشاء رمز جديد", systemImage: "arrow.triangle.2.circlepath")
                 }
             }
+    }
+
+    private var howToSection: some View {
             Section("طريقة الربط مع Muse") {
                 Text("الربط تلقائي الآن وبلا نفق: التطبيق يتصل صادراً إلى ntfy.envs.net بموضوعين سريين مشتقين من رمز الوصول، فيصل Muse إلى أدوات التطبيق ويرد عليك في نافذته داخل التطبيق.")
                 Text("1. شغّل الخادم من الأعلى (أو افتح نافذة Muse من أيقونتها) واترك التطبيق في المقدمة.")
@@ -1650,14 +1708,6 @@ struct MCPSettingsView: View {
                 Text("قد يطلب iOS إذن الشبكة المحلية عند أول تشغيل؛ وافق عليه. إن لم يظهر الطلب ولم يعمل الخادم، أضف صلاحية الشبكة المحلية ووصفها من إعدادات التطبيق في Swift Playgrounds (App Settings > Capabilities).")
                     .foregroundStyle(.secondary)
             }
-            if copied {
-                Section {
-                    Text("نُسخ بنجاح").foregroundStyle(.green)
-                }
-            }
-        }
-        .navigationTitle("خادم MCP")
-        .environment(\.layoutDirection, .rightToLeft)
     }
 }
 
@@ -2008,26 +2058,7 @@ struct MuseChatPanelView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             Divider()
-            if panelTab == 0 {
-                MuseWebView()
-                    .frame(maxHeight: .infinity)
-                    .environment(\.layoutDirection, .leftToRight)
-                if showWebKeyboard {
-                    Divider()
-                    GlobalKeyboardView(text: $webDraft, usesBindingOnly: true, showsFormatBar: false) {
-                        showWebKeyboard = false
-                    }
-                }
-            } else {
-                messagesList
-                Divider()
-                inputBar
-                if showKeyboard {
-                    GlobalKeyboardView(text: $draft, usesBindingOnly: true, showsFormatBar: false) {
-                        showKeyboard = false
-                    }
-                }
-            }
+            tabContent
             splitDivider
         }
         .onChange(of: webDraft) { oldValue, newValue in
@@ -2047,6 +2078,40 @@ struct MuseChatPanelView: View {
             server.start()
             web.ensureLoaded()
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        }
+    }
+
+    @ViewBuilder
+    private var tabContent: some View {
+        if panelTab == 0 {
+            webTab
+        } else {
+            chatTab
+        }
+    }
+
+    @ViewBuilder
+    private var webTab: some View {
+        MuseWebView()
+            .frame(maxHeight: .infinity)
+            .environment(\.layoutDirection, .leftToRight)
+        if showWebKeyboard {
+            Divider()
+            GlobalKeyboardView(text: $webDraft, usesBindingOnly: true, showsFormatBar: false) {
+                showWebKeyboard = false
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var chatTab: some View {
+        messagesList
+        Divider()
+        inputBar
+        if showKeyboard {
+            GlobalKeyboardView(text: $draft, usesBindingOnly: true, showsFormatBar: false) {
+                showKeyboard = false
+            }
         }
     }
 
@@ -2141,18 +2206,7 @@ struct MuseChatPanelView: View {
                             .padding(12)
                     }
                     ForEach(chat.messages) { message in
-                        HStack {
-                            if message.from == "omar" { Spacer(minLength: 40) }
-                            Text(message.text)
-                                .font(.body)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(message.from == "omar" ? Color.accentColor : Color(uiColor: .secondarySystemBackground))
-                                .foregroundStyle(message.from == "omar" ? Color.white : Color.primary)
-                                .clipShape(RoundedRectangle(cornerRadius: 16))
-                            if message.from != "omar" { Spacer(minLength: 40) }
-                        }
-                        .id(message.id)
+                        messageRow(message)
                     }
                 }
                 .padding(12)
@@ -2167,6 +2221,24 @@ struct MuseChatPanelView: View {
             }
         }
         .frame(maxHeight: .infinity)
+    }
+
+    private func messageRow(_ message: MuseChatMessage) -> some View {
+        let mine = message.from == "omar"
+        let bubble: Color = mine ? Color.accentColor : Color(uiColor: .secondarySystemBackground)
+        let foreground: Color = mine ? Color.white : Color.primary
+        return HStack {
+            if mine { Spacer(minLength: 40) }
+            Text(message.text)
+                .font(.body)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(bubble)
+                .foregroundStyle(foreground)
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+            if !mine { Spacer(minLength: 40) }
+        }
+        .id(message.id)
     }
 
     private var inputBar: some View {
@@ -2356,203 +2428,257 @@ struct ClaudeMiniBubbleView: View {
         .environment(\.layoutDirection, .leftToRight)
     }
 
-    private func card(time t: TimeInterval) -> some View {
-        // حركة حية: تنفس/تمايل خفيف دائماً، وأسرع وأوضح عند التكلم.
-        let speed = call.isSpeaking ? 7.0 : 1.6
-        let bob = CGFloat(sin(t * speed) * (call.isSpeaking ? 7.0 : 4.0))
-        let sway = CGFloat(sin(t * (call.isSpeaking ? 2.6 : 1.1)) * (call.isSpeaking ? 7.0 : 4.0))
-        let tilt = sin(t * (call.isSpeaking ? 2.2 : 0.9)) * (call.isSpeaking ? 3.2 : 1.8)
+    // MARK: Card subviews (مقسّمة حتى لا يتجاوز المترجم حد فحص الأنواع)
+
+    private struct CardAnim {
+        var time: TimeInterval
+        var bob: CGFloat
+        var sway: CGFloat
+        var tilt: Double
+        var blink: Double
+        var breathe: CGFloat
+        var mouthPulse: Double
+        var ringPulse: Double
+    }
+
+    private func animParams(time t: TimeInterval) -> CardAnim {
+        let speaking = call.isSpeaking
+        let speed: Double = speaking ? 7.0 : 1.6
+        let bob = CGFloat(sin(t * speed) * (speaking ? 7.0 : 4.0))
+        let sway = CGFloat(sin(t * (speaking ? 2.6 : 1.1)) * (speaking ? 7.0 : 4.0))
+        let tilt = sin(t * (speaking ? 2.2 : 0.9)) * (speaking ? 3.2 : 1.8)
         let blinkPhase = t.truncatingRemainder(dividingBy: 3.4)
         let blink = blinkPhase < 0.16 ? sin(blinkPhase / 0.16 * Double.pi) : 0.0
-        let breathe = CGFloat(1.03 + sin(t * (call.isSpeaking ? 3.5 : 1.6)) * (call.isSpeaking ? 0.045 : 0.028))
-        // نبض الفم/الحلق متزامن مع موجة الصوت.
-        let mouthPulse = call.isSpeaking ? (0.5 + 0.5 * sin(t * 11.0)) : 0.0
-        let ringPulse = call.isSpeaking ? (0.5 + 0.5 * sin(t * 4.0)) : 0.0
+        let breathe = CGFloat(1.03 + sin(t * (speaking ? 3.5 : 1.6)) * (speaking ? 0.045 : 0.028))
+        let mouthPulse = speaking ? (0.5 + 0.5 * sin(t * 11.0)) : 0.0
+        let ringPulse = speaking ? (0.5 + 0.5 * sin(t * 4.0)) : 0.0
+        return CardAnim(time: t, bob: bob, sway: sway, tilt: tilt, blink: blink,
+                        breathe: breathe, mouthPulse: mouthPulse, ringPulse: ringPulse)
+    }
 
+    private func card(time t: TimeInterval) -> some View {
+        let anim = animParams(time: t)
         return ZStack {
-            // حلقة نبض حول البطاقة عند التكلم
-            if call.isSpeaking {
-                RoundedRectangle(cornerRadius: 30)
-                    .stroke(Color.accentColor.opacity(0.55 - ringPulse * 0.4), lineWidth: 3)
-                    .scaleEffect(CGFloat(1.0 + ringPulse * 0.035))
-            }
-
-            VStack(spacing: 0) {
-                // منطقة الصورة: Muse بالسماعات أمام اللابتوب
-                ZStack {
-                    Color.white
-                    if let image = Self.avatarImage {
-                        Image(uiImage: image)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: cardWidth, height: cardWidth * 468 / 287)
-                            .scaleEffect(x: breathe, y: breathe * CGFloat(1.0 - blink * 0.035), anchor: .center)
-                            .rotationEffect(.degrees(tilt))
-                            .offset(x: sway, y: bob - (cardWidth * 468 / 287 - imageHeight) / 2)
-                    } else {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 64, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
-                            .scaleEffect(breathe)
-                            .rotationEffect(.degrees(tilt))
-                            .offset(x: sway, y: bob)
-                    }
-                    // توهج نابض عند موضع الفم/الحلق في الصورة أثناء التكلم
-                    if true {
-                        Ellipse()
-                            .fill(Color.orange.opacity(call.isSpeaking ? 0.25 + mouthPulse * 0.45 : 0.10 + 0.05 * (0.5 + 0.5 * sin(t * 1.6))))
-                            .frame(width: cardWidth * CGFloat(0.16 + mouthPulse * 0.05),
-                                   height: cardWidth * CGFloat(0.10 + mouthPulse * 0.04))
-                            .blur(radius: 6)
-                            .position(x: cardWidth * 0.50, y: imageHeight * 0.58 + bob)
-                    }
-                    // جفنان يرمشان دورياً فوق العينين (موضعهما تقريبي في الصورة)
-                    if blink > 0.02 {
-                        ForEach([0.435, 0.565], id: \.self) { eyeX in
-                            Capsule()
-                                .fill(Color(red: 0.93, green: 0.82, blue: 0.70).opacity(0.95))
-                                .frame(width: cardWidth * 0.075, height: max(2, cardWidth * 0.045 * CGFloat(blink)))
-                                .position(x: cardWidth * CGFloat(eyeX) + sway, y: imageHeight * 0.42 + bob)
-                        }
-                    }
-                    // موجات صوت فوق أسفل الصورة
-                    VStack {
-                        Spacer()
-                        waveform(time: t)
-                            .padding(.bottom, 8)
-                    }
-                    // نقطة حالة الاتصال
-                    VStack {
-                        HStack {
-                            Spacer()
-                            Circle()
-                                .fill(relay.isConnected ? Color.green : Color.gray)
-                                .frame(width: 13, height: 13)
-                                .overlay(Circle().stroke(Color.white, lineWidth: 2))
-                                .padding(10)
-                        }
-                        Spacer()
-                    }
-                }
-                .frame(width: cardWidth, height: imageHeight)
-                .clipped()
-                .contentShape(Rectangle())
-                .onTapGesture { onExpand() }
-                .onLongPressGesture(minimumDuration: 0.6) { onLongPress() }
-                .gesture(
-                    DragGesture(minimumDistance: 12)
-                        .onChanged { value in dragOffset = value.translation }
-                        .onEnded { value in
-                            let raw = clamped(CGPoint(x: baseCenter.x + value.translation.width,
-                                                         y: baseCenter.y + value.translation.height))
-                            // التصاق بأقرب زاوية مثل PiP واتساب
-                            let snapX = raw.x < containerSize.width / 2 ? cardWidth / 2 + 12 : containerSize.width - cardWidth / 2 - 12
-                            let snapY = raw.y < containerSize.height / 2 ? max(raw.y, cardHeight / 2 + 70) : min(raw.y, containerSize.height - cardHeight / 2 - 70)
-                            let target = clamped(CGPoint(x: snapX, y: snapY))
-                            if containerSize.width > 0, containerSize.height > 0 {
-                                storedX = Double(target.x / containerSize.width)
-                                storedY = Double(target.y / containerSize.height)
-                            }
-                            dragOffset = .zero
-                        }
-                )
-
-                // شريط أزرار الاتصال: إنهاء أحمر، ميكروفون، سماعة
-                HStack(spacing: cardWidth * 0.14) {
-                    Button {
-                        call.stopAll()
-                        onHangup()
-                    } label: {
-                        Image(systemName: "phone.down.fill")
-                            .font(.system(size: 22, weight: .semibold))
-                            .foregroundStyle(.red)
-                            .frame(width: 48, height: 48)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("إنهاء وإخفاء نافذة Muse")
-
-                    Button {
-                        call.isListening.toggle()
-                        onMic()
-                    } label: {
-                        Image(systemName: call.isListening ? "mic.fill" : "mic.slash.fill")
-                            .font(.system(size: 22, weight: .semibold))
-                            .foregroundStyle(call.isListening ? Color.green : Color.primary)
-                            .frame(width: 48, height: 48)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("الميكروفون والمحادثة السريعة")
-
-                    Button {
-                        call.setSpeaking(!call.isSpeaking)
-                    } label: {
-                        Image(systemName: call.isSpeaking ? "speaker.wave.2.fill" : "speaker.slash.fill")
-                            .font(.system(size: 22, weight: .semibold))
-                            .foregroundStyle(call.isSpeaking ? Color.accentColor : Color.primary)
-                            .frame(width: 48, height: 48)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("حركة التكلم")
-                }
-                .frame(width: cardWidth - 24, height: 52)
-                .background(Color.white)
-                .clipShape(Capsule())
-                .shadow(color: .black.opacity(0.14), radius: 6, y: 2)
-                .padding(.vertical, 6)
-            }
-            .frame(width: cardWidth, height: cardHeight)
-            .background(Color.white)
-            .clipShape(RoundedRectangle(cornerRadius: 28))
-            .overlay(RoundedRectangle(cornerRadius: 28).stroke(Color.black.opacity(0.08), lineWidth: 1))
-            .shadow(color: .black.opacity(0.30), radius: 12, y: 5)
-
-            // مقبض تغيير الحجم من الزاوية السفلية
-            VStack {
-                Spacer()
-                HStack {
-                    Spacer()
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 30, height: 30)
-                        .background(Color.accentColor.opacity(0.85))
-                        .clipShape(Circle())
-                        .padding(6)
-                        .gesture(
-                            DragGesture(minimumDistance: 2)
-                                .onChanged { value in
-                                    if pinchStartWidth == nil { pinchStartWidth = cardWidth }
-                                    liveWidth = (pinchStartWidth ?? cardWidth) + value.translation.width
-                                }
-                                .onEnded { _ in
-                                    storedWidth = Double(cardWidth)
-                                    liveWidth = nil
-                                    pinchStartWidth = nil
-                                }
-                        )
-                        .accessibilityLabel("اسحب لتغيير حجم نافذة Muse")
-                }
-            }
-            .frame(width: cardWidth, height: cardHeight)
+            speakingRing(anim)
+            cardBody(anim)
+            resizeHandle
         }
         .frame(width: cardWidth, height: cardHeight)
+    }
+
+    @ViewBuilder
+    private func speakingRing(_ anim: CardAnim) -> some View {
+        if call.isSpeaking {
+            RoundedRectangle(cornerRadius: 30)
+                .stroke(Color.accentColor.opacity(0.55 - anim.ringPulse * 0.4), lineWidth: 3)
+                .scaleEffect(CGFloat(1.0 + anim.ringPulse * 0.035))
+        }
+    }
+
+    private func cardBody(_ anim: CardAnim) -> some View {
+        VStack(spacing: 0) {
+            avatarArea(anim)
+            controlsRow
+        }
+        .frame(width: cardWidth, height: cardHeight)
+        .background(Color.white)
+        .clipShape(RoundedRectangle(cornerRadius: 28))
+        .overlay(RoundedRectangle(cornerRadius: 28).stroke(Color.black.opacity(0.08), lineWidth: 1))
+        .shadow(color: .black.opacity(0.30), radius: 12, y: 5)
+    }
+
+    private func avatarArea(_ anim: CardAnim) -> some View {
+        ZStack {
+            Color.white
+            avatarImageView(anim)
+            mouthGlow(anim)
+            eyelids(anim)
+            VStack {
+                Spacer()
+                waveform(time: anim.time)
+                    .padding(.bottom, 8)
+            }
+            statusDot
+        }
+        .frame(width: cardWidth, height: imageHeight)
+        .clipped()
+        .contentShape(Rectangle())
+        .onTapGesture { onExpand() }
+        .onLongPressGesture(minimumDuration: 0.6) { onLongPress() }
+        .gesture(avatarDragGesture)
+    }
+
+    @ViewBuilder
+    private func avatarImageView(_ anim: CardAnim) -> some View {
+        if let image = Self.avatarImage {
+            let fullHeight = cardWidth * 468 / 287
+            Image(uiImage: image)
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+                .frame(width: cardWidth, height: fullHeight)
+                .scaleEffect(x: anim.breathe, y: anim.breathe * CGFloat(1.0 - anim.blink * 0.035), anchor: .center)
+                .rotationEffect(.degrees(anim.tilt))
+                .offset(x: anim.sway, y: anim.bob - (fullHeight - imageHeight) / 2)
+        } else {
+            Image(systemName: "sparkles")
+                .font(.system(size: 64, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+                .scaleEffect(anim.breathe)
+                .rotationEffect(.degrees(anim.tilt))
+                .offset(x: anim.sway, y: anim.bob)
+        }
+    }
+
+    private func mouthGlow(_ anim: CardAnim) -> some View {
+        let idle: Double = 0.10 + 0.05 * (0.5 + 0.5 * sin(anim.time * 1.6))
+        let opacity: Double = call.isSpeaking ? 0.25 + anim.mouthPulse * 0.45 : idle
+        let width = cardWidth * CGFloat(0.16 + anim.mouthPulse * 0.05)
+        let height = cardWidth * CGFloat(0.10 + anim.mouthPulse * 0.04)
+        return Ellipse()
+            .fill(Color.orange.opacity(opacity))
+            .frame(width: width, height: height)
+            .blur(radius: 6)
+            .position(x: cardWidth * 0.50, y: imageHeight * 0.58 + anim.bob)
+    }
+
+    @ViewBuilder
+    private func eyelids(_ anim: CardAnim) -> some View {
+        if anim.blink > 0.02 {
+            ForEach([0.435, 0.565], id: \.self) { eyeX in
+                Capsule()
+                    .fill(Color(red: 0.93, green: 0.82, blue: 0.70).opacity(0.95))
+                    .frame(width: cardWidth * 0.075,
+                           height: max(2, cardWidth * 0.045 * CGFloat(anim.blink)))
+                    .position(x: cardWidth * CGFloat(eyeX) + anim.sway,
+                              y: imageHeight * 0.42 + anim.bob)
+            }
+        }
+    }
+
+    private var statusDot: some View {
+        VStack {
+            HStack {
+                Spacer()
+                Circle()
+                    .fill(relay.isConnected ? Color.green : Color.gray)
+                    .frame(width: 13, height: 13)
+                    .overlay(Circle().stroke(Color.white, lineWidth: 2))
+                    .padding(10)
+            }
+            Spacer()
+        }
+    }
+
+    private var avatarDragGesture: some Gesture {
+        DragGesture(minimumDistance: 12)
+            .onChanged { value in dragOffset = value.translation }
+            .onEnded { value in finishAvatarDrag(translation: value.translation) }
+    }
+
+    private func finishAvatarDrag(translation: CGSize) {
+        let raw = clamped(CGPoint(x: baseCenter.x + translation.width,
+                                  y: baseCenter.y + translation.height))
+        // التصاق بأقرب زاوية مثل PiP واتساب
+        let snapX = raw.x < containerSize.width / 2 ? cardWidth / 2 + 12 : containerSize.width - cardWidth / 2 - 12
+        let snapY = raw.y < containerSize.height / 2 ? max(raw.y, cardHeight / 2 + 70) : min(raw.y, containerSize.height - cardHeight / 2 - 70)
+        let target = clamped(CGPoint(x: snapX, y: snapY))
+        if containerSize.width > 0, containerSize.height > 0 {
+            storedX = Double(target.x / containerSize.width)
+            storedY = Double(target.y / containerSize.height)
+        }
+        dragOffset = .zero
+    }
+
+    private func controlButton(icon: String, color: Color, label: String,
+                               action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(color)
+                .frame(width: 48, height: 48)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(label)
+    }
+
+    private var controlsRow: some View {
+        HStack(spacing: cardWidth * 0.14) {
+            controlButton(icon: "phone.down.fill", color: .red,
+                          label: "إنهاء وإخفاء نافذة Muse") {
+                call.stopAll()
+                onHangup()
+            }
+            controlButton(icon: call.isListening ? "mic.fill" : "mic.slash.fill",
+                          color: call.isListening ? Color.green : Color.primary,
+                          label: "الميكروفون والمحادثة السريعة") {
+                call.isListening.toggle()
+                onMic()
+            }
+            controlButton(icon: call.isSpeaking ? "speaker.wave.2.fill" : "speaker.slash.fill",
+                          color: call.isSpeaking ? Color.accentColor : Color.primary,
+                          label: "حركة التكلم") {
+                call.setSpeaking(!call.isSpeaking)
+            }
+        }
+        .frame(width: cardWidth - 24, height: 52)
+        .background(Color.white)
+        .clipShape(Capsule())
+        .shadow(color: .black.opacity(0.14), radius: 6, y: 2)
+        .padding(.vertical, 6)
+    }
+
+    private var resizeHandle: some View {
+        VStack {
+            Spacer()
+            HStack {
+                Spacer()
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 30, height: 30)
+                    .background(Color.accentColor.opacity(0.85))
+                    .clipShape(Circle())
+                    .padding(6)
+                    .gesture(resizeDragGesture)
+                    .accessibilityLabel("اسحب لتغيير حجم نافذة Muse")
+            }
+        }
+        .frame(width: cardWidth, height: cardHeight)
+    }
+
+    private var resizeDragGesture: some Gesture {
+        DragGesture(minimumDistance: 2)
+            .onChanged { value in
+                if pinchStartWidth == nil { pinchStartWidth = cardWidth }
+                liveWidth = (pinchStartWidth ?? cardWidth) + value.translation.width
+            }
+            .onEnded { _ in
+                storedWidth = Double(cardWidth)
+                liveWidth = nil
+                pinchStartWidth = nil
+            }
     }
 
     private func waveform(time t: TimeInterval) -> some View {
         HStack(spacing: 3) {
             ForEach(0..<9, id: \.self) { bar in
-                let active = call.isSpeaking || call.isListening
-                let level = active
-                    ? 0.35 + 0.65 * abs(sin(t * 6.0 + Double(bar) * 0.85))
-                    : 0.25 + 0.35 * abs(sin(t * 2.2 + Double(bar) * 0.85))
-                Capsule()
-                    .fill((call.isSpeaking ? Color.accentColor : Color.green).opacity(active ? 0.95 : 0.65))
-                    .frame(width: 4, height: CGFloat(6 + level * 20))
+                waveformBar(bar: bar, time: t)
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 5)
         .background(Color.black.opacity(0.08))
         .clipShape(Capsule())
+    }
+
+    private func waveformBar(bar: Int, time t: TimeInterval) -> some View {
+        let active = call.isSpeaking || call.isListening
+        let level: Double = active
+            ? 0.35 + 0.65 * abs(sin(t * 6.0 + Double(bar) * 0.85))
+            : 0.25 + 0.35 * abs(sin(t * 2.2 + Double(bar) * 0.85))
+        let color: Color = call.isSpeaking ? Color.accentColor : Color.green
+        return Capsule()
+            .fill(color.opacity(active ? 0.95 : 0.65))
+            .frame(width: 4, height: CGFloat(6 + level * 20))
     }
 }
