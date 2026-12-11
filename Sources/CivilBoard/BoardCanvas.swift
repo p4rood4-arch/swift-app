@@ -26,8 +26,102 @@ final class BackgroundView: UIView {
     var lineSpacing: CGFloat = 1.5 { didSet { if oldValue != lineSpacing { setNeedsDisplay() } } }
     var showsMarginGuides = false { didSet { if oldValue != showsMarginGuides { setNeedsDisplay() } } }
     var template: PageTemplate? { didSet { if oldValue != template { setNeedsDisplay() } } }
-    /// صفحة PDF متجهية تُرسم مباشرة بدقة العرض الحالية (لا صورة مكبّرة).
-    var pdfPage: PDFPage? { didSet { setNeedsDisplay() } }
+    /// أصل PDF الخام (لنسخة رسم خلفية آمنة ولمفتاح التخزين المؤقت).
+    var pdfData: Data?
+    /// صفحة PDF: النصية/المتجهية تُرسم مباشرة بدقة العرض (حادة أصلاً)،
+    /// أما الممسوحة ضوئياً (صورة منخفضة الدقة داخل PDF) فالرسم المتجهي
+    /// يكبّر صورتها فقط = ضبابية، لذا تُحسَّن مرة واحدة وتُخزَّن.
+    var pdfPage: PDFPage? { didSet { prepareScanEnhancement(); setNeedsDisplay() } }
+    private var enhancedScanImage: UIImage?
+    private var scanCacheKey: String?
+
+    private func prepareScanEnhancement() {
+        enhancedScanImage = nil
+        scanCacheKey = nil
+        guard let pdfPage, let pdfData else { return }
+        let text = (pdfPage.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.count < 20 else { return }
+        let key = "scan-\(pdfData.count)-\(pdfData.hashValue)-\(Int(pageSize.width))x\(Int(pageSize.height))"
+        scanCacheKey = key
+        if let hit = RenderCache.shared.image(key, make: { nil }) {
+            enhancedScanImage = hit
+            return
+        }
+        let size = pageSize
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let made = RenderCache.shared.image(key) {
+                Self.renderEnhancedScan(pdfData: pdfData, pageSize: size)
+            }
+            guard let made else { return }
+            DispatchQueue.main.async {
+                guard let self, self.scanCacheKey == key else { return }
+                self.enhancedScanImage = made
+                self.setNeedsDisplay()
+            }
+        }
+    }
+
+    private static func renderEnhancedScan(pdfData: Data, pageSize: BoardPageSize) -> UIImage? {
+        guard let doc = PDFDocument(data: pdfData), let page = doc.page(at: 0) else { return nil }
+        let targetWidth = min(pageSize.width * 3, 3600)
+        let scale = targetWidth / max(pageSize.width, 1)
+        let target = CGSize(width: pageSize.width * scale, height: pageSize.height * scale)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let raw = UIGraphicsImageRenderer(size: target, format: format).image { ctx in
+            let context = ctx.cgContext
+            context.setFillColor(UIColor.white.cgColor)
+            context.fill(CGRect(origin: .zero, size: target))
+            context.interpolationQuality = .high
+            let b = page.bounds(for: .mediaBox)
+            let sc = min(target.width / max(b.width, 1), target.height / max(b.height, 1))
+            context.translateBy(x: (target.width - b.width * sc) / 2,
+                                y: target.height - (target.height - b.height * sc) / 2)
+            context.scaleBy(x: sc, y: -sc)
+            context.translateBy(x: -b.minX, y: -b.minY)
+            page.draw(with: .mediaBox, to: context)
+        }
+        return enhanceScanImage(raw, saturation: 0.15)
+    }
+
+    /// تحسين مسح عربي مطبوع: رمادي شبه كامل، تباين، منحنى ناعم يجعل
+    /// الحرف أسود صلباً على أبيض نظيف دون ثنائية قاسية تقتل نقاط
+    /// التشكيل، ثم حدة حواف. لا يخترع تفاصيل غير موجودة في المصدر.
+    static func enhanceScanImage(_ image: UIImage, saturation: Double) -> UIImage {
+        guard let cg = image.cgImage else { return image }
+        var output = CIImage(cgImage: cg)
+        if let controls = CIFilter(name: "CIColorControls") {
+            controls.setValue(output, forKey: kCIInputImageKey)
+            controls.setValue(1.35, forKey: kCIInputContrastKey)
+            controls.setValue(0.04, forKey: kCIInputBrightnessKey)
+            controls.setValue(saturation, forKey: kCIInputSaturationKey)
+            if let next = controls.outputImage { output = next }
+        }
+        if let curve = CIFilter(name: "CIToneCurve") {
+            curve.setValue(output, forKey: kCIInputImageKey)
+            curve.setValue(CIVector(x: 0, y: 0), forKey: "inputPoint0")
+            curve.setValue(CIVector(x: 0.25, y: 0.10), forKey: "inputPoint1")
+            curve.setValue(CIVector(x: 0.5, y: 0.40), forKey: "inputPoint2")
+            curve.setValue(CIVector(x: 0.75, y: 0.84), forKey: "inputPoint3")
+            curve.setValue(CIVector(x: 1, y: 1), forKey: "inputPoint4")
+            if let next = curve.outputImage { output = next }
+        }
+        if let unsharp = CIFilter(name: "CIUnsharpMask") {
+            unsharp.setValue(output, forKey: kCIInputImageKey)
+            unsharp.setValue(2.5, forKey: kCIInputRadiusKey)
+            unsharp.setValue(0.6, forKey: kCIInputIntensityKey)
+            if let next = unsharp.outputImage { output = next }
+        }
+        if let sharpen = CIFilter(name: "CISharpenLuminance") {
+            sharpen.setValue(output, forKey: kCIInputImageKey)
+            sharpen.setValue(0.5, forKey: "inputSharpness")
+            if let next = sharpen.outputImage { output = next }
+        }
+        let context = CIContext(options: [.useSoftwareRenderer: false])
+        guard let result = context.createCGImage(output, from: output.extent) else { return image }
+        return UIImage(cgImage: result, scale: image.scale, orientation: image.imageOrientation)
+    }
     /// خلفية مستوردة نقطية (استيراد قديم بلا أصل PDF): تُرسم مبلّطة أيضاً.
     var importedImage: UIImage? { didSet { setNeedsDisplay() } }
 
@@ -75,7 +169,9 @@ final class BackgroundView: UIView {
         context.setShouldSmoothFonts(true)
         
         context.saveGState()
-        if let pdfPage {
+        if let cg = enhancedScanImage?.cgImage {
+            drawTiled(cg, in: rect, context: context)
+        } else if let pdfPage {
             let b = pdfPage.bounds(for: .mediaBox)
             let sc = min(pageSize.width / max(b.width, 1), pageSize.height / max(b.height, 1))
             context.saveGState()
@@ -85,19 +181,7 @@ final class BackgroundView: UIView {
             pdfPage.draw(with: .mediaBox, to: context)
             context.restoreGState()
         } else if let cg = importedImage?.cgImage {
-            // قصّ مصدر البلاطة فقط: حدة كاملة بلا رسم الصورة كلها كل مرة.
-            let pageRect = pageSize.rect
-            let sx = CGFloat(cg.width) / max(pageRect.width, 1)
-            let sy = CGFloat(cg.height) / max(pageRect.height, 1)
-            let src = CGRect(x: rect.minX * sx, y: rect.minY * sy,
-                             width: rect.width * sx, height: rect.height * sy)
-            if let crop = cg.cropping(to: src.integral) {
-                context.saveGState()
-                context.translateBy(x: rect.minX, y: rect.maxY)
-                context.scaleBy(x: 1, y: -1)
-                context.draw(crop, in: CGRect(x: 0, y: 0, width: rect.width, height: rect.height))
-                context.restoreGState()
-            }
+            drawTiled(cg, in: rect, context: context)
         }
         if showsWritingGuides, pageBackgroundKind == .plain { drawWritingGuides(in: context) }
         
@@ -112,6 +196,21 @@ final class BackgroundView: UIView {
         context.restoreGState()
     }
     
+    /// رسم مبلّط: قصّ مصدر البلاطة فقط، حدة كاملة بلا رسم الصورة كلها.
+    private func drawTiled(_ cg: CGImage, in rect: CGRect, context: CGContext) {
+        let pageRect = pageSize.rect
+        let sx = CGFloat(cg.width) / max(pageRect.width, 1)
+        let sy = CGFloat(cg.height) / max(pageRect.height, 1)
+        let src = CGRect(x: rect.minX * sx, y: rect.minY * sy,
+                         width: rect.width * sx, height: rect.height * sy)
+        guard let crop = cg.cropping(to: src.integral) else { return }
+        context.saveGState()
+        context.translateBy(x: rect.minX, y: rect.maxY)
+        context.scaleBy(x: 1, y: -1)
+        context.draw(crop, in: CGRect(x: 0, y: 0, width: rect.width, height: rect.height))
+        context.restoreGState()
+    }
+
     private func drawMarginBoundaries(in context: CGContext) {
         let writable = PageMetrics.writableRect(for: pageSize, margins: margins)
         context.saveGState()
@@ -561,6 +660,7 @@ final class BoardCanvasHostView: UIView {
         backgroundView.pageBackgroundKind = background.kind
         if background.pdfData != appliedPDFData {
             appliedPDFData = background.pdfData
+            backgroundView.pdfData = background.pdfData
             backgroundView.pdfPage = background.pdfData.flatMap { PDFDocument(data: $0)?.page(at: 0) }
         }
         importedImageView.isHidden = true
@@ -576,26 +676,10 @@ final class BoardCanvasHostView: UIView {
         }
     }
     
-    /// تحسين لطيف للمسحات النقطية منخفضة الدقة فقط (تباين + حدة):
-    /// يزيل الرمادية الباهتة ويقوّي حواف الحروف دون تشويه. الصور
-    /// عالية الدقة وPDF المتجهي لا يُمَسّان أبداً.
+    /// خلفية نقطية مستوردة: نفس تحسين المسح مهما كان حجمها، بتشبع
+    /// أعلى قليلاً حتى لا تموت ألوان الأشكال الملونة.
     private static func enhancedScan(_ image: UIImage) -> UIImage {
-        guard let cg = image.cgImage, cg.width < 2200 else { return image }
-        let input = CIImage(cgImage: cg)
-        guard let controls = CIFilter(name: "CIColorControls") else { return image }
-        controls.setValue(input, forKey: kCIInputImageKey)
-        controls.setValue(1.18, forKey: kCIInputContrastKey)
-        controls.setValue(0.03, forKey: kCIInputBrightnessKey)
-        controls.setValue(0.85, forKey: kCIInputSaturationKey)
-        guard var output = controls.outputImage else { return image }
-        if let sharpen = CIFilter(name: "CISharpenLuminance") {
-            sharpen.setValue(output, forKey: kCIInputImageKey)
-            sharpen.setValue(0.7, forKey: "inputSharpness")
-            if let sharpened = sharpen.outputImage { output = sharpened }
-        }
-        let context = CIContext(options: [.useSoftwareRenderer: false])
-        guard let result = context.createCGImage(output, from: output.extent) else { return image }
-        return UIImage(cgImage: result, scale: image.scale, orientation: image.imageOrientation)
+        BackgroundView.enhanceScanImage(image, saturation: 0.35)
     }
     
     func applyPageSize(_ pageSize: BoardPageSize) {
