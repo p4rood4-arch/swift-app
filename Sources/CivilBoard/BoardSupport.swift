@@ -638,7 +638,7 @@ final class HandwritingRecognizer {
     private func normalizedRecognitionLanguage(_ language: String) -> String {
         let lower = language.lowercased()
         if lower.hasPrefix("ar") {
-            let supported = (try? VNRecognizeTextRequest.supportedRecognitionLanguages()) ?? []
+            let supported = (try? VNRecognizeTextRequest().supportedRecognitionLanguages()) ?? []
             if supported.contains(where: { $0.lowercased().hasPrefix("ar") }) { return "ar-SA" }
         }
         return "en-US"

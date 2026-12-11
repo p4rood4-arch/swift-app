@@ -90,7 +90,7 @@ struct CustomUITextView: UIViewRepresentable {
         uiView.spacing = lineSpacing
         _ = keyboardArabic
         uiView.restyleIfNeeded()
-        if isFirstResponder && !uiView.isFirstResponder && !CustomTextView.focusSuspended { uiView.becomeFirstResponder() }
+        if isFirstResponder && !uiView.isFirstResponder && !CustomTextView.focusSuspended { _ = uiView.becomeFirstResponder() }
         else if !isFirstResponder && uiView.isFirstResponder { uiView.resignFirstResponder() }
     }
     
