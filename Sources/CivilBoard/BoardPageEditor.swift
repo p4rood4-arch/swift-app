@@ -487,7 +487,13 @@ struct BoardPageEditor: View {
                                editingRow: editingCellTableID == table.id ? editingCellRow : nil,
                                editingCol: editingCellTableID == table.id ? editingCellCol : nil,
                                editingDraft: cellDraft,
-                               onTapCell: { row, col in beginCellEditing(table: table, row: row, col: col, page: page) })
+                               onTapCell: { row, col in beginCellEditing(table: table, row: row, col: col, page: page) },
+                               onCommitFractions: { cols, rows in
+                                   var updated = table
+                                   updated.columnFractions = cols
+                                   updated.rowFractions = rows
+                                   session.updateTable(updated, documentID: documentID, pageIndex: pageIndex)
+                               })
                     .frame(width: liveRect.width, height: liveRect.height)
                     .overlay(alignment: .bottomTrailing) {
                         Circle().fill(Color.white).overlay(Circle().stroke(Color.accentColor, lineWidth: 2))
@@ -888,12 +894,19 @@ struct BoardTableView: View {
     var editingCol: Int? = nil
     var editingDraft: String = ""
     var onTapCell: ((Int, Int) -> Void)? = nil
+    /// عند وجوده تظهر مقابض حدود الأعمدة/الصفوف (مثل Pages) ويُحفظ السحب مرة واحدة عند الإفلات.
+    var onCommitFractions: (([CGFloat], [CGFloat]) -> Void)? = nil
+    @Environment(\.layoutDirection) private var layoutDirection
+    @State private var previewColumns: [CGFloat]?
+    @State private var previewRows: [CGFloat]?
     var body: some View {
         GeometryReader { geo in
             let rows = table.rowCount
             let cols = table.columnCount
-            let cellW = geo.size.width / CGFloat(cols)
-            let cellH = geo.size.height / CGFloat(rows)
+            let colFractions = previewColumns ?? table.resolvedColumnFractions
+            let rowFractions = previewRows ?? table.resolvedRowFractions
+            let colX = cumulative(colFractions, total: geo.size.width)
+            let rowY = cumulative(rowFractions, total: geo.size.height)
             let textColor = table.textColorHex.flatMap { UIColor(hex: $0) }.map { Color(uiColor: $0) } ?? Color.black
             ZStack(alignment: .topLeading) {
                 ForEach(0..<rows, id: \.self) { row in
@@ -905,18 +918,68 @@ struct BoardTableView: View {
                             .foregroundStyle(textColor)
                             .lineSpacing(table.fontSize * (table.lineSpacing - 1))
                             .multilineTextAlignment(.center)
-                            .frame(width: cellW, height: cellH)
+                            .frame(width: max(colX[col + 1] - colX[col], 1), height: max(rowY[row + 1] - rowY[row], 1))
                             .background(isEditing ? Color.accentColor.opacity(0.14) : cellBackground(row: row, col: col))
                             .overlay(Rectangle().stroke(isEditing ? Color.accentColor : Color.gray.opacity(0.65), lineWidth: isEditing ? 2 : 0.8))
                             .contentShape(Rectangle())
                             .onTapGesture { onTapCell?(row, col) }
-                            .position(x: cellW * (CGFloat(col) + 0.5), y: cellH * (CGFloat(row) + 0.5))
+                            .position(x: (colX[col] + colX[col + 1]) / 2, y: (rowY[row] + rowY[row + 1]) / 2)
+                    }
+                }
+                if onCommitFractions != nil {
+                    // مقابض حدود الأعمدة على الحافة العلوية، والصفوف على الحافة الجانبية.
+                    ForEach(0..<max(cols - 1, 0), id: \.self) { col in
+                        Capsule().fill(Color.accentColor).frame(width: 6, height: 26)
+                            .frame(width: 30, height: 40).contentShape(Rectangle())
+                            .position(x: colX[col + 1], y: 0)
+                            .highPriorityGesture(DragGesture(minimumDistance: 1)
+                                .onChanged { value in
+                                    let sign: CGFloat = layoutDirection == .rightToLeft ? -1 : 1
+                                    previewColumns = adjusted(table.resolvedColumnFractions, at: col,
+                                                              delta: sign * value.translation.width / max(geo.size.width, 1))
+                                }
+                                .onEnded { _ in
+                                    if let previewColumns { onCommitFractions?(previewColumns, table.resolvedRowFractions) }
+                                    previewColumns = nil
+                                })
+                    }
+                    ForEach(0..<max(rows - 1, 0), id: \.self) { row in
+                        Capsule().fill(Color.accentColor).frame(width: 26, height: 6)
+                            .frame(width: 40, height: 30).contentShape(Rectangle())
+                            .position(x: geo.size.width, y: rowY[row + 1])
+                            .highPriorityGesture(DragGesture(minimumDistance: 1)
+                                .onChanged { value in
+                                    previewRows = adjusted(table.resolvedRowFractions, at: row,
+                                                           delta: value.translation.height / max(geo.size.height, 1))
+                                }
+                                .onEnded { _ in
+                                    if let previewRows { onCommitFractions?(table.resolvedColumnFractions, previewRows) }
+                                    previewRows = nil
+                                })
                     }
                 }
             }
             .background(Color.white)
             .overlay(Rectangle().stroke(Color.gray, lineWidth: 1.2))
         }
+    }
+
+    private func cumulative(_ fractions: [CGFloat], total: CGFloat) -> [CGFloat] {
+        var points: [CGFloat] = [0]
+        for fraction in fractions { points.append(points[points.count - 1] + fraction * total) }
+        points[points.count - 1] = total
+        return points
+    }
+
+    /// نقل نسبة بين جارين مع حد أدنى لكل منهما، والمجموع ثابت.
+    private func adjusted(_ fractions: [CGFloat], at index: Int, delta: CGFloat) -> [CGFloat] {
+        guard fractions.indices.contains(index), fractions.indices.contains(index + 1) else { return fractions }
+        var result = fractions
+        let pair = fractions[index] + fractions[index + 1]
+        let first = min(max(fractions[index] + delta, 0.05), max(pair - 0.05, 0.05))
+        result[index] = first
+        result[index + 1] = pair - first
+        return result
     }
 
     private func isBoldCell(row: Int, col: Int) -> Bool {
@@ -1149,18 +1212,22 @@ struct BoardTableEditorView: View {
     }
 
     private func addRow() {
+        table.rowFractions = nil
         table.normalizeCells()
         table.cells.append(Array(repeating: "", count: table.columnCount))
         table.h += max(table.fontSize * table.lineSpacing * 1.6, 24)
     }
     private func removeRow() {
+        table.rowFractions = nil
         if table.cells.count > 1 { table.cells.removeLast() }
     }
     private func addColumn() {
+        table.columnFractions = nil
         table.normalizeCells()
         for i in table.cells.indices { table.cells[i].append("") }
     }
     private func removeColumn() {
+        table.columnFractions = nil
         table.normalizeCells()
         if table.columnCount > 1 {
             for i in table.cells.indices { table.cells[i].removeLast() }
@@ -1214,11 +1281,36 @@ struct BoardShapeGalleryView: View {
 struct BoardTableGalleryView: View {
     @Environment(\.dismiss) private var dismiss
     let onPick: (Int, Int, Int) -> Void
+    @State private var customRows = 4
+    @State private var customColumns = 4
+    @State private var customStyle = 0
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text("الجداول").font(.headline)
+                    Text("جدول بمقاسك").font(.headline)
+                    HStack(spacing: 18) {
+                        Stepper("الصفوف: \(customRows)", value: $customRows, in: 1...20)
+                        Stepper("الأعمدة: \(customColumns)", value: $customColumns, in: 1...10)
+                    }
+                    Picker("النمط", selection: $customStyle) {
+                        Text("عنوان").tag(0)
+                        Text("متناوب").tag(1)
+                        Text("عنوان وعمود").tag(2)
+                        Text("بسيط").tag(3)
+                    }
+                    .pickerStyle(.segmented)
+                    BoardTableView(table: BoardTableObject(rect: CGRect(x: 0, y: 0, width: 320, height: 150), rows: customRows, columns: customColumns, style: customStyle))
+                        .frame(height: 150)
+                    Button {
+                        onPick(customRows, customColumns, customStyle)
+                        dismiss()
+                    } label: {
+                        Label("إدراج الجدول في الصفحة", systemImage: "tablecells")
+                            .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 12)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Text("أو قالب جاهز بنقرة واحدة").font(.headline)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 14)], spacing: 14) {
                         preset(title: "عنوان رمادي ٤×٥", rows: 5, cols: 4, style: 0)
                         preset(title: "عنوان وعمود ٤×٥", rows: 5, cols: 4, style: 2)
@@ -1227,7 +1319,7 @@ struct BoardTableGalleryView: View {
                         preset(title: "كبير ٥×٦", rows: 6, cols: 5, style: 0)
                         preset(title: "متناوب ٣×٦", rows: 6, cols: 3, style: 1)
                     }
-                    Text("الافتراضي: Times New Roman، حجم ١٢، تباعد أسطر ١٫٥٠. الجدول يُدرج بعرض الهوامش. انقر أي خلية للكتابة فيها مباشرة، واضغط مطولاً لإعدادات الصفوف والأعمدة والنمط، وزر X لحذفه.")
+                    Text("الافتراضي: Times New Roman، حجم ١٢، تباعد أسطر ١٫٥٠. الجدول يُدرج بعرض الهوامش ولا يخرج عنها أبداً. انقر أي خلية للكتابة فيها مباشرة، واسحب مقابض الحدود الزرقاء لتغيير عرض عمود أو ارتفاع صف، واضغط مطولاً للإعدادات، وزر X لحذفه.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .padding()

@@ -265,7 +265,7 @@ struct GlobalKeyboardView: View {
                 formatButton("textformat.size.larger", s) { CustomTextView.current?.adjustFontSize(by: 2) }
                 formatButton("list.bullet", s) { CustomTextView.current?.toggleList(numbered: false) }
                 formatButton("list.number", s) { CustomTextView.current?.toggleList(numbered: true) }
-                formatButton("tablecells", s) { CustomTextView.current?.insertTable() }
+                formatButton("tablecells", s) { NotificationCenter.default.post(name: .civilBoardInsertTable, object: nil) }
                 formatButton("eraser", s) { CustomTextView.current?.clearFormatting() }
             }
             .padding(.horizontal, 16 * s)

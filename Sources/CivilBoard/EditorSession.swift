@@ -222,6 +222,19 @@ final class EditorSession: ObservableObject {
         let beforeExtras = documents[di].pages[pageIndex].extras
         let beforeDrawing = documents[di].pages[pageIndex].drawingData
         mutate(&documents[di].pages[pageIndex])
+        // الجدول لا يخرج عن الهوامش أبداً مهما كان مصدر التعديل (سحب/تكبير/MCP/محرر).
+        let writable = PageMetrics.writableRect(for: documents[di].pages[pageIndex].pageSize,
+                                                margins: documents[di].pages[pageIndex].margins)
+        for ti in documents[di].pages[pageIndex].extras.tables.indices {
+            var t = documents[di].pages[pageIndex].extras.tables[ti]
+            t.normalizeCells(); t.normalizeFractions()
+            let w = min(max(t.w, 80), writable.width)
+            let h = min(max(t.h, 50), writable.height)
+            let x = min(max(t.x, writable.minX), max(writable.maxX - w, writable.minX))
+            let y = min(max(t.y, writable.minY), max(writable.maxY - h, writable.minY))
+            t.setRect(CGRect(x: x, y: y, width: w, height: h))
+            documents[di].pages[pageIndex].extras.tables[ti] = t
+        }
         documents[di].pages[pageIndex].extras.pageNumber = pageIndex + 1
         let afterExtras = documents[di].pages[pageIndex].extras
         let afterDrawing = documents[di].pages[pageIndex].drawingData
@@ -1144,7 +1157,7 @@ extension EditorSession {
         performPageEdit(documentID: documentID, pageIndex: pageIndex, actionName: "إضافة جدول") { page in
             // الجدول بعرض الهوامش بالضبط: يبدأ من الهامش الأيسر وينتهي عند الأيمن.
             let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
-            let height = max(CGFloat(rows) * PageMetrics.fontSize * PageMetrics.lineSpacingMultiplier * 1.6, 70)
+            let height = min(max(CGFloat(rows) * PageMetrics.fontSize * PageMetrics.lineSpacingMultiplier * 1.6, 70), writable.height)
             var y = writable.minY
             if let last = page.extras.tables.max(by: { $0.rect.maxY < $1.rect.maxY }) {
                 y = min(last.rect.maxY + 12, max(writable.maxY - height, writable.minY))

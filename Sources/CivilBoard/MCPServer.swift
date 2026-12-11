@@ -1477,6 +1477,50 @@ enum MCPTools {
              "inputSchema": schema([
                 "category": prop("string", "Optional single category; omit for all")
              ])],
+            ["name": "open_academic_studio",
+             "description": "Open the Iraqi Academic Studio in front of Omar: seminar / master thesis / PhD dissertation / graduation project templates built to Iraqi university standards (A4, 3.5cm binding margin, 2.5cm others, chapter 20 bold, headings 18/16 bold, body 14 Arabic or 12 English, 1.5 spacing, table captions above, figure captions below), created as a NEW file beside his current document in split screen.",
+             "inputSchema": schema([:])],
+            ["name": "academic_standards",
+             "description": "Get the full Iraqi academic formatting standards CivilBoard applies (margins, fonts, sizes, spacing, heading numbering, page numbering roman/arabic, table/figure captions, equations, references, thesis structure). ALWAYS read this before writing or rewriting a seminar, master thesis or PhD dissertation for Omar. kind: seminar/master/phd/graduation, language: ar/en.",
+             "inputSchema": schema([
+                "kind": prop("string", "seminar, master, phd or graduation"),
+                "language": prop("string", "ar or en")
+             ])],
+            ["name": "create_academic_document",
+             "description": "Create a NEW Iraqi-standard academic document (seminar/master/phd/graduation) with cover page, abstract, contents, lists of tables/figures, nomenclature, chapter skeleton, references and appendices, opened BESIDE Omar's current document in split screen (beside_current default true) so he watches the original while you write. Then fill it in chunks with academic_append. Pass title/author/supervisor/university/college/department/year/language.",
+             "inputSchema": schema([
+                "kind": prop("string", "seminar, master, phd or graduation"),
+                "title": prop("string", "Document title"),
+                "author": prop("string", "Researcher name"),
+                "supervisor": prop("string", "Supervisor name"),
+                "university": prop("string", "University name"),
+                "college": prop("string", "College, default كلية الهندسة"),
+                "department": prop("string", "Department, default قسم الهندسة المدنية"),
+                "year": prop("string", "Year"),
+                "language": prop("string", "ar or en"),
+                "beside_current": prop("boolean", "Open beside current document in split screen, default true")
+             ])],
+            ["name": "academic_rewrite",
+             "description": "ACADEMIC REWRITE beside the original: you supply the rewritten text, CivilBoard creates a NEW file next to Omar's displayed document in split screen, formatted to Iraqi academic standards (bold numbered headings, justified body, 3.5/2.5cm margins, captions). Structure text with # chapter, ## heading, ### subheading, - list item, lines starting جدول/Table = table caption above, شكل/Figure = figure caption below, [1] = reference. Use when Omar asks to rewrite his document academically, or to write a seminar/thesis from his material.",
+             "inputSchema": schema([
+                "title": prop("string", "New file title"),
+                "text": prop("string", "Full rewritten structured text"),
+                "kind": prop("string", "seminar, master, phd or graduation"),
+                "language": prop("string", "ar or en"),
+                "beside_current": prop("boolean", "Open beside current document, default true")
+             ], required: ["text"])],
+            ["name": "academic_append",
+             "description": "Append the next chunk of academically formatted pages to an academic document (default: the split-screen secondary file, or document_id from create_academic_document/academic_rewrite). Same #/##/###/-/caption/reference structure. Write long theses chunk by chunk with this, checking academic_standards first.",
+             "inputSchema": schema([
+                "text": prop("string", "Next structured chunk"),
+                "document_id": prop("string", "Target document UUID, optional"),
+                "language": prop("string", "ar or en")
+             ], required: ["text"])],
+            ["name": "academic_apply_format",
+             "description": "Apply Iraqi academic page format to Omar's current document in place: 3.5cm binding margin, 2.5cm other margins, 1.5 line spacing, no writing guides, tables clamped inside margins.",
+             "inputSchema": schema([
+                "language": prop("string", "ar or en")
+             ])],
             ["name": "build_map_from_cards",
              "description": "Auto-build the knowledge map from Omar's Living Memory flashcards (topic -> cards, mastered ones marked learned) and open it unless open=false.",
              "inputSchema": schema([
@@ -2837,6 +2881,7 @@ final class MuseRelayManager: ObservableObject {
 
     private var streamTask: Task<Void, Never>?
     private var seenMessageIDs: Set<String> = []
+    private var seenMessageOrder: [String] = []
     private var lastMessageID: String?
 
     private init() {}
@@ -2868,7 +2913,7 @@ final class MuseRelayManager: ObservableObject {
                 }
                 if Task.isCancelled { return }
                 try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
-                backoff = min(backoff * 2, 60)
+                backoff = min(backoff * 2, 15)
             }
         }
     }
@@ -2883,6 +2928,7 @@ final class MuseRelayManager: ObservableObject {
     func restart() {
         stop()
         seenMessageIDs.removeAll()
+        seenMessageOrder.removeAll()
         lastMessageID = nil
         start()
     }
@@ -2894,7 +2940,7 @@ final class MuseRelayManager: ObservableObject {
         }
         guard let url = URL(string: urlString) else { return }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 3600
+        request.timeoutInterval = 180
         request.setValue("CivilBoard", forHTTPHeaderField: "User-Agent")
         let (bytes, response) = try await URLSession.shared.bytes(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
@@ -2902,8 +2948,12 @@ final class MuseRelayManager: ObservableObject {
         }
         isConnected = true
         statusMessage = "متصل تلقائياً بـ Muse (بلا نفق)"
-        await publish(["kind": "presence", "status": "online",
-                       "app": "CivilBoard", "time": ISO8601DateFormatter().string(from: Date())])
+        // الحضور لا يعطّل قراءة الأوامر: يُنشر بالتوازي مع بدء الاستماع.
+        Task { @MainActor in
+            await self.publish(["kind": "presence", "status": "online",
+                                "app": "CivilBoard",
+                                "time": ISO8601DateFormatter().string(from: Date())])
+        }
         for try await line in bytes.lines {
             if Task.isCancelled { return }
             handleNtfyLine(line)
@@ -2920,7 +2970,12 @@ final class MuseRelayManager: ObservableObject {
         if let id = object["id"] as? String {
             if seenMessageIDs.contains(id) { return }
             seenMessageIDs.insert(id)
-            if seenMessageIDs.count > 500 { seenMessageIDs.removeAll() }
+            seenMessageOrder.append(id)
+            if seenMessageOrder.count > 500 {
+                let dropped = seenMessageOrder.prefix(seenMessageOrder.count - 500)
+                for old in dropped { seenMessageIDs.remove(old) }
+                seenMessageOrder.removeFirst(seenMessageOrder.count - 500)
+            }
             lastMessageID = id
         }
         guard let payloadData = message.data(using: .utf8),
@@ -2946,6 +3001,30 @@ final class MuseRelayManager: ObservableObject {
                     await self.publish(["kind": "result", "id": callID, "name": name,
                                         "ok": false, "text": error.localizedDescription])
                 }
+            }
+        case "batch":
+            // عدة أدوات برسالة واحدة ونتيجة واحدة: رحلة شبكة واحدة بدل رحلة لكل خطوة.
+            let callID = Self.idString(payload["id"])
+            let calls = payload["calls"] as? [[String: Any]] ?? []
+            Task { @MainActor in
+                var parts: [String] = []
+                var allOK = true
+                for call in calls {
+                    let name = call["name"] as? String ?? ""
+                    let arguments = call["arguments"] as? [String: Any] ?? [:]
+                    do {
+                        let text = try await MCPTools.callTool(name: name, args: arguments)
+                        parts.append("[\(name)] OK\n\(text)")
+                    } catch let error as MCPToolError {
+                        allOK = false
+                        parts.append("[\(name)] ERROR\n\(error.message)")
+                    } catch {
+                        allOK = false
+                        parts.append("[\(name)] ERROR\n\(error.localizedDescription)")
+                    }
+                }
+                await self.publish(["kind": "result", "id": callID, "name": "batch",
+                                    "ok": allOK, "text": parts.joined(separator: "\n\n")])
             }
         case "chat":
             let from = payload["from"] as? String ?? "muse"
@@ -2975,10 +3054,19 @@ final class MuseRelayManager: ObservableObject {
         guard let url = URL(string: "https://ntfy.envs.net/\(eventTopic)") else { return }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        request.timeoutInterval = 10
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("CivilBoard", forHTTPHeaderField: "Title")
         request.httpBody = MCPServerManager.jsonData(payload)
-        _ = try? await URLSession.shared.data(for: request)
+        // محاولة ثانية واحدة: نتيجة ضائعة تعني انتظاراً وإعادة من Muse (بطء محسوس).
+        for attempt in 0...1 {
+            if attempt == 1 { try? await Task.sleep(nanoseconds: 400_000_000) }
+            if let (_, response) = try? await URLSession.shared.data(for: request),
+               let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                return
+            }
+        }
+        statusMessage = "تعذّر إرسال نتيجة إلى Muse، تحقق من الاتصال"
     }
 
     func sendChat(_ text: String) {

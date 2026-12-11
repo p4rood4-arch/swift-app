@@ -49,7 +49,7 @@ struct BoardEditorView: View {
     @StateObject private var mcpServer = MCPServerManager.shared
     @StateObject private var museRelay = MuseRelayManager.shared
     @StateObject private var audioRecorder = AudioAnchorRecorder.shared
-    @AppStorage("CivilBoard.ToolbarOrder") private var toolbarOrderString: String = "pages,split,record,audioRecord,camera,select,pen,highlighter,pointer,search,settings"
+    @AppStorage("CivilBoard.ToolbarOrder") private var toolbarOrderString: String = "pages,split,record,audioRecord,camera,shapes,tables,select,pen,handwriting,highlighter,pointer,search,muse,settings"
     @State private var deleteSelectionRequest = 0
     @State private var activePane = 0
     @State private var message: String?
@@ -328,6 +328,10 @@ struct BoardEditorView: View {
         }
         .onChange(of: activeDocumentForPane) { _, _ in loadLastToolForActiveDocument() }
         .onChange(of: tool) { _, newTool in if let documentID = activeDocumentForPane { session.setLastTool(newTool, for: documentID) } }
+        .onReceive(NotificationCenter.default.publisher(for: .civilBoardInsertTable)) { _ in
+            commitPageText()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { showTableGallery = true }
+        }
     }
     
     private func commitPageText() {
@@ -369,7 +373,13 @@ struct BoardEditorView: View {
     
     private var bottomToolbar: some View {
         HStack(spacing: 8) {
-            if showPageList { pageListTrashButton } else { ForEach(toolbarOrder) { item in toolbarItemView(item) } }
+            if showPageList { pageListTrashButton } else {
+                // شريط قابل للتمرير: كل الأيقونات (ومنها الجداول) تصل إليها دائماً حتى بالوضع العمودي.
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) { ForEach(toolbarOrder) { item in toolbarItemView(item) } }
+                        .padding(.vertical, 2)
+                }
+            }
             Spacer(minLength: 0)
             if !showPageList { pageNavigationCluster }
         }.padding(.horizontal, 16).frame(maxWidth: .infinity, minHeight: 50).background(.ultraThinMaterial).shadow(color: .black.opacity(0.08), radius: 10, y: -2).environment(\.layoutDirection, .leftToRight)

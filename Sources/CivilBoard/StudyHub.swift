@@ -73,6 +73,11 @@ struct StudyHubView: View {
                              detail: "٤٨ رمزاً ومصطلحاً عربي/إنجليزي بوحداته وقوانينه") {
                             CivilGlossaryStore.shared.isPresented = true
                         }
+                        card(symbol: "building.columns.fill", color: .indigo,
+                             title: "الاستوديو الأكاديمي",
+                             detail: "سمنر وماجستير ودكتوراه بمواصفات الجامعات العراقية بجانب مستندك") {
+                            AcademicStudioStore.shared.isPresented = true
+                        }
                         card(symbol: "bolt.fill", color: .cyan,
                              title: "الاستدعاء الفوري",
                              detail: "ابحث في صفحاتك وبطاقاتك وخريطتك معاً") {

@@ -17,7 +17,9 @@ enum WordPointerSegment {
     case line(rects: [CGRect], label: String?, seconds: Double, rtl: Bool)
     var seconds: Double {
         switch self {
-        case .words(let items, _, _): return items.reduce(0) { $0 + $1.dwell }
+        // +0.2 وقفة آخر كلمة: محسوبة هنا حتى لا يتأخر المؤشر عن الكلام
+        // تراكمياً عبر مقاطع التتابع ولا تعود النافذة قبل انتهائه.
+        case .words(let items, _, _): return items.reduce(0) { $0 + $1.dwell } + 0.2
         case .line(_, _, let s, _): return s
         }
     }
@@ -77,10 +79,31 @@ final class WordPointerState: ObservableObject {
         ClaudePointerState.shared.clear()
         self.documentID = documentID
         self.pageIndex = pageIndex
+        // شرح جديد يبدأ من كلمته الأولى مباشرة: نقطة نهاية شرح سابق
+        // (ربما صفحة أخرى) كانت تجعل المؤشر يطير عبر الصفحة إليها.
+        lastPoint = nil
+        glideFrom = nil
         task = Task { @MainActor in
             if startDelay > 0 { try? await Task.sleep(nanoseconds: UInt64(startDelay * 1e9)) }
-            for segment in segments {
+            for (segmentIndex, segment) in segments.enumerated() {
                 if Task.isCancelled { return }
+                // النافذة تبتعد عن سطر كل مقطع لا الأول فقط: تتابع ينزل
+                // لسطر سفلي كانت النافذة تغطيه وهي مبتعدة عن السطر الأول.
+                if segmentIndex > 0, let pageSize {
+                    let rect: CGRect?
+                    switch segment {
+                    case .words(let segItems, _, _): rect = segItems.first?.rect
+                    case .line(let rects, _, _, _): rect = rects.first
+                    }
+                    if let rect {
+                        let remaining = segments[segmentIndex...]
+                            .reduce(0) { $0 + $1.seconds }
+                        ClaudeWindowState.shared.avoidFocus(
+                            fractionX: Double(rect.midX / max(pageSize.width, 1)),
+                            fractionY: Double(rect.midY / max(pageSize.height, 1)),
+                            seconds: remaining)
+                    }
+                }
                 switch segment {
                 case .words(let wordItems, let segLabel, let rtl):
                     ClaudePointerState.shared.clear()
@@ -106,7 +129,7 @@ final class WordPointerState: ObservableObject {
                         }
                     }
                     // وقفة قصيرة على آخر كلمة قبل الانتقال/الاختفاء
-                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    try? await Task.sleep(nanoseconds: 200_000_000)
                     items = []
                     currentIndex = -1
                     label = nil
@@ -141,6 +164,7 @@ final class WordPointerState: ObservableObject {
         documentID = nil
         pageIndex = -1
         glideFrom = nil
+        lastPoint = nil
     }
 }
 
@@ -178,7 +202,9 @@ struct WordPointerOverlay: View {
         let start = WordPointerState.anchor(for: rect, rtl: state.rightToLeft)
         // مدة الانزلاق بحسب المسافة: كلمة مجاورة انزلاق قصير، وانتقال
         // لسطر جديد أطول قليلاً، وبسقف من مدة نطق الكلمة حتى لا يسبق الصوت.
-        var glide = min(0.30, item.dwell * 0.45)
+        // سقف أقصر: التظليل ينتقل فوراً، فانزلاق طويل يجعل السهم
+        // متأخراً عن الكلمة المنطوقة رغم صحة الجدولة.
+        var glide = min(0.20, item.dwell * 0.35)
         if let from = state.glideFrom {
             let distance = hypot(start.x - from.x, start.y - from.y)
             glide = min(glide, max(0.12, Double(distance) / 1400))
@@ -265,8 +291,12 @@ struct WordPointerOverlay: View {
                 .padding(.vertical, 4)
                 .background(Capsule().fill(Color.orange))
                 .shadow(radius: 3)
+                // قرب أعلى الصفحة تنقلب الفقاعة تحت السطر بدل أن
+                // تُقصّ فوقه وتغطي فقاعة الشرح.
                 .position(x: min(max(item.rect.midX, 60), max(pageSize.width - 60, 60)),
-                          y: max(item.rect.minY - 20, 15))
+                          y: item.rect.minY < 76
+                              ? item.rect.maxY + 20
+                              : item.rect.minY - 20)
                 .environment(\.layoutDirection, state.rightToLeft ? .rightToLeft : .leftToRight)
         }
     }
@@ -283,7 +313,9 @@ struct WordPointerOverlay: View {
                 .background(Capsule().fill(Color.blue))
                 .shadow(radius: 3)
                 .position(x: min(max(first.rect.midX, 80), max(pageSize.width - 80, 80)),
-                          y: max(first.rect.minY - 52, 16))
+                          y: first.rect.minY < 76
+                              ? first.rect.maxY + 52
+                              : first.rect.minY - 52)
                 .environment(\.layoutDirection, .rightToLeft)
         }
     }
@@ -380,6 +412,18 @@ extension MCPTools {
                 }
             }
         }
+        // byWords يحذف الترقيم: نلصقه بالكلمة السابقة حتى تحسب
+        // وقفة نطقه (فاصلة/نقطة) في مدة وقوف المؤشر عليها.
+        let trailingPunctuation: Set<Character> = [".", ",", "،", "؟", "?", "!", ";", "؛", ":"]
+        ranges = ranges.map { entry in
+            var end = entry.1.upperBound
+            while end < full.endIndex, trailingPunctuation.contains(full[end]) {
+                end = full.index(after: end)
+            }
+            if end == entry.1.upperBound { return entry }
+            let range = entry.1.lowerBound..<end
+            return (String(full[range]), range)
+        }
         let rtl = full.unicodeScalars.contains { (0x0600...0x06FF).contains($0.value) }
         let fallback = proportionalBoxes(words: ranges.map(\.0), lineBox: lineBox, rtl: rtl)
         var words: [OCRWordBox] = []
@@ -419,12 +463,29 @@ extension MCPTools {
     /// يطيل النطق قليلاً لا كحرف كامل).
     static func naturalWordDwell(_ word: String) -> Double {
         var chars = 0.0
+        var pause = 0.0
         for scalar in word.unicodeScalars {
             let v = scalar.value
             let isDiacritic = (0x064B...0x0652).contains(v) || v == 0x0670
-            chars += isDiacritic ? 0.5 : 1
+            // رقم أو رمز هندسي يُنطق كلمة كاملة (600، σ، ٪) لا حرفاً.
+            let isDigit = (0x30...0x39).contains(v) || (0x660...0x669).contains(v)
+            let isSymbol = v == 0x3C3 || v == 0x3C4 || v == 0x25 || v == 0xB0
+            if isDiacritic {
+                chars += 0.5
+            } else if isDigit || isSymbol {
+                chars += 2.2
+            } else {
+                chars += 1
+            }
+            // وقفة النطق بعد الترقيم جزء من زمن الكلمة، وإلا سبق
+            // المؤشرُ الصوتَ عند كل فاصلة ونقطة.
+            if v == 0x2E || v == 0x61F || v == 0x3F || v == 0x21 {
+                pause = max(pause, 0.32)
+            } else if v == 0x60C || v == 0x2C || v == 0x61B || v == 0x3A {
+                pause = max(pause, 0.16)
+            }
         }
-        return 0.35 + max(chars, 1) * 0.045
+        return 0.35 + max(chars, 1) * 0.045 + pause
     }
 
     /// يوزّع مدة كلية (seconds أو زمن كلام الشرح) على الكلمات تناسبياً مع
@@ -434,7 +495,13 @@ extension MCPTools {
         let naturalTotal = max(natural.reduce(0, +), 0.001)
         if let totalSeconds, totalSeconds > 0 {
             let total = min(max(totalSeconds, 0.8), 180)
-            return natural.map { max($0 / naturalTotal * total, 0.12) }
+            // حد أدنى لكل كلمة ثم إعادة تطبيع: المجموع يساوي زمن
+            // الكلام تماماً، فلا يتجاوزه المؤشر في سطر طويل قصير المدة
+            // (كان حد 0.12 وحده يضيف ثوانٍ فوق الكلام).
+            let floor = min(0.10, total / Double(max(words.count, 1)) * 0.5)
+            let raised = natural.map { max($0 / naturalTotal * total, floor) }
+            let raisedTotal = max(raised.reduce(0, +), 0.001)
+            return raised.map { $0 / raisedTotal * total }
         }
         let divisor = min(max(pace ?? 1, 0.2), 2)
         return natural.map { min(max($0 / divisor, 0.22), 2.5) }

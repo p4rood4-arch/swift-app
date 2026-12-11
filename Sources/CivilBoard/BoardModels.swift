@@ -2,6 +2,11 @@ import Foundation
 import UIKit
 import PencilKit
 
+extension Notification.Name {
+    /// زر الجدول في الكيبورد يطلب جدولاً حقيقياً (لا نصاً مرسوماً).
+    static let civilBoardInsertTable = Notification.Name("CivilBoard.InsertTable")
+}
+
 enum BoardTool: String, Codable, CaseIterable, Identifiable {
     case none
     case select
@@ -593,6 +598,9 @@ struct BoardTableObject: Identifiable, Codable, Equatable {
     var fontSize: CGFloat
     var lineSpacing: CGFloat
     var textColorHex: String?
+    /// نسب عرض الأعمدة وارتفاع الصفوف (مجموعها ١)؛ nil = متساوية. اختيارية لتوافق الملفات القديمة.
+    var columnFractions: [CGFloat]?
+    var rowFractions: [CGFloat]?
     init(id: UUID = UUID(), rect: CGRect, rows: Int = 4, columns: Int = 4, style: Int = 0) {
         self.id = id
         let r = rect.standardized
@@ -614,6 +622,23 @@ struct BoardTableObject: Identifiable, Codable, Equatable {
         let cols = columnCount
         cells = cells.map { row in row + Array(repeating: "", count: max(cols - row.count, 0)) }
         if cells.isEmpty { cells = [[""]] }
+    }
+    /// نسب صالحة دائماً: العدد الصحيح، كل نسبة ≥ ٠٫٠٥، والمجموع ١.
+    static func resolvedFractions(_ fractions: [CGFloat]?, count: Int) -> [CGFloat] {
+        let n = max(count, 1)
+        guard let fractions, fractions.count == n else {
+            return Array(repeating: 1 / CGFloat(n), count: n)
+        }
+        let clamped = fractions.map { max($0, 0.05) }
+        let total = clamped.reduce(0, +)
+        guard total > 0 else { return Array(repeating: 1 / CGFloat(n), count: n) }
+        return clamped.map { $0 / total }
+    }
+    var resolvedColumnFractions: [CGFloat] { Self.resolvedFractions(columnFractions, count: columnCount) }
+    var resolvedRowFractions: [CGFloat] { Self.resolvedFractions(rowFractions, count: rowCount) }
+    mutating func normalizeFractions() {
+        if columnFractions != nil { columnFractions = resolvedColumnFractions }
+        if rowFractions != nil { rowFractions = resolvedRowFractions }
     }
 }
 

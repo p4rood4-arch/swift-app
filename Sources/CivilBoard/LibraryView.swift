@@ -159,7 +159,17 @@ struct LibraryView: View {
     @ViewBuilder
     private var mainContent: some View {
         let items = library.children(of: currentFolderID)
-        if items.isEmpty { Color.clear } else {
+        if items.isEmpty {
+            VStack(spacing: 14) {
+                Image(systemName: "folder.badge.plus").font(.system(size: 52, weight: .light)).foregroundStyle(.secondary)
+                Text("مكتبتك فارغة هنا").font(.headline)
+                Text("اسحب ملفات PDF من تطبيق «الملفات» وأفلتها هنا، أو اضغط زر الاستيراد بالأسفل لاختيار عدة ملفات دفعة واحدة.")
+                    .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal, 40)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .onDrop(of: [.pdf, .fileURL], isTargeted: nil) { providers in importDroppedFiles(providers) }
+        } else {
             ScrollView {
                 LazyVGrid(columns: columns, spacing: 24) {
                     ForEach(items) { item in
@@ -175,7 +185,10 @@ struct LibraryView: View {
                     }
                 }.padding(24).animation(.interactiveSpring(response: 0.25, dampingFraction: 0.85), value: library.items)
             }
-            .onDrop(of: [.text], isTargeted: nil) { providers in
+            .onDrop(of: [.text, .pdf, .fileURL], isTargeted: nil) { providers in
+                if providers.contains(where: { $0.hasItemConformingToTypeIdentifier(UTType.pdf.identifier) || $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) {
+                    return importDroppedFiles(providers)
+                }
                 guard let provider = providers.first else { return false }
                 _ = provider.loadObject(ofClass: NSString.self) { string, _ in
                     if let string = string as? String, let draggedID = UUID(uuidString: string) {
@@ -267,7 +280,13 @@ struct LibraryView: View {
     private func menu(for item: LibraryItem) -> some View {
         Button { renamingItemID = item.id; renameText = item.name } label: { Label("إعادة تسمية", systemImage: "pencil") }
         if item.isFolder { Button { exportFolder(item.id) } label: { Label("تصدير المجلد", systemImage: "square.and.arrow.up") } }
-        else if let docID = item.documentID { Button { exportSingleDocumentPDF(docID) } label: { Label("تصدير PDF", systemImage: "square.and.arrow.up") } }
+        else if let docID = item.documentID {
+            Button { exportSingleDocumentPDF(docID) } label: { Label("تصدير إلى الملفات PDF", systemImage: "folder") }
+            Button { shareSingleDocumentPDF(docID) } label: { Label("مشاركة PDF", systemImage: "square.and.arrow.up") }
+        } else if item.isPDF {
+            Button { if let url = library.fileURL(for: item) { FileExporter.export(url) } } label: { Label("تصدير إلى الملفات", systemImage: "folder") }
+            Button { if let url = library.fileURL(for: item) { ShareSheetPresenter.present([url]) } } label: { Label("مشاركة", systemImage: "square.and.arrow.up") }
+        }
         Divider()
         Button(role: .destructive) { library.moveToTrash(item.id) } label: { Label("نقل إلى السلة", systemImage: "trash") }
     }
@@ -350,9 +369,71 @@ struct LibraryView: View {
     
     private func handleImport(_ result: Result<[URL], Error>) {
         switch result {
-        case .success(let urls): for url in urls { _ = try? library.importPDF(from: url, into: currentFolderID) }
+        case .success(let urls): importURLs(urls)
         case .failure(let error): message = error.localizedDescription
         }
+    }
+
+    /// استيراد جماعي من تطبيق الملفات: يمنع تكرار نفس الاسم في نفس المجلد ويُبلغ عمر بالنتيجة.
+    private func importURLs(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        isBusy = true
+        var imported = 0
+        var skipped = 0
+        var failed = 0
+        var existingNames = Set(library.children(of: currentFolderID).map { $0.name.lowercased() })
+        for url in urls {
+            let displayName = url.deletingPathExtension().lastPathComponent
+            if existingNames.contains(displayName.lowercased()) { skipped += 1; continue }
+            do {
+                _ = try library.importPDF(from: url, into: currentFolderID)
+                existingNames.insert(displayName.lowercased())
+                imported += 1
+            } catch { failed += 1 }
+        }
+        isBusy = false
+        var parts: [String] = []
+        if imported > 0 { parts.append("استُورد \(imported) ملف بنجاح") }
+        if skipped > 0 { parts.append("تُرك \(skipped) موجود أصلاً بنفس الاسم") }
+        if failed > 0 { parts.append("تعذّر استيراد \(failed)") }
+        if !parts.isEmpty { message = parts.joined(separator: "، ") + "." }
+    }
+
+    /// سحب ملفات PDF من تطبيق الملفات وإفلاتها في المكتبة (Split View على الآيباد).
+    private func importDroppedFiles(_ providers: [NSItemProvider]) -> Bool {
+        let pdfProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.pdf.identifier) || $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !pdfProviders.isEmpty else { return false }
+        isBusy = true
+        Task { @MainActor in
+            var urls: [URL] = []
+            for provider in pdfProviders {
+                if let url = await loadDroppedPDF(provider) { urls.append(url) }
+            }
+            isBusy = false
+            if urls.isEmpty { message = "تعذّر قراءة الملفات المسحوبة. جرّب زر الاستيراد بالأسفل." }
+            else { importURLs(urls) }
+        }
+        return true
+    }
+
+    private func loadDroppedPDF(_ provider: NSItemProvider) async -> URL? {
+        await withCheckedContinuation { continuation in
+            let typeID = provider.hasItemConformingToTypeIdentifier(UTType.pdf.identifier) ? UTType.pdf.identifier : UTType.fileURL.identifier
+            provider.loadFileRepresentation(forTypeIdentifier: typeID) { url, _ in
+                guard let url, url.pathExtension.lowercased() == "pdf" else { continuation.resume(returning: nil); return }
+                let dest = FileManager.default.temporaryDirectory.appendingPathComponent(url.lastPathComponent)
+                try? FileManager.default.removeItem(at: dest)
+                do { try FileManager.default.copyItem(at: url, to: dest); continuation.resume(returning: dest) }
+                catch { continuation.resume(returning: nil) }
+            }
+        }
+    }
+
+    private func shareSingleDocumentPDF(_ docID: UUID) {
+        guard let item = library.item(forDocumentID: docID) else { message = "تعذّر العثور على الملف في المكتبة."; return }
+        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(safeFileName(item.name)).pdf")
+        do { try session.writePDF(documentID: docID, to: tempURL); ShareSheetPresenter.present([tempURL]) }
+        catch { message = "تعذّر تجهيز PDF للمشاركة: \(error.localizedDescription)" }
     }
     
     private func thumbnailImage(for item: LibraryItem) -> UIImage? {

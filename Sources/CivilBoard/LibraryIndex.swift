@@ -43,6 +43,9 @@ final class LibraryIndexer: ObservableObject {
     @Published private(set) var lastFinishedAt: Date?
 
     private var entries: [String: LibraryIndexEntry] = [:]
+    // كاش النص المطبّع لكل صفحة (مفتاحه بصمة الصفحة): البحث لا يعيد التطبيع كل مرة.
+    private var normalizedCache: [String: (hash: String, combined: String, lines: [String])] = [:]
+    var hasIndexedPages: Bool { loadIfNeeded(); return !entries.isEmpty }
     private var loaded = false
     private var rerunRequested = false
     private var forceRequested = false
@@ -167,11 +170,14 @@ final class LibraryIndexer: ObservableObject {
         entries = entries.filter { validKeys.contains($0.key) }
         totalPages = total
         donePages = total - jobs.count
+        var sincePersist = 0
         for (documentID, pageIndex, hash) in jobs {
             await indexPage(session: session, documentID: documentID,
                             pageIndex: pageIndex, hash: hash)
             donePages += 1
-            persist()
+            sincePersist += 1
+            // الحفظ كل 10 صفحات لا كل صفحة (كان يعيد كتابة الفهرس كاملاً O(n^2)).
+            if sincePersist >= 10 { persist(); sincePersist = 0 }
             try? await Task.sleep(nanoseconds: 30_000_000)
         }
     }
@@ -237,19 +243,29 @@ final class LibraryIndexer: ObservableObject {
                 hits.append(LibraryIndexHit(documentID: document.id,
                                             documentName: document.name,
                                             pageIndex: 0,
-                                            score: 100 + titleScore,
+                                            score: 45 + min(titleScore, 25),
                                             snippet: document.name,
                                             line: nil))
             }
             for index in document.pages.indices {
-                guard let entry = entries[key(document.id, index)] else { continue }
+                let entryKey = key(document.id, index)
+                guard let entry = entries[entryKey] else { continue }
                 let combined = entry.typedText + "\n" + entry.ocrText
-                var score = Self.score(text: combined, needle: needle, tokens: tokens)
+                let cached: (hash: String, combined: String, lines: [String])
+                if let hit = normalizedCache[entryKey], hit.hash == entry.hash {
+                    cached = hit
+                } else {
+                    cached = (entry.hash, MCPTools.normalizeForMatch(combined),
+                              entry.lines.map { MCPTools.normalizeForMatch($0.text) })
+                    normalizedCache[entryKey] = cached
+                }
+                var score = Self.scoreNormalized(cached.combined, needle: needle, tokens: tokens)
                 guard score > 0 else { continue }
                 var bestLine: LibraryIndexLine?
                 var bestLineScore = 0.0
-                for line in entry.lines {
-                    let lineScore = Self.score(text: line.text, needle: needle, tokens: tokens)
+                for (lineOffset, line) in entry.lines.enumerated() {
+                    let lineScore = Self.scoreNormalized(cached.lines[lineOffset],
+                                                         needle: needle, tokens: tokens)
                     if lineScore > bestLineScore {
                         bestLineScore = lineScore
                         bestLine = line
@@ -270,14 +286,24 @@ final class LibraryIndexer: ObservableObject {
     }
 
     private static func score(text: String, needle: String, tokens: [String]) -> Double {
-        let haystack = MCPTools.normalizeForMatch(text)
+        scoreNormalized(MCPTools.normalizeForMatch(text), needle: needle, tokens: tokens)
+    }
+
+    private static func scoreNormalized(_ haystack: String, needle: String,
+                                        tokens: [String]) -> Double {
         guard !haystack.isEmpty else { return 0 }
         if haystack.contains(needle) { return 80 }
         guard !tokens.isEmpty else { return 0 }
-        let words = Set(haystack.split(separator: " ").map(String.init))
+        let words = haystack.split(separator: " ").map(String.init)
+        let wordSet = Set(words)
         var matched = 0
         for token in tokens {
-            if words.contains(token) || haystack.contains(token) { matched += 1 }
+            // الكلمات القصيرة: مطابقة كلمة/بادئة فقط (لا نتائج كاذبة داخل كلمات أخرى).
+            // الطويلة: احتواء مسموح لالتقاط اللواصق العربية (والانحناء).
+            let hit = wordSet.contains(token)
+                || words.contains { $0.hasPrefix(token) }
+                || (token.count >= 4 && haystack.contains(token))
+            if hit { matched += 1 }
         }
         guard matched > 0 else { return 0 }
         if matched == tokens.count { return 60 }
@@ -333,9 +359,16 @@ extension MCPTools {
               !query.isEmpty else {
             throw MCPToolError(message: "query مطلوب (الموضوع المطلوب).")
         }
-        await indexer.ensureIndexed(session: session)
         let limit = min(max(intArg(args, "limit") ?? 10, 1), 50)
-        let hits = indexer.search(session: session, query: query, limit: limit)
+        // ذاكرة فورية بمرحلتين: نتيجة قوية من الفهرس الحالي تُفتح الآن والفهرسة
+        // تكمل في الخلفية؛ الانتظار الكامل فقط عند غياب نتيجة أو ضعفها.
+        var hits = indexer.search(session: session, query: query, limit: limit)
+        if indexer.hasIndexedPages, let best = hits.first, best.score >= 70 {
+            indexer.schedule(session: session)
+        } else {
+            await indexer.ensureIndexed(session: session)
+            hits = indexer.search(session: session, query: query, limit: limit)
+        }
         guard let best = hits.first else {
             return "بحثت في فهرس المكتبة كاملة (\(indexer.statusText)) ولم أجد «\(query)». "
                 + "جرّب كلمات أخرى من الموضوع."
