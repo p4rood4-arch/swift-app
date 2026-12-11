@@ -156,8 +156,7 @@ struct BoardEditorView: View {
                 }
             }
         }
-        .preferredColorScheme
-(.light)
+        .preferredColorScheme(.light)
         .environment(\.layoutDirection, .rightToLeft)
         .sheet(isPresented: $showPenSettings) { PenSettingsView(penColor: $penColor, fingerDrawing: $fingerDrawing, shapeRecognitionEnabled: $shapeRecognitionEnabled, handwritingEnabled: $handwritingEnabled, recognitionLanguage: $recognitionLanguage, highlighterWidthReadOnly: highlighterWidth, toolbarOrderString: $toolbarOrderString) }
         .sheet(isPresented: $showHighlighterSettings) { HighlighterSettingsView(highlighterColor: $highlighterColor, highlighterWidth: $highlighterWidth, eraseHighlighterWithEraser: $eraseHighlighterWithEraser) }
