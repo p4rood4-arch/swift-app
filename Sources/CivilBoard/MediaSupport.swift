@@ -570,7 +570,7 @@ final class AudioAnchorRecorder: ObservableObject {
             do {
                 let session = AVAudioSession.sharedInstance()
                 try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP])
-                if #available(iOS 17.0, *) {
+                if #available(iOS 18.2, *) {
                     try? session.setPrefersEchoCancelledInput(false)
                 }
                 try? session.setPreferredSampleRate(48000)
