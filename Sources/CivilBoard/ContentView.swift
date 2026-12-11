@@ -17,7 +17,7 @@ struct ContentView: View {
     @ObservedObject private var instantRecall = InstantRecallStore.shared
     @ObservedObject private var studyHub = StudyHubStore.shared
     @ObservedObject private var civilLab = CivilLabStore.shared
-    @ObservedObject private var curriculum = CivilCurriculumStore.shared
+    @ObservedObject private var glossary = CivilGlossaryStore.shared
     @Environment(\.scenePhase) private var scenePhase
     // منسّق ورقة واحدة: تسع أوراق .sheet مكدّسة على نفس العرض
     // سلوكها غير مضمون في SwiftUI (قد لا تُعرض إلا واحدة منها)،
@@ -47,7 +47,7 @@ struct ContentView: View {
             case .recall: InstantRecallView()
             case .hub: StudyHubView()
             case .lab: CivilLabView()
-            case .curriculum: CivilCurriculumView()
+            case .glossary: CivilGlossaryView()
             }
         }
         .onChange(of: study.isPresented) { _, on in
@@ -74,8 +74,8 @@ struct ContentView: View {
         .onChange(of: civilLab.isPresented) { _, on in
             if on { civilLab.isPresented = false; presentSheet(.lab) }
         }
-        .onChange(of: curriculum.isPresented) { _, on in
-            if on { curriculum.isPresented = false; presentSheet(.curriculum) }
+        .onChange(of: glossary.isPresented) { _, on in
+            if on { glossary.isPresented = false; presentSheet(.glossary) }
         }
         .onAppear {
             MCPBridge.shared.session = session
@@ -111,7 +111,7 @@ struct ContentView: View {
 private enum AppScreen { case library, editor }
 
 private enum StudySheet: String, Identifiable {
-    case review, exam, focus, map, plan, recall, hub, lab, curriculum
+    case review, exam, focus, map, plan, recall, hub, lab, glossary
     var id: String { rawValue }
 }
 

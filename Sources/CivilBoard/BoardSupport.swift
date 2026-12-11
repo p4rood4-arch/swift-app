@@ -599,120 +599,202 @@ enum HandwritingRecognitionError: LocalizedError {
         switch self {
         case .noStrokes: return "لا توجد كتابة لتحويلها."
         case .renderingFailed: return "تعذّر تجهيز الكتابة للتعرّف."
-        case .noRecognisedText: return "لم يُعثر على نص إنجليزي واضح."
+        case .noRecognisedText: return "لم أتعرّف على الكتابة بوضوح، بقيت كما هي — اكتب أكبر قليلاً وحاول مجدداً."
         }
     }
 }
 
 // MARK: - Handwriting recognizer
 
+/// يضمن استئناف الـ continuation مرة واحدة فقط.
+final class ResumeOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if claimed { return false }
+        claimed = true
+        return true
+    }
+}
+
 final class HandwritingRecognizer {
 
-    /// يتعرف على أقرب حرف/كلمة إنجليزية لما كُتب (بدون تصحيح لغوي)، مع إعادة المحاولة بتكبير الهامش إن لم يُعثر على شيء.
+    /// تعرّف ذكي على كلمة/حرف مكتوب باليد (عربي أو إنجليزي):
+    /// تُرسم الضربات من جديد سوداء سميكة على أبيض بحجم سطر نص حقيقي
+    /// (~192px ارتفاعاً مع هوامش واسعة) لأن Vision يتوقع صورة سطر،
+    /// لا قصاصة صغيرة شفافة. تُجرَّب عدة نسخ (سماكة/هامش/تصحيح لغوي)
+    /// وعدة مجموعات لغات، ويُختار أفضل مرشح من topCandidates(5).
     func recogniseStrokes(_ strokes: [PKStroke], language: String) async throws -> HandwritingRecognitionResult {
-        var lastError: Error = HandwritingRecognitionError.noRecognisedText
-        let attempts: [(CGFloat, CGFloat)] = [(30, 4), (70, 3)]
-        // auto: جرّب العربية والإنجليزية واختر الأعلى ثقة (حرف o وحده يتحول o).
-        let languages: [String]
-        if language.lowercased().hasPrefix("ar") { languages = ["ar-SA", "en-US"] }
-        else if language.lowercased().hasPrefix("en") { languages = ["en-US", "ar-SA"] }
-        else { languages = ["ar-SA", "en-US"] }
+        guard !strokes.isEmpty else { throw HandwritingRecognitionError.noStrokes }
+        let bounds = strokes.map(\.renderBounds).reduce(CGRect.null) { $0.union($1) }.standardized
+        guard !bounds.isNull, !bounds.isEmpty else { throw HandwritingRecognitionError.renderingFailed }
+
+        let preferArabic = !language.lowercased().hasPrefix("en")
+        let arabicSupported = Self.supportsArabic()
+        var languageSets: [[String]] = []
+        if preferArabic {
+            if arabicSupported { languageSets = [["ar-SA", "en-US"], ["ar-SA"], ["en-US"]] }
+            else { languageSets = [["en-US"]] }
+        } else {
+            if arabicSupported { languageSets = [["en-US", "ar-SA"], ["en-US"], ["ar-SA"]] }
+            else { languageSets = [["en-US"]] }
+        }
+        // (سماكة الخط، هامش بالبكسل، تصحيح لغوي)
+        let variants: [(CGFloat, CGFloat, Bool)] = [
+            (1.7, 56, false), (2.6, 88, false), (1.2, 40, true), (3.4, 120, false)
+        ]
+        // تسلسل محاولات: الأرجح نجاحاً أولاً، وخروج مبكر عند ثقة جيدة.
+        let plan: [(Int, Int)] = [(0, 0), (0, 1), (1, 0), (2, 0), (1, 1), (3, 0), (0, 2), (2, 1)]
         var best: HandwritingRecognitionResult?
-        for lang in languages {
-            for attempt in attempts {
-                do {
-                    let raw = try await recogniseOnce(strokes, language: lang, padding: attempt.0, scale: attempt.1)
-                    let fixed = HandwritingRecognitionResult(text: Self.lookalikeLetters(raw.text), confidence: raw.confidence, rect: raw.rect)
-                    if best == nil || fixed.confidence > best!.confidence { best = fixed }
-                    break
-                } catch { lastError = error }
+        var bestScore: Float = -1
+        for step in plan {
+            guard step.0 < variants.count, step.1 < languageSets.count else { continue }
+            let variant = variants[step.0]
+            guard let image = Self.render(strokes: strokes, bounds: bounds,
+                                          thicken: variant.0, pad: variant.1) else { continue }
+            let found = await Self.recognise(image: image, languages: languageSets[step.1],
+                                             correction: variant.2, preferArabic: preferArabic)
+            guard let found else { continue }
+            let text = Self.lookalikeLetters(found.text)
+            let score = found.confidence + Self.scriptBonus(text, preferArabic: preferArabic)
+            if score > bestScore {
+                bestScore = score
+                best = HandwritingRecognitionResult(text: text, confidence: found.confidence, rect: bounds)
             }
-            if let best, best.confidence >= 0.55 { return best }
+            if bestScore >= 0.62 { break }
         }
         if let best { return best }
-        throw lastError
+        throw HandwritingRecognitionError.noRecognisedText
     }
 
-    /// عند كتابة حرف واحد يُفضَّل الحرف الإنجليزي الأقرب شكلاً (مثلاً o بدل 0).
+    private static func supportsArabic() -> Bool {
+        let supported = (try? VNRecognizeTextRequest().supportedRecognitionLanguages()) ?? []
+        return supported.contains { $0.lowercased().hasPrefix("ar") }
+    }
+
+    /// مكافأة صغيرة للنص بلغة عمر المفضلة حتى لا يفوز مرشح بلغة خاطئة بثقة متقاربة.
+    private static func scriptBonus(_ text: String, preferArabic: Bool) -> Float {
+        let hasArabic = text.unicodeScalars.contains { (0x0600...0x06FF).contains($0.value) }
+        let hasLatin = text.unicodeScalars.contains { (0x0041...0x007A).contains($0.value) }
+        if preferArabic { return hasArabic ? 0.08 : (hasLatin ? 0 : -0.05) }
+        return hasLatin ? 0.08 : (hasArabic ? 0 : -0.05)
+    }
+
+    /// عند كتابة حرف واحد يُفضَّل الحرف الأقرب شكلاً (مثلاً o بدل 0).
     private static func lookalikeLetters(_ text: String) -> String {
         guard text.count == 1 else { return text }
         let map: [String: String] = ["0": "o", "1": "l", "|": "l", "5": "s", "$": "s", "¢": "c"]
         return map[text] ?? text
     }
 
-    private func recogniseOnce(_ strokes: [PKStroke], language: String, padding: CGFloat, scale: CGFloat) async throws -> HandwritingRecognitionResult {
-        guard !strokes.isEmpty else { throw HandwritingRecognitionError.noStrokes }
-
-        let unionBounds = strokes.map(\.renderBounds).reduce(CGRect.null) { $0.union($1) }.standardized
-        guard !unionBounds.isNull, !unionBounds.isEmpty else { throw HandwritingRecognitionError.renderingFailed }
-
-        let paddedBounds = unionBounds.insetBy(dx: -padding, dy: -padding)
-
-        let drawing = PKDrawing(strokes: strokes).transformed(using: CGAffineTransform(translationX: -paddedBounds.minX, y: -paddedBounds.minY))
-        let imageRect = CGRect(origin: .zero, size: paddedBounds.size)
-        let rawImage = drawing.image(from: imageRect, scale: scale)
+    /// رسم الضربات سوداء سميكة على أبيض بحجم سطر نص: ارتفاع الهدف
+    /// ~192px مهما صغرت الكتابة على الصفحة، مع هامش واسع حولها
+    /// (نقاط العربية فوق/تحت الحروف تحتاج هواءً حول الكلمة).
+    private static func render(strokes: [PKStroke], bounds: CGRect,
+                               thicken: CGFloat, pad: CGFloat) -> CGImage? {
+        var scale = 192 / max(bounds.height, 8)
+        scale = min(max(scale, 1.5), 12)
+        if bounds.width * scale > 1800 { scale = 1800 / max(bounds.width, 1) }
+        let width = bounds.width * scale + pad * 2
+        let height = bounds.height * scale + pad * 2
+        guard width >= 32, height >= 32 else { return nil }
         let format = UIGraphicsImageRendererFormat()
-        format.scale = scale
-        let image = UIGraphicsImageRenderer(size: imageRect.size, format: format).image { ctx in
-            UIColor.white.setFill()
-            ctx.fill(imageRect)
-            rawImage.draw(in: imageRect)
-        }
-
-        guard let cgImage = image.cgImage else { throw HandwritingRecognitionError.renderingFailed }
-
-        let selectedLanguage = normalizedRecognitionLanguage(language)
-
-        return try await withCheckedThrowingContinuation { continuation in
-            let request = VNRecognizeTextRequest { request, error in
-                if let error { continuation.resume(throwing: error); return }
-
-                guard let observations = request.results as? [VNRecognizedTextObservation] else {
-                    continuation.resume(throwing: HandwritingRecognitionError.noRecognisedText); return
-                }
-
-                let candidates = observations.compactMap { $0.topCandidates(1).first }
-                guard !candidates.isEmpty else {
-                    continuation.resume(throwing: HandwritingRecognitionError.noRecognisedText); return
-                }
-
-                let text = candidates.map(\.string).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else {
-                    continuation.resume(throwing: HandwritingRecognitionError.noRecognisedText); return
-                }
-
-                let confidence = candidates.map(\.confidence).reduce(0, +) / Float(candidates.count)
-                continuation.resume(returning: HandwritingRecognitionResult(text: text, confidence: confidence, rect: unionBounds))
-            }
-
-            request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = true
-            request.recognitionLanguages = [selectedLanguage]
-            request.minimumTextHeight = 0
-
-            let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
-
-            // Use UncheckedSendable to avoid Swift 6 concurrency warnings
-            let safeHandler = UncheckedSendable(value: handler)
-            let safeRequest = UncheckedSendable(value: request)
-
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    try safeHandler.value.perform([safeRequest.value])
-                } catch {
-                    continuation.resume(throwing: error)
+        format.scale = 1
+        format.opaque = true
+        let image = UIGraphicsImageRenderer(size: CGSize(width: width, height: height),
+                                            format: format).image { ctx in
+            let cg = ctx.cgContext
+            cg.setFillColor(UIColor.white.cgColor)
+            cg.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            cg.setStrokeColor(UIColor.black.cgColor)
+            cg.setFillColor(UIColor.black.cgColor)
+            cg.setLineCap(.round)
+            cg.setLineJoin(.round)
+            let maxWidth = max(height * 0.20, 6)
+            for stroke in strokes {
+                let path = stroke.path
+                guard path.count > 0 else { continue }
+                var previous: CGPoint?
+                for i in 0..<path.count {
+                    let point = path[i]
+                    let loc = point.location.applying(stroke.transform)
+                    let mapped = CGPoint(x: (loc.x - bounds.minX) * scale + pad,
+                                         y: (loc.y - bounds.minY) * scale + pad)
+                    let lineWidth = min(max(point.size.width * scale * thicken, 5), maxWidth)
+                    if let previous {
+                        cg.setLineWidth(lineWidth)
+                        cg.move(to: previous)
+                        cg.addLine(to: mapped)
+                        cg.strokePath()
+                    } else {
+                        let r = lineWidth / 2
+                        cg.fillEllipse(in: CGRect(x: mapped.x - r, y: mapped.y - r,
+                                                  width: lineWidth, height: lineWidth))
+                    }
+                    previous = mapped
                 }
             }
         }
+        return image.cgImage
     }
 
-    private func normalizedRecognitionLanguage(_ language: String) -> String {
-        let lower = language.lowercased()
-        if lower.hasPrefix("ar") {
-            let supported = (try? VNRecognizeTextRequest().supportedRecognitionLanguages()) ?? []
-            if supported.contains(where: { $0.lowercased().hasPrefix("ar") }) { return "ar-SA" }
+    private static func recognise(image: CGImage, languages: [String], correction: Bool,
+                                  preferArabic: Bool) async -> (text: String, confidence: Float)? {
+        await withCheckedContinuation { (continuation: CheckedContinuation<(text: String, confidence: Float)?, Never>) in
+            let once = ResumeOnce()
+            let finish: ((text: String, confidence: Float)?) -> Void = { value in
+                if once.claim() { continuation.resume(returning: value) }
+            }
+            let request = VNRecognizeTextRequest { request, _ in
+                let observations = (request.results as? [VNRecognizedTextObservation]) ?? []
+                var picked: [(x: CGFloat, text: String, confidence: Float)] = []
+                for observation in observations {
+                    var bestText: String?
+                    var bestScore: Float = -1
+                    var bestConfidence: Float = 0
+                    for candidate in observation.topCandidates(5) {
+                        let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !text.isEmpty else { continue }
+                        var score = candidate.confidence
+                        score += scriptBonus(text, preferArabic: preferArabic)
+                        let hasLetterOrDigit = text.unicodeScalars.contains {
+                            CharacterSet.alphanumerics.contains($0)
+                        }
+                        if !hasLetterOrDigit { score -= 0.30 }
+                        score += Float(min(text.count, 8)) * 0.005
+                        if score > bestScore {
+                            bestScore = score
+                            bestText = text
+                            bestConfidence = candidate.confidence
+                        }
+                    }
+                    if let bestText {
+                        picked.append((observation.boundingBox.minX, bestText, bestConfidence))
+                    }
+                }
+                guard !picked.isEmpty else { finish(nil); return }
+                // ترتيب القراءة: العربية من اليمين، والإنجليزية من اليسار.
+                picked.sort { preferArabic ? $0.x > $1.x : $0.x < $1.x }
+                let joined = picked.map { $0.text }.joined(separator: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !joined.isEmpty else { finish(nil); return }
+                let confidence = picked.map { $0.confidence }.reduce(0, +) / Float(picked.count)
+                finish((joined, confidence))
+            }
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = correction
+            request.recognitionLanguages = languages
+            request.minimumTextHeight = 0.04
+            let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
+            let safeHandler = UncheckedSendable(value: handler)
+            let safeRequest = UncheckedSendable(value: request)
+            DispatchQueue.global(qos: .userInitiated).async {
+                do { try safeHandler.value.perform([safeRequest.value]) }
+                catch { finish(nil) }
+            }
         }
-        return "en-US"
     }
 }
 

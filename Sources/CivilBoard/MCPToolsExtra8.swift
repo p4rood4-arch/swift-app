@@ -88,27 +88,67 @@ extension ClaudeWindowState {
         set { UserDefaults.standard.set(newValue, forKey: "CivilBoard.Claude.AutoAvoid") }
     }
 
-    /// عمر يتفرج فقط: إن غطّت النافذة موضع التركيز (كسور من الصفحة)
-    /// تنزلق بنعومة للجهة المقابلة مصغّرة قليلاً، ثم تعود لمكانها بعد
-    /// انتهاء الكتابة/الشرح إن لم يحرّكها عمر بيده في الأثناء.
+    /// عمر يتفرج فقط: إن غطّت النافذة شريط السطر المشروح (السطر يمتد
+    /// بعرض الصفحة كله، لا نقطة وسطه فقط) تنزلق لأقرب ركن لا يغطيه،
+    /// ثم تعود لمكانها بعد انتهاء الشرح إن لم يحرّكها عمر بيده.
+    /// كل شرح جديد يمدّد مهلة العودة حتى لا ترجع النافذة وسط الكلام.
     func avoidFocus(fractionX fx: Double, fractionY fy: Double, seconds: Double) {
         guard autoAvoidEnabled, isVisible else { return }
-        let focusTop = fy - 0.07
-        let focusBottom = fy + 0.07
-        let overlapsY = y < focusBottom && y + h > focusTop
-        let overlapsX = x < fx + 0.18 && x + w > fx - 0.18
-        guard overlapsY, overlapsX else { return }
+        let bandTop = fy - 0.09
+        let bandBottom = fy + 0.09
+        let coversBand = y < bandBottom && y + h > bandTop
+        if !coversBand {
+            // لا تغطية الآن، لكن إن كنا في وضع الابتعاد نمدّد العودة
+            // حتى نهاية هذا الشرح بدل الرجوع في منتصفه.
+            if WindowAutoState.returnFrame != nil {
+                let token = UUID()
+                WindowAutoState.token = token
+                scheduleWindowReturn(token: token, seconds: seconds)
+            }
+            return
+        }
         let token = UUID()
         WindowAutoState.token = token
         if WindowAutoState.returnFrame == nil {
             WindowAutoState.returnFrame = (x, y, w, h)
         }
-        let newH = min(h, 0.44)
-        let newW = min(w, 0.62)
-        let newY = fy < 0.5 ? max(0.012, 1 - newH - 0.015) : 0.015
-        let newX = fx < 0.5 ? max(0.01, 1 - newW - 0.01) : 0.01
-        WindowAutoState.movedFrame = (newX, newY, newW, newH)
-        apply(x: newX, y: newY, w: newW, h: newH, animated: true)
+        // المصغّرة تبقى بحجمها؛ الكبيرة تُصغّر قليلاً لتفسح الصفحة.
+        let newW = minimized ? w : min(w, 0.62)
+        var newH = minimized ? h : min(h, 0.44)
+        // سطر في المنتصف: نصغّر الارتفاع ليدخل كاملاً في الشريط الحر
+        // فوق السطر أو تحته بدل تغطية جزء منه من أي ركن.
+        if !minimized {
+            let freeStrip = max(bandTop - 0.03, 1 - bandBottom - 0.03)
+            if newH > freeStrip, freeStrip >= 0.28 { newH = freeStrip }
+        }
+        // الأركان الأربعة مرشحة؛ نختار الأقرب لموضعها الحالي بشرط
+        // ألا يغطي شريط السطر، فإن غطّته كلها اخترنا الأقل تغطية.
+        let corners: [(Double, Double)] = [
+            (0.01, 0.015), (max(0.01, 0.99 - newW), 0.015),
+            (0.01, max(0.012, 1 - newH - 0.015)),
+            (max(0.01, 0.99 - newW), max(0.012, 1 - newH - 0.015))
+        ]
+        var best = corners[0]
+        var bestScore = Double.greatestFiniteMagnitude
+        for corner in corners {
+            let overlap = max(0, min(corner.1 + newH, bandBottom)
+                - max(corner.1, bandTop))
+            let travel = abs(corner.0 - x) + abs(corner.1 - y)
+            // تغطية السطر عقوبة ثقيلة، ثم أقصر سفر حتى لا تقفز بعيداً.
+            let score = overlap * 20 + travel
+            if score < bestScore { bestScore = score; best = corner }
+        }
+        // نسجّل الإطار بعد التقييد الفعلي (حد أدنى 300x320pt) حتى
+        // ينجح فحص «ما زالت حيث وضعناها» على الشاشات الصغيرة أيضاً.
+        let size = screenSize.width > 1 ? screenSize : UIScreen.main.bounds.size
+        let placed = Self.clampedValues(x: best.0, y: best.1, w: newW, h: newH,
+                                        width: size.width, height: size.height)
+        WindowAutoState.movedFrame = placed
+        apply(x: placed.x, y: placed.y, w: placed.w, h: placed.h, animated: true)
+        scheduleWindowReturn(token: token, seconds: seconds)
+    }
+
+    private func scheduleWindowReturn(token: UUID, seconds: Double) {
         let wait = max(seconds, 1) + 1.4
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
@@ -122,7 +162,7 @@ extension ClaudeWindowState {
                 && abs(self.y - moved.y) < 0.03
                 && abs(self.w - moved.w) < 0.03
                 && abs(self.h - moved.h) < 0.03
-            if stillThere, self.isVisible, !self.minimized {
+            if stillThere, self.isVisible {
                 self.apply(x: back.x, y: back.y, w: back.w, h: back.h, animated: true)
             }
         }
@@ -133,7 +173,7 @@ extension ClaudeWindowState {
 
 extension MCPTools {
 
-    static let extraToolNames8: [String] = ["live_write", "set_window_auto"] + studyToolNames + focusToolNames + mapToolNames + planToolNames + recallToolNames + hubToolNames + civilToolNames + curriculumToolNames
+    static let extraToolNames8: [String] = ["live_write", "set_window_auto"] + studyToolNames + focusToolNames + mapToolNames + planToolNames + recallToolNames + hubToolNames + civilToolNames + curriculumToolNames + glossaryToolNames
 
     /// يبني حروف النص بمساراتها الحقيقية في إحداثيات الصفحة،
     /// بترتيب الكتابة الفعلي (العربية من اليمين) وبنفس خط الصندوق ومحاذاته.
@@ -354,6 +394,7 @@ extension MCPTools {
         if let hub = hubTool(name: name) { return hub }
         if let civil = civilTool(name: name, args: args) { return civil }
         if let curriculum = curriculumTool(name: name, args: args) { return curriculum }
+        if let glossary = glossaryTool(name: name, args: args) { return glossary }
         if name == "set_window_auto" {
             let enabled = boolArg(args, "enabled") ?? true
             ClaudeWindowState.shared.autoAvoidEnabled = enabled

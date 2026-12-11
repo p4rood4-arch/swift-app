@@ -162,10 +162,36 @@ final class StudyStore: ObservableObject {
     }
 
     struct ExamQuestion: Identifiable {
+        enum Kind { case mcq, trueFalse, fillBlank }
         var id: UUID { card.id }
         var card: StudyCard
         var options: [String]
         var correctIndex: Int
+        var kind: Kind = .mcq
+        var prompt: String = ""
+        var displayPrompt: String { prompt.isEmpty ? card.front : prompt }
+        var kindLabel: String {
+            switch kind {
+            case .mcq: return "اختيار من متعدد"
+            case .trueFalse: return "صح أم خطأ؟"
+            case .fillBlank: return "أكمل الفراغ — اكتب الإجابة"
+            }
+        }
+    }
+
+    /// تصحيح إجابة مكتوبة بتسامح عربي: تطبيع الهمزات/التاء،
+    /// قبول الاحتواء، أو تطابق ٦٠٪ من كلمات الإجابة المهمة.
+    static func isTypedCorrect(_ typed: String, expected: String) -> Bool {
+        let t = MCPTools.normalizeForMatch(typed)
+        let e = MCPTools.normalizeForMatch(expected)
+        guard !t.isEmpty, !e.isEmpty else { return false }
+        if t == e { return true }
+        if t.count >= 3 && (t.contains(e) || e.contains(t)) { return true }
+        let eWords = e.split(separator: " ").map(String.init).filter { $0.count > 2 }
+        guard !eWords.isEmpty else { return false }
+        let tWords = Set(t.split(separator: " ").map(String.init))
+        let hits = eWords.filter { tWords.contains($0) }.count
+        return Double(hits) / Double(eWords.count) >= 0.6
     }
 
     /// أسئلة اختيار من متعدد مولّدة من بطاقات عمر نفسه: الأضعف
@@ -184,7 +210,10 @@ final class StudyStore: ObservableObject {
         }
         let chosen = Array(ordered.prefix(max(1, count)))
         var questions: [ExamQuestion] = []
-        for card in chosen {
+        // أنواع مختلطة كامتحان حقيقي: اختيار، صح/خطأ، اختيار، إكمال.
+        let pattern: [ExamQuestion.Kind] = [.mcq, .trueFalse, .mcq, .fillBlank]
+        for (position, card) in chosen.enumerated() {
+            let kind = pattern[position % pattern.count]
             var distractors: [String] = []
             let sameTopic = cards.filter { $0.topic == card.topic && $0.id != card.id }
             let others = cards.filter { $0.topic != card.topic }
@@ -194,11 +223,26 @@ final class StudyStore: ObservableObject {
                     distractors.append(candidate.back)
                 }
             }
-            guard distractors.count >= 2 else { continue }
-            var options = distractors + [card.back]
-            options.shuffle()
-            let correct = options.firstIndex(of: card.back) ?? 0
-            questions.append(ExamQuestion(card: card, options: options, correctIndex: correct))
+            switch kind {
+            case .fillBlank:
+                questions.append(ExamQuestion(card: card, options: [],
+                                              correctIndex: 0, kind: .fillBlank))
+            case .trueFalse:
+                guard let wrong = distractors.first else { continue }
+                let statementIsTrue = Bool.random()
+                let shown = statementIsTrue ? card.back : wrong
+                let prompt = card.front + "\nالإجابة المقترحة: " + shown
+                questions.append(ExamQuestion(card: card, options: ["صح", "خطأ"],
+                                              correctIndex: statementIsTrue ? 0 : 1,
+                                              kind: .trueFalse, prompt: prompt))
+            case .mcq:
+                guard distractors.count >= 2 else { continue }
+                var options = distractors + [card.back]
+                options.shuffle()
+                let correct = options.firstIndex(of: card.back) ?? 0
+                questions.append(ExamQuestion(card: card, options: options,
+                                              correctIndex: correct))
+            }
         }
         return questions
     }
@@ -643,6 +687,9 @@ struct ExamCoachView: View {
     @State private var correctCount = 0
     @State private var finished = false
     @State private var startedAt = Date()
+    @State private var typedAnswer = ""
+    @State private var typedCorrect: Bool? = nil
+    @State private var missed: [StudyStore.ExamQuestion] = []
 
     var body: some View {
         NavigationStack {
@@ -650,6 +697,7 @@ struct ExamCoachView: View {
                 LinearGradient(colors: [Color.orange.opacity(0.14), Color.indigo.opacity(0.12)],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
                     .ignoresSafeArea()
+                ScrollView {
                 VStack(spacing: 18) {
                     if questions.isEmpty {
                         emptyView
@@ -659,6 +707,8 @@ struct ExamCoachView: View {
                         questionView(questions[index])
                     }
                     Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity)
                 }
                 .padding(.top, 14)
                 .padding(.horizontal, 22)
@@ -682,6 +732,9 @@ struct ExamCoachView: View {
         correctCount = 0
         finished = false
         startedAt = Date()
+        typedAnswer = ""
+        typedCorrect = nil
+        missed = []
     }
 
     private var emptyView: some View {
@@ -720,14 +773,30 @@ struct ExamCoachView: View {
                     .background(Color.orange.opacity(0.15), in: Capsule())
                     .foregroundStyle(.orange)
             }
-            Text(question.card.front)
+            Text(question.kindLabel)
+                .font(.caption.weight(.bold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(Color.indigo.opacity(0.15), in: Capsule())
+                .foregroundStyle(.indigo)
+            Text(question.displayPrompt)
                 .font(.system(size: 24, weight: .semibold, design: .rounded))
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity, minHeight: 110)
                 .padding(.horizontal, 16)
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-            ForEach(Array(question.options.enumerated()), id: \.offset) { pair in
-                optionButton(question, optionIndex: pair.offset, text: pair.element)
+            if question.kind == .fillBlank {
+                fillBlankView(question)
+            } else {
+                ForEach(Array(question.options.enumerated()), id: \.offset) { pair in
+                    optionButton(question, optionIndex: pair.offset, text: pair.element)
+                }
+            }
+            if selected != nil && question.kind == .trueFalse {
+                Text("الإجابة الصحيحة: \(question.card.back)")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.green)
+                    .multilineTextAlignment(.center)
             }
             if selected != nil {
                 Button { next() } label: {
@@ -740,6 +809,48 @@ struct ExamCoachView: View {
             }
         }
         .frame(maxWidth: 600)
+    }
+
+    private func fillBlankView(_ question: StudyStore.ExamQuestion) -> some View {
+        VStack(spacing: 12) {
+            TextField("اكتب إجابتك هنا…", text: $typedAnswer, axis: .vertical)
+                .font(.body.weight(.medium))
+                .padding(14)
+                .background(Color.indigo.opacity(0.08),
+                            in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(Color.indigo.opacity(0.4), lineWidth: 1))
+                .disabled(typedCorrect != nil)
+            if typedCorrect == nil {
+                Button { answerTyped(question) } label: {
+                    Text("تحقق من الإجابة").font(.headline)
+                        .frame(maxWidth: .infinity).padding(.vertical, 12)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(typedAnswer.trimmingCharacters(in: .whitespaces).isEmpty)
+            } else if let ok = typedCorrect {
+                Label(ok ? "صحيح — أحسنت" : "ليست دقيقة",
+                      systemImage: ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                    .font(.headline)
+                    .foregroundStyle(ok ? .green : .red)
+                Text("الإجابة الصحيحة: \(question.card.back)")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.green)
+                    .multilineTextAlignment(.center)
+            }
+        }
+    }
+
+    private func answerTyped(_ question: StudyStore.ExamQuestion) {
+        guard typedCorrect == nil else { return }
+        let ok = StudyStore.isTypedCorrect(typedAnswer, expected: question.card.back)
+        UIImpactFeedbackGenerator(style: ok ? .light : .heavy).impactOccurred()
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            typedCorrect = ok
+            selected = ok ? 0 : 1
+            if ok { correctCount += 1 } else { missed.append(question) }
+        }
+        store.grade(id: question.card.id, grade: ok ? 3 : 0)
     }
 
     private func optionColor(_ question: StudyStore.ExamQuestion, _ optionIndex: Int) -> Color {
@@ -782,7 +893,7 @@ struct ExamCoachView: View {
         UIImpactFeedbackGenerator(style: isCorrect ? .light : .heavy).impactOccurred()
         withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
             selected = optionIndex
-            if isCorrect { correctCount += 1 }
+            if isCorrect { correctCount += 1 } else { missed.append(question) }
         }
         // الامتحان يغذي الذاكرة: صحيحة تتباعد، خاطئة تعود بعد ١٠ دقائق.
         store.grade(id: question.card.id, grade: isCorrect ? 2 : 0)
@@ -798,6 +909,8 @@ struct ExamCoachView: View {
             withAnimation(.easeInOut(duration: 0.25)) {
                 index += 1
                 selected = nil
+                typedAnswer = ""
+                typedCorrect = nil
             }
         }
     }
@@ -825,6 +938,24 @@ struct ExamCoachView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
                 .background(.regularMaterial, in: Capsule())
+            if !missed.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("راجع أخطاءك (\(missed.count)) — عادت لمراجعة بعد ١٠ دقائق")
+                        .font(.headline).foregroundStyle(.red)
+                    ForEach(missed) { q in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(q.card.front).font(.subheadline.weight(.bold))
+                            Text("الصواب: \(q.card.back)")
+                                .font(.subheadline).foregroundStyle(.green)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                        .background(Color.red.opacity(0.07),
+                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
             Button { start() } label: {
                 Label("امتحان جديد", systemImage: "arrow.clockwise")
                     .font(.headline)

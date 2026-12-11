@@ -427,33 +427,8 @@ extension MCPTools {
 
     static func curriculumTool(name: String, args: [String: Any]) -> String? {
         guard curriculumToolNames.contains(name) else { return nil }
-        let store = CivilCurriculumStore.shared
-        if name == "seed_curriculum" {
-            let result = store.seed()
-            if boolArg(args, "open") ?? true {
-                store.isPresented = true
-            }
-            return "زُرع منهج المهندس: \(result.nodes) عقدة جديدة في خريطة المعرفة و\(result.cards) بطاقة جديدة في الذاكرة الحية (المكرر يُدمج ولا يتضاعف). المنهج: ٨ فروع، \(CivilCurriculum.topicCount) موضوعاً، \(CivilCurriculum.cardCount) بطاقة تأسيسية. تقدّم عمر الكلي \(store.overallPercent)٪."
-        }
-        if name == "open_curriculum" {
-            store.isPresented = true
-            return "فُتح منهج المهندس أمام عمر: طريق الأستاذية في ٨ فروع، تقدّمه الكلي \(store.overallPercent)٪."
-        }
-        // curriculum_status
-        var lines: [String] = []
-        lines.append("منهج المهندس — تقدّم عمر الكلي \(store.overallPercent)٪، مزروع: \(store.isSeeded ? "نعم" : "لا (ازرعه بـ seed_curriculum)")")
-        for branch in CivilCurriculum.branches {
-            let p = store.progress(of: branch)
-            lines.append("• \(branch.title): أتقن \(p.learned) من \(p.total)")
-        }
-        let next = store.nextTopics(limit: 5)
-        if !next.isEmpty {
-            lines.append("المواضيع التالية المقترحة (الأضعف أولاً):")
-            for item in next {
-                lines.append("- \(item.topic) (\(item.branch))")
-            }
-            lines.append("علّم عمر الموضوع التالي على صفحته بالقلم الحي، ثم اصنع بطاقاته وعلّم العقدة مُتقنة بعد أن يجيب.")
-        }
-        return lines.joined(separator: "\n")
+        // عمر رفض منهجاً جاهزاً (2026-12-11): يدرس فقط ملفات PDF التي يضيفها بنفسه.
+        // لا زرع ولا فتح ولا حالة — الأدوات معطّلة نهائياً.
+        return "منهج المهندس معطّل بطلب عمر: لا منهج جاهزاً، الدراسة فقط من ملفات PDF التي يضيفها عمر بنفسه. علّمه من صفحاته الحالية."
     }
 }

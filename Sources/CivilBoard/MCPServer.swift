@@ -1461,17 +1461,22 @@ enum MCPTools {
                 "kind": prop("string", "Calculator id, see description"),
                 "open": prop("boolean", "Also open the lab screen, default false")
              ], required: ["kind"])],
-            ["name": "open_curriculum",
-             "description": "Open منهج المهندس (Civil Curriculum) in front of Omar: his road to professorship - 8 civil branches (structures, reinforced concrete, steel, soil/foundations, surveying, hydraulics, roads/transport, project management/quantities), 48 foundation topics with live progress per branch, tap a topic to mark it mastered. Use when Omar asks about his path, what to learn next, or his overall progress.",
-             "inputSchema": schema([:])],
-            ["name": "seed_curriculum",
-             "description": "Seed the FULL civil-engineering curriculum into Omar's Knowledge Map (root الهندسة المدنية -> 8 branches -> 48 topics) and 24 foundation flashcards into Living Memory. Idempotent: duplicates merge, progress is preserved. Do this once early, then teach topic by topic. open=false to seed silently.",
+            ["name": "open_glossary",
+             "description": "Open قاموس ورموز المهندس (Civil Glossary) in front of Omar: 48 civil-engineering symbols/terms in 6 categories, each Arabic + English + symbol + unit/formula, instant search, favorites, one-tap conversion to Living Memory flashcards. Optional query/category pre-fill. Use whenever Omar asks what a symbol or term means.",
              "inputSchema": schema([
-                "open": prop("boolean", "Show the curriculum screen, default true")
+                "query": prop("string", "Optional search text, e.g. عزم or sigma"),
+                "category": prop("string", "Optional category: إنشاءات، خرسانة وحديد، تربة وأساسات، هيدروليك، مساحة وطرق، إدارة وكميات")
              ])],
-            ["name": "curriculum_status",
-             "description": "Omar's professorship progress: overall percent, mastered topics per civil branch, and the next suggested topics weakest-first. ALWAYS check this at the start of a study session to teach the next topic on his path instead of guessing.",
-             "inputSchema": schema([:])],
+            ["name": "glossary_lookup",
+             "description": "Look up a civil-engineering symbol/term in Omar's glossary and get its exact Arabic/English definition with unit and formula. ALWAYS use this before explaining any symbol (M, V, sigma, f'c, Manning n, CBR...) so definitions stay exact, then write it beside the line with the live pen.",
+             "inputSchema": schema([
+                "query": prop("string", "Symbol or term, Arabic or English")
+             ], required: ["query"])],
+            ["name": "glossary_cards",
+             "description": "Convert glossary terms (one category, or all 48) into Living Memory flashcards for SM-2 review. Idempotent: existing cards are not duplicated.",
+             "inputSchema": schema([
+                "category": prop("string", "Optional single category; omit for all")
+             ])],
             ["name": "build_map_from_cards",
              "description": "Auto-build the knowledge map from Omar's Living Memory flashcards (topic -> cards, mastered ones marked learned) and open it unless open=false.",
              "inputSchema": schema([

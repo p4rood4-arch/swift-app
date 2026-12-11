@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import PencilKit
 import PDFKit
+import CoreImage
 
 // MARK: - Clipped Canvas View
 final class ClippedCanvasView: PKCanvasView {
@@ -50,11 +51,15 @@ final class BackgroundView: UIView {
         isUserInteractionEnabled = false
         contentMode = .redraw
         if let tiled = layer as? CATiledLayer {
-            tiled.tileSize = CGSize(width: 512, height: 512)
-            tiled.levelsOfDetail = 5
-            tiled.levelsOfDetailBias = 3
+            // مستوى تفصيل واحد فقط بدقة contentsScale المضبوطة من
+            // applyRenderScale: مستويات متعددة مع bias كانت تجعل النظام
+            // يختار بلاطات منخفضة الدقة فتبدو الصفحة ضبابية، وحجم بلاطة
+            // 512pt × دقة 24 = بلاطة 12288px تتجاوز حد القوام فتُخفَّض.
+            tiled.levelsOfDetail = 1
+            tiled.levelsOfDetailBias = 0
+            tiled.tileSize = CGSize(width: 128, height: 128)
         }
-        contentScaleFactor = UIScreen.main.scale * 6
+        contentScaleFactor = UIScreen.main.scale * 2
         layer.contentsScale = contentScaleFactor
         layer.magnificationFilter = .linear
         layer.minificationFilter = .trilinear
@@ -566,7 +571,31 @@ final class BoardCanvasHostView: UIView {
             backgroundView.importedImage = nil
             return
         }
-        backgroundView.importedImage = RenderCache.shared.image("bg-\(data.count)-\(data.hashValue)-\(data.suffix(512).hashValue)") { UIImage(data: data) }
+        backgroundView.importedImage = RenderCache.shared.image("bg-\(data.count)-\(data.hashValue)-\(data.suffix(512).hashValue)") {
+            UIImage(data: data).map { Self.enhancedScan($0) }
+        }
+    }
+    
+    /// تحسين لطيف للمسحات النقطية منخفضة الدقة فقط (تباين + حدة):
+    /// يزيل الرمادية الباهتة ويقوّي حواف الحروف دون تشويه. الصور
+    /// عالية الدقة وPDF المتجهي لا يُمَسّان أبداً.
+    private static func enhancedScan(_ image: UIImage) -> UIImage {
+        guard let cg = image.cgImage, cg.width < 2200 else { return image }
+        let input = CIImage(cgImage: cg)
+        guard let controls = CIFilter(name: "CIColorControls") else { return image }
+        controls.setValue(input, forKey: kCIInputImageKey)
+        controls.setValue(1.18, forKey: kCIInputContrastKey)
+        controls.setValue(0.03, forKey: kCIInputBrightnessKey)
+        controls.setValue(0.85, forKey: kCIInputSaturationKey)
+        guard var output = controls.outputImage else { return image }
+        if let sharpen = CIFilter(name: "CISharpenLuminance") {
+            sharpen.setValue(output, forKey: kCIInputImageKey)
+            sharpen.setValue(0.7, forKey: "inputSharpness")
+            if let sharpened = sharpen.outputImage { output = sharpened }
+        }
+        let context = CIContext(options: [.useSoftwareRenderer: false])
+        guard let result = context.createCGImage(output, from: output.extent) else { return image }
+        return UIImage(cgImage: result, scale: image.scale, orientation: image.imageOrientation)
     }
     
     func applyPageSize(_ pageSize: BoardPageSize) {
@@ -594,15 +623,21 @@ final class BoardCanvasHostView: UIView {
     }
     
     func applyRenderScale(_ displayScale: CGFloat) {
-        // الصفحة تُعرض مكبّرة بـ scaleEffect، لذا نرسم الخلفية والحبر
-        // بدقة = دقة الشاشة × تكبير العرض حتى لا تظهر بكسلات.
+        // الصفحة تُعرض مكبّرة بـ scaleEffect فوق عرضها الأصلي، لذا دقة
+        // الرسم الصحيحة = دقة الشاشة × تكبير العرض بالضبط (بكسل جهاز
+        // لكل بكسل مرسوم). المبالغة (×2 إضافية وسقف 24) كانت تنتج
+        // بلاطات عملاقة تتجاوز حد ذاكرة الرسوم فيُخفّضها النظام =
+        // ضبابية. الآن: دقة دقيقة بسقف 10، وبلاطة ~512px خلفية،
+        // وإعادة رسم عند استقرار التكبير (كل تغيير حقيقي في العرض).
         let screenScale = window?.windowScene?.screen.scale ?? UIScreen.main.scale
-        // حد أدنى 3× الشاشة وسقف 8: حاد حتى عند تكبير 3×، بلا إعادة رسم عند كل تحديث بسيط.
-        // جودة قصوى: دقة الشاشة × تكبير العرض × 2، مبلّطة فلا حدّ للسطح.
-        let target = min(max(screenScale * max(displayScale, 1) * 2, screenScale * 6), 24)
-        guard abs(backgroundView.contentScaleFactor - target) > 0.25 else { return }
+        let target = min(max(screenScale * max(displayScale, 1), screenScale), 10)
+        guard abs(backgroundView.contentScaleFactor - target) > 0.2 else { return }
+        if let tiled = backgroundView.layer as? CATiledLayer {
+            let tile = min(max(512 / target, 64), 256)
+            tiled.tileSize = CGSize(width: tile, height: tile)
+        }
         for view in [backgroundView, canvasView, importedImageView, shapeHandles] as [UIView] {
-            let vTarget = view === backgroundView ? target : min(target, screenScale * 4)
+            let vTarget = view === backgroundView ? target : min(target, screenScale * 3)
             view.contentScaleFactor = vTarget
             view.layer.contentsScale = vTarget
             view.layer.rasterizationScale = vTarget
@@ -758,6 +793,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         private let selectPress = UILongPressGestureRecognizer()
         private let selectionPan = UIPanGestureRecognizer()
         private let highlighterGesture = ImmediateStrokeGestureRecognizer()
+        private let shapeTap = UITapGestureRecognizer()
         
         private var drawingAtToolBegin: PKDrawing?
         private var eraserBefore: PKDrawing?
@@ -826,6 +862,13 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             highlighterGesture.delegate = self
             host.addGestureRecognizer(highlighterGesture)
             
+            // نقرة إصبع على خط شكل موجود تُظهر مقابضه من جديد.
+            shapeTap.addTarget(self, action: #selector(handleShapeTap(_:)))
+            shapeTap.cancelsTouchesInView = false
+            shapeTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            shapeTap.delegate = self
+            host.addGestureRecognizer(shapeTap)
+            
             host.shapeHandles.onBegan = { [weak self] in self?.shapeResizeBegan() }
             host.shapeHandles.onMoved = { [weak self] handle, point in self?.shapeResizeMoved(handle, to: point) }
             host.shapeHandles.onEnded = { [weak self] in self?.shapeResizeEnded() }
@@ -840,6 +883,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             // الضغط المطوّل لإدراج صورة أُلغي: الإدراج صار من زر الكاميرا (ضغطة مطوّلة).
             selectPress.isEnabled = false
             selectionPan.isEnabled = (tool == .select)
+            shapeTap.isEnabled = (tool == .select) || (tool == .pen && !fingerDrawing)
             highlighterGesture.isEnabled = (tool == .highlighter)
             
             var types: [NSNumber] = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
@@ -1113,6 +1157,32 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             return CGRect(x: x, y: y, width: min(width, area.width), height: height)
         }
         
+        @objc private func handleShapeTap(_ gesture: UITapGestureRecognizer) {
+            guard let host, parent.shapeRecognitionEnabled, !isErasing else { return }
+            let point = gesture.location(in: host)
+            if host.shapeHandles.isOverHandle(point) { return }
+            let strokes = host.canvasView.drawing.strokes
+            var bestIndex: Int?
+            var bestArea = CGFloat.greatestFiniteMagnitude
+            for (index, stroke) in strokes.enumerated() {
+                let bounds = Self.locationBounds(of: stroke)
+                // أشكال فقط لا حروف: حجم معقول ونقرة قرب خطها نفسه.
+                guard bounds.width >= 36, bounds.height >= 22 else { continue }
+                guard bounds.insetBy(dx: -24, dy: -24).contains(point) else { continue }
+                let near = Self.outlinePoints(of: stroke).contains {
+                    hypot($0.x - point.x, $0.y - point.y) <= 20
+                }
+                guard near else { continue }
+                let area = bounds.width * bounds.height
+                if area <= bestArea { bestArea = area; bestIndex = index }
+            }
+            if let bestIndex {
+                showShapeHandles(forIndex: bestIndex, in: host.canvasView.drawing)
+            } else if parent.tool == .pen {
+                host.shapeHandles.hide()
+            }
+        }
+        
         private func showShapeHandles(forIndex index: Int, in drawing: PKDrawing) {
             guard let host, drawing.strokes.indices.contains(index) else { return }
             shapeIndex = index
@@ -1384,7 +1454,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             let gapLimit = max(parent.eraserSide, 18)
             let onMessage = parent.onRecognitionMessage
             let onText = parent.onRecognizedText
-            let rightToLeft = language.lowercased().hasPrefix("ar")
+            let rightToLeft = !language.lowercased().hasPrefix("en")
             
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1403,7 +1473,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                     for word in row {
                         do {
                             let result = try await HandwritingRecognizer().recogniseStrokes(word, language: language)
-                            if result.confidence >= 0.1 || result.text.count <= 2 {
+                            if result.confidence >= 0.05 || result.text.count <= 2 {
                                 let clean = result.text.replacingOccurrences(of: "\n", with: " ")
                                 words.append((clean, result.rect))
                                 converted.append(contentsOf: word)
@@ -1438,26 +1508,46 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         
         /// يقسم الضربات إلى أسطر ثم كلمات: الضربات المتقاربة (أقل من مسافة الممحاة) تُدمج في كلمة واحدة.
         private static func wordGroups(_ strokes: [PKStroke], writableMinY: CGFloat, rowHeight: CGFloat, gap: CGFloat, rightToLeft: Bool) -> [[[PKStroke]]] {
-            var rows: [Int: [PKStroke]] = [:]
-            for stroke in strokes {
-                let row = Int(floor((stroke.renderBounds.midY - writableMinY) / max(rowHeight, 1)))
-                rows[row, default: []].append(stroke)
+            // أسطر بالتداخل العمودي لا بشبكة ثابتة: نقاط العربية فوق/تحت
+            // الحرف تبقى في سطر كلمتها ولا تنفصل في سطر وهمي.
+            let sortedByY = strokes.sorted { $0.renderBounds.midY < $1.renderBounds.midY }
+            var rows: [(bounds: CGRect, strokes: [PKStroke])] = []
+            for stroke in sortedByY {
+                let box = stroke.renderBounds
+                var placed = false
+                for i in rows.indices {
+                    let rowBox = rows[i].bounds
+                    let overlap = min(box.maxY, rowBox.maxY) - max(box.minY, rowBox.minY)
+                    let centerDistance = abs(box.midY - rowBox.midY)
+                    if overlap > min(box.height, rowBox.height) * 0.25 || centerDistance < rowHeight * 0.55 {
+                        rows[i].strokes.append(stroke)
+                        rows[i].bounds = rowBox.union(box)
+                        placed = true
+                        break
+                    }
+                }
+                if !placed { rows.append((box, [stroke])) }
             }
+            rows.sort { $0.bounds.minY < $1.bounds.minY }
             var result: [[[PKStroke]]] = []
-            for key in rows.keys.sorted() {
-                let sorted = (rows[key] ?? []).sorted { $0.renderBounds.minX < $1.renderBounds.minX }
+            for row in rows {
+                let sorted = row.strokes.sorted { $0.renderBounds.minX < $1.renderBounds.minX }
                 var words: [[PKStroke]] = []
                 var current: [PKStroke] = []
-                var currentMaxX = -CGFloat.infinity
+                var currentBounds = CGRect.null
                 for stroke in sorted {
                     let box = stroke.renderBounds
-                    if current.isEmpty || box.minX - currentMaxX < gap {
+                    // دمج إن تقاربت أفقياً أو تداخلت أفقياً مع الكلمة
+                    // الحالية (نقطة/همزة فوق حرفها) مهما علت.
+                    let horizontalGap = box.minX - currentBounds.maxX
+                    let overlapsX = box.minX < currentBounds.maxX && box.maxX > currentBounds.minX
+                    if current.isEmpty || horizontalGap < gap || overlapsX {
                         current.append(stroke)
-                        currentMaxX = max(currentMaxX, box.maxX)
+                        currentBounds = currentBounds.isNull ? box : currentBounds.union(box)
                     } else {
                         words.append(current)
                         current = [stroke]
-                        currentMaxX = box.maxX
+                        currentBounds = box
                     }
                 }
                 if !current.isEmpty { words.append(current) }

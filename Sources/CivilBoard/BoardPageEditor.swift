@@ -73,6 +73,8 @@ struct BoardPageEditor: View {
     @State private var pendingImagePoint: CGPoint?
     @State private var objectDragOffsets: [UUID: CGSize] = [:]
     @State private var objectResizeOffsets: [UUID: CGSize] = [:]
+    @State private var selectedShapeID: UUID?
+    @State private var shapeLiveRects: [UUID: CGRect] = [:]
     @State private var editingTable: BoardTableObject?
     // تحرير خلية مباشرة داخل الجدول (بدون نافذة): الخلية + المسودة + لقطة ما قبل الكتابة.
     @State private var editingCellTableID: UUID?
@@ -113,6 +115,7 @@ struct BoardPageEditor: View {
         .onChange(of: tool) {
             if !imagesInteractive { selectedImageIDs.removeAll() }
             if tool != .select { committedSelectionRect = nil; selectionRectStart = nil; selectionRectCurrent = nil }
+            selectedShapeID = nil; shapeLiveRects = [:]
             currentAlignmentGuides = []
             if activeTextId != nil { onDoneEditing?() }
             showMarginGuides = false
@@ -177,6 +180,34 @@ struct BoardPageEditor: View {
         .accessibilityLabel("حذف")
     }
 
+    /// مواضع المقابض الثمانية كنسب من إطار الشكل (زوايا + منتصفات أضلاع).
+    private static let shapeHandleFractions: [(CGFloat, CGFloat)] = [
+        (0, 0), (0.5, 0), (1, 0), (1, 0.5), (1, 1), (0.5, 1), (0, 1), (0, 0.5)
+    ]
+    
+    /// مستطيل الشكل بعد سحب مقبض: الضلع المقابل ثابت، حد أدنى 24،
+    /// والسحب الزائد يعكس الاتجاه بسلاسة بدل أن يعلق.
+    private func resizedShapeRect(_ original: CGRect, handle: Int, translation: CGSize) -> CGRect {
+        var minX = original.minX, maxX = original.maxX
+        var minY = original.minY, maxY = original.maxY
+        let fraction = Self.shapeHandleFractions[handle]
+        if fraction.0 == 0 { minX += translation.width }
+        if fraction.0 == 1 { maxX += translation.width }
+        if fraction.1 == 0 { minY += translation.height }
+        if fraction.1 == 1 { maxY += translation.height }
+        var rect = CGRect(x: min(minX, maxX), y: min(minY, maxY),
+                          width: abs(maxX - minX), height: abs(maxY - minY))
+        if rect.width < 24 {
+            rect.origin.x = fraction.0 == 0 ? maxX - 24 : minX
+            rect.size.width = 24
+        }
+        if rect.height < 24 {
+            rect.origin.y = fraction.1 == 0 ? maxY - 24 : minY
+            rect.size.height = 24
+        }
+        return rect
+    }
+    
     private func pageBody(page: BoardPageData, availableSize: CGSize) -> some View {
         let scale = PageMetrics.fitWidthScale(pageSize: page.pageSize, availableWidth: availableSize.width, horizontalPadding: horizontalPagePadding) * CGFloat(min(max(pageZoom, 0.4), 3))
         let displayedWidth = page.pageSize.width * scale
@@ -377,32 +408,66 @@ struct BoardPageEditor: View {
             }
 
 
-            // أشكال هندسية وجداول مثل Pages: سحب للتحريك، مقبض زاوية لتغيير الحجم مباشرة.
+            // أشكال هندسية مثل Pages: نقرة للتحديد، ٨ مقابض (زوايا +
+            // منتصفات أضلاع) للتحجيم الحي، سحب الجسم للتحريك.
             ForEach(page.extras.shapes) { shape in
                 let drag = objectDragOffsets[shape.id] ?? .zero
-                let resize = objectResizeOffsets[shape.id] ?? .zero
-                let liveRect = CGRect(x: shape.x + drag.width, y: shape.y + drag.height,
-                                      width: max(shape.w + resize.width, 16), height: max(shape.h + resize.height, 16))
+                let baseRect = shapeLiveRects[shape.id] ?? shape.rect
+                let liveRect = baseRect.offsetBy(dx: drag.width, dy: drag.height)
+                let isSelected = selectedShapeID == shape.id
                 BoardShapeView(shape: shape)
                     .frame(width: liveRect.width, height: liveRect.height)
-                    .overlay(Rectangle().stroke(Color.accentColor.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
-                    .overlay(alignment: .bottomTrailing) {
-                        Circle().fill(Color.white).overlay(Circle().stroke(Color.accentColor, lineWidth: 2))
-                            .frame(width: 22, height: 22).offset(x: 8, y: 8)
-                            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named(BoardPageSpace.name))
-                                .onChanged { objectResizeOffsets[shape.id] = $0.translation }
-                                .onEnded { value in
-                                    objectResizeOffsets[shape.id] = nil
-                                    session.updateShape(id: shape.id, rect: CGRect(x: shape.x, y: shape.y, width: max(shape.w + value.translation.width, 16), height: max(shape.h + value.translation.height, 16)), documentID: documentID, pageIndex: pageIndex)
-                                })
+                    .overlay {
+                        if isSelected {
+                            GeometryReader { geo in
+                                ZStack {
+                                    Rectangle().stroke(Color.accentColor,
+                                                       style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
+                                    ForEach(0..<8, id: \.self) { handle in
+                                        let fraction = Self.shapeHandleFractions[handle]
+                                        Circle().fill(Color.white)
+                                            .overlay(Circle().stroke(Color.accentColor, lineWidth: 2))
+                                            .frame(width: 20, height: 20)
+                                            .frame(width: 36, height: 36)
+                                            .contentShape(Rectangle())
+                                            .position(x: fraction.0 * geo.size.width,
+                                                      y: fraction.1 * geo.size.height)
+                                            .highPriorityGesture(
+                                                DragGesture(minimumDistance: 1,
+                                                            coordinateSpace: .named(BoardPageSpace.name))
+                                                    .onChanged { value in
+                                                        shapeLiveRects[shape.id] = resizedShapeRect(
+                                                            shape.rect, handle: handle,
+                                                            translation: value.translation)
+                                                    }
+                                                    .onEnded { value in
+                                                        let finalRect = resizedShapeRect(
+                                                            shape.rect, handle: handle,
+                                                            translation: value.translation)
+                                                        shapeLiveRects[shape.id] = nil
+                                                        session.updateShape(id: shape.id, rect: finalRect,
+                                                                            documentID: documentID,
+                                                                            pageIndex: pageIndex)
+                                                    })
+                                    }
+                                }
+                            }
+                        }
                     }
                     .overlay(alignment: .topTrailing) {
-                        deleteXButton { session.deleteShape(id: shape.id, documentID: documentID, pageIndex: pageIndex) }
-                            .offset(x: 10, y: -10)
+                        if isSelected {
+                            deleteXButton { session.deleteShape(id: shape.id, documentID: documentID, pageIndex: pageIndex) }
+                                .offset(x: 12, y: -12)
+                        }
                     }
+                    .contentShape(Rectangle())
                     .position(x: liveRect.midX, y: liveRect.midY)
+                    .onTapGesture { selectedShapeID = shape.id }
                     .highPriorityGesture(DragGesture(minimumDistance: 4, coordinateSpace: .named(BoardPageSpace.name))
-                        .onChanged { objectDragOffsets[shape.id] = $0.translation }
+                        .onChanged { value in
+                            selectedShapeID = shape.id
+                            objectDragOffsets[shape.id] = value.translation
+                        }
                         .onEnded { value in
                             objectDragOffsets[shape.id] = nil
                             session.updateShape(id: shape.id, rect: shape.rect.offsetBy(dx: value.translation.width, dy: value.translation.height), documentID: documentID, pageIndex: pageIndex)
@@ -410,9 +475,9 @@ struct BoardPageEditor: View {
                     .contextMenu {
                         Button(role: .destructive) { session.deleteShape(id: shape.id, documentID: documentID, pageIndex: pageIndex) } label: { Label("حذف الشكل", systemImage: "trash") }
                     }
-                    .zIndex(940)
+                    .zIndex(isSelected ? 950 : 940)
             }
-
+            
             ForEach(page.extras.tables) { table in
                 let drag = objectDragOffsets[table.id] ?? .zero
                 let resize = objectResizeOffsets[table.id] ?? .zero
@@ -836,7 +901,7 @@ struct BoardTableView: View {
                         let isEditing = editingRow == row && editingCol == col
                         let value = isEditing ? editingDraft + "▏" : ((row < table.cells.count && col < table.cells[row].count) ? table.cells[row][col] : "")
                         Text(value)
-                            .font(.custom("TimesNewRomanPSMT", size: table.fontSize))
+                            .font(.custom(isBoldCell(row: row, col: col) ? "TimesNewRomanPS-BoldMT" : "TimesNewRomanPSMT", size: table.fontSize))
                             .foregroundStyle(textColor)
                             .lineSpacing(table.fontSize * (table.lineSpacing - 1))
                             .multilineTextAlignment(.center)
@@ -852,6 +917,13 @@ struct BoardTableView: View {
             .background(Color.white)
             .overlay(Rectangle().stroke(Color.gray, lineWidth: 1.2))
         }
+    }
+
+    private func isBoldCell(row: Int, col: Int) -> Bool {
+        if (table.style == 0 || table.style == 2) && row == 0 { return true }
+        if table.style == 2 && col == table.columnCount - 1 { return true }
+        if row < table.cells.count, let first = table.cells[row].first, first.trimmingCharacters(in: .whitespaces) == "المجموع" { return true }
+        return false
     }
 
     private func cellBackground(row: Int, col: Int) -> Color {
@@ -885,6 +957,7 @@ struct BoardTableEditorView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     BoardTableView(table: table)
                         .frame(height: max(table.h, 120))
+                    totalsBar
                     HStack(spacing: 12) {
                         Stepper("حجم الخط: \(Int(table.fontSize))", value: $table.fontSize, in: 8...36, step: 1)
                     }
@@ -904,6 +977,16 @@ struct BoardTableEditorView: View {
                         Button { removeRow() } label: { Label("صف −", systemImage: "minus") }
                         Button { addColumn() } label: { Label("عمود +", systemImage: "plus") }
                         Button { removeColumn() } label: { Label("عمود −", systemImage: "minus") }
+                    }
+                    .buttonStyle(.bordered)
+                    HStack(spacing: 10) {
+                        Button { insertTotalsRow() } label: { Label("صف المجموع Σ", systemImage: "sum") }
+                        Menu {
+                            ForEach(0..<table.columnCount, id: \.self) { col in
+                                Button("عمود \(columnLetter(col)) تصاعدياً") { sortByColumn(col, ascending: true) }
+                                Button("عمود \(columnLetter(col)) تنازلياً") { sortByColumn(col, ascending: false) }
+                            }
+                        } label: { Label("ترتيب الصفوف", systemImage: "arrow.up.arrow.down") }
                     }
                     .buttonStyle(.bordered)
                     Menu {
@@ -938,6 +1021,114 @@ struct BoardTableEditorView: View {
             }
         }
         .environment(\.layoutDirection, .rightToLeft)
+    }
+
+    // MARK: جدول المهندس الذكي: مجاميع ومتوسطات حية وترتيب (أرقام عربية/إنجليزية)
+    @ViewBuilder private var totalsBar: some View {
+        let stats = (0..<table.columnCount).compactMap { col -> (Int, Double, Int)? in
+            let st = columnStats(col)
+            return st.count > 0 ? (col, st.sum, st.count) : nil
+        }
+        if !stats.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(stats.indices, id: \.self) { i in
+                        let item = stats[i]
+                        Text("\(columnLetter(item.0))  Σ \(formatNumber(item.1))  ⌀ \(formatNumber(item.1 / Double(max(item.2, 1))))")
+                            .font(.caption.bold())
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(Capsule().fill(Color.teal.opacity(0.16)))
+                    }
+                }
+            }
+        }
+    }
+
+    private var dataRowIndices: [Int] {
+        table.cells.indices.filter { row in
+            if (table.style == 0 || table.style == 2) && row == 0 { return false }
+            if table.cells[row].first?.trimmingCharacters(in: .whitespaces) == "المجموع" { return false }
+            return true
+        }
+    }
+
+    private func columnStats(_ col: Int) -> (sum: Double, count: Int) {
+        var sum = 0.0
+        var count = 0
+        for row in dataRowIndices where col < table.cells[row].count {
+            if let value = parseNumber(table.cells[row][col]) { sum += value; count += 1 }
+        }
+        return (sum, count)
+    }
+
+    private func insertTotalsRow() {
+        table.normalizeCells()
+        var totals = Array(repeating: "", count: table.columnCount)
+        if !totals.isEmpty { totals[0] = "المجموع" }
+        for col in 0..<table.columnCount {
+            let st = columnStats(col)
+            if st.count > 0 && col != 0 { totals[col] = formatNumber(st.sum) }
+            if st.count > 0 && col == 0 && table.columnCount == 1 { totals[col] = formatNumber(st.sum) }
+        }
+        if let last = table.cells.last, last.first?.trimmingCharacters(in: .whitespaces) == "المجموع" {
+            table.cells[table.cells.count - 1] = totals
+        } else {
+            table.cells.append(totals)
+            table.h += max(table.fontSize * table.lineSpacing * 1.6, 24)
+        }
+    }
+
+    private func sortByColumn(_ col: Int, ascending: Bool) {
+        table.normalizeCells()
+        let header: [[String]] = ((table.style == 0 || table.style == 2) && !table.cells.isEmpty) ? [table.cells[0]] : []
+        var body = Array(table.cells.dropFirst(header.count))
+        var totalsRow: [[String]] = []
+        if let last = body.last, last.first?.trimmingCharacters(in: .whitespaces) == "المجموع" {
+            totalsRow = [last]; body.removeLast()
+        }
+        body.sort { a, b in
+            let av = col < a.count ? a[col] : ""
+            let bv = col < b.count ? b[col] : ""
+            if let an = parseNumber(av), let bn = parseNumber(bv) {
+                return ascending ? an < bn : an > bn
+            }
+            return ascending ? av < bv : av > bv
+        }
+        table.cells = header + body + totalsRow
+    }
+
+    private func parseNumber(_ raw: String) -> Double? {
+        var text = raw
+        let arabicDigits = Array("٠١٢٣٤٥٦٧٨٩")
+        for (i, digit) in arabicDigits.enumerated() {
+            text = text.replacingOccurrences(of: String(digit), with: String(i))
+        }
+        text = text.replacingOccurrences(of: "٫", with: ".")
+        text = text.replacingOccurrences(of: "٬", with: "")
+        if !text.contains("."), text.contains(",") {
+            let parts = text.split(separator: ",", omittingEmptySubsequences: false)
+            let isThousands = parts.count > 1 && parts.dropFirst().allSatisfy { $0.count == 3 && $0.allSatisfy { $0.isNumber } }
+            text = isThousands ? text.replacingOccurrences(of: ",", with: "") : text.replacingOccurrences(of: ",", with: ".")
+        }
+        var token = ""
+        var started = false
+        for ch in text {
+            if ch.isNumber || ch == "." || ((ch == "-" || ch == "+") && !started) {
+                token.append(ch); started = true
+            } else if started {
+                break
+            }
+        }
+        guard token.contains(where: { $0.isNumber }) else { return nil }
+        return Double(token)
+    }
+
+    private func formatNumber(_ value: Double) -> String {
+        if value == value.rounded() && abs(value) < 1e12 { return String(Int(value)) }
+        var text = String(format: "%.2f", value)
+        while text.hasSuffix("0") { text.removeLast() }
+        if text.hasSuffix(".") { text.removeLast() }
+        return text
     }
 
     private func columnLetter(_ col: Int) -> String {

@@ -316,7 +316,9 @@ extension MCPTools {
             + " ابدأ له جلسة بموضوع الدرس بـ start_focus قبل الشرح الطويل، وافتحها بـ open_focus، وأوقفها/استأنفها بـ stop_focus. "
             + "خريطة المعرفة الحية: " + KnowledgeMapStore.shared.statusText.replacingOccurrences(of: "\n", with: " ")
             + " ابنها بـ add_map_nodes في نهاية كل درس (موضوع ← مفاهيم ← قوانين)، أو من بطاقاته بـ build_map_from_cards، وافتحها بـ open_map. "
-            + "خطة اليوم الذكية: اقرأها بـ daily_plan في بداية كل جلسة وقُد عمر خطوة خطوة، وافتحها له بـ open_daily_plan.")
+            + "خطة اليوم الذكية: اقرأها بـ daily_plan في بداية كل جلسة وقُد عمر خطوة خطوة، وافتحها له بـ open_daily_plan. "
+            + "الاستدعاء الفوري: قبل شرح أي موضوع استدعِ recall_topic لترى صفحته وبطاقته وعقدة خريطته معاً، وافتحه له بـ open_recall. "
+            + "قاموس ورموز المهندس: قبل شرح أي رمز أو مصطلح مدني استعمله بـ glossary_lookup للتعريف الدقيق بالعربي والإنجليزي والوحدة والقانون، وافتحه بـ open_glossary، وحوله لبطاقات بـ glossary_cards.")
         lines.append("execute_action {action, params}: باب واحد لأي طلب مفاجئ — أي أداة بالاسم، "
             + "أو tap_toolbar/tap_library/open_screen/open_settings/set_setting/toggle_setting/"
             + "get_setting/close_sheet/show_message/toggle_youtube/toggle_muse_window/"
