@@ -1437,6 +1437,20 @@ enum MCPTools {
             ["name": "open_daily_plan",
              "description": "Open the Smart Daily Plan screen in front of Omar (greeting, day score, tappable prioritized steps that open review/exam/focus/map directly).",
              "inputSchema": schema([:])],
+            ["name": "recall_topic",
+             "description": "INSTANT RECALL: one search across Omar's whole mind - original lesson pages (OCR index), Living Memory flashcards (due first), and Knowledge Map nodes - ranked together with the suggested next step. ALWAYS recall a topic before explaining it, so you build on what he mastered and catch what he forgot. open=true opens the best result (page/card/map) in front of him.",
+             "inputSchema": schema([
+                "query": prop("string", "Topic to recall, e.g. عزم الانحناء"),
+                "open": prop("boolean", "Open the best result, default false")
+             ], required: ["query"])],
+            ["name": "open_recall",
+             "description": "Open the Instant Recall screen in front of Omar (one search field over pages + flashcards + knowledge map, recent recalls, tap a result to jump to its real place). Optional query pre-fills it.",
+             "inputSchema": schema([
+                "query": prop("string", "Optional topic to pre-fill")
+             ])],
+            ["name": "open_study_hub",
+             "description": "Open the Study Hub in front of Omar: ONE beautiful screen with today's greeting/day-score hero and live cards for Daily Plan, Living Memory, Exam Coach, Focus Engine, Knowledge Map and Instant Recall, each showing its real state and opening on tap. Use when Omar asks what to study or wants his study tools.",
+             "inputSchema": schema([:])],
             ["name": "build_map_from_cards",
              "description": "Auto-build the knowledge map from Omar's Living Memory flashcards (topic -> cards, mastered ones marked learned) and open it unless open=false.",
              "inputSchema": schema([

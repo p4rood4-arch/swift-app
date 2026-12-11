@@ -190,6 +190,11 @@ struct KnowledgeMapView: View {
     @State private var newTitle = ""
     @State private var newParent = ""
     @State private var showAdd = false
+    @AppStorage("CivilBoard.MapRadial") private var radialMode = false
+    @State private var mapScale: CGFloat = 1
+    @State private var mapBaseScale: CGFloat = 1
+    @State private var mapOffset: CGSize = .zero
+    @State private var mapBaseOffset: CGSize = .zero
 
     private let depthColors: [Color] = [.purple, .indigo, .blue, .teal, .green, .orange]
 
@@ -203,6 +208,8 @@ struct KnowledgeMapView: View {
                     header
                     if store.nodes.isEmpty {
                         emptyView
+                    } else if radialMode {
+                        radialView
                     } else {
                         ScrollView {
                             LazyVStack(spacing: 8) {
@@ -253,6 +260,12 @@ struct KnowledgeMapView: View {
                     .font(.subheadline.weight(.semibold))
             }
             .buttonStyle(.bordered)
+            Picker("طريقة العرض", selection: $radialMode) {
+                Text("قائمة").tag(false)
+                Text("خريطة شعاعية").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 320)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -319,6 +332,174 @@ struct KnowledgeMapView: View {
                 .padding(.vertical, 8)
         }
         .padding(.leading, CGFloat(min(row.depth, 6)) * 22)
+        .contextMenu {
+            Button(role: .destructive) { store.deleteSubtree(id: row.node.id) } label: {
+                Label("حذف العقدة وفروعها", systemImage: "trash")
+            }
+        }
+    }
+
+    // MARK: الخريطة الشعاعية — عقد حول مركز، الزاوية بقدر حجم الفرع
+
+    private struct RadialEdge: Identifiable {
+        var id: UUID
+        var from: CGPoint
+        var to: CGPoint
+        var depth: Int
+    }
+
+    /// مواضع العقد: كل فرع يأخذ قطاعاً زاوياً يتناسب مع عدد أوراقه،
+    /// والعمق يحدد الحلقة. مركز افتراضي يجمع كل المواضيع الرئيسية.
+    private func radialPositions(in size: CGSize) -> [UUID: CGPoint] {
+        let center = CGPoint(x: size.width / 2, y: size.height / 2)
+        let maxDepth = store.rows.map { $0.depth }.max() ?? 0
+        let maxRadius = max(60, min(size.width, size.height) / 2 - 58)
+        let ring = maxRadius / CGFloat(maxDepth + 1)
+        var positions: [UUID: CGPoint] = [:]
+        var visited: Set<UUID> = []
+
+        func weight(_ node: MapNode, _ guardDepth: Int) -> Double {
+            guard guardDepth < 12 else { return 1 }
+            let kids = store.children(of: node.id)
+            if kids.isEmpty { return 1 }
+            return kids.reduce(0) { $0 + weight($1, guardDepth + 1) }
+        }
+
+        func place(_ node: MapNode, depth: Int, start: Double, span: Double) {
+            guard !visited.contains(node.id), depth < 12 else { return }
+            visited.insert(node.id)
+            let angle = start + span / 2
+            let radius = ring * CGFloat(depth + 1)
+            positions[node.id] = CGPoint(x: center.x + radius * CGFloat(cos(angle)),
+                                         y: center.y + radius * CGFloat(sin(angle)))
+            let kids = store.children(of: node.id)
+            let total = kids.reduce(0) { $0 + weight($1, depth + 1) }
+            guard total > 0 else { return }
+            var cursor = start
+            for kid in kids {
+                let kidSpan = span * weight(kid, depth + 1) / total
+                place(kid, depth: depth + 1, start: cursor, span: kidSpan)
+                cursor += kidSpan
+            }
+        }
+
+        let roots = store.rootNodes
+        let totalWeight = roots.reduce(0) { $0 + weight($1, 0) }
+        if totalWeight > 0 {
+            var cursor = -Double.pi / 2
+            for root in roots {
+                let span = 2 * Double.pi * weight(root, 0) / totalWeight
+                place(root, depth: 0, start: cursor, span: span)
+                cursor += span
+            }
+        }
+        // عقد يتيمة لم تصلها الشجرة: حلقة خارجية حتى لا تختفي.
+        let orphans = store.nodes.filter { positions[$0.id] == nil }
+        for (index, orphan) in orphans.enumerated() {
+            let angle = 2 * Double.pi * Double(index) / Double(max(orphans.count, 1))
+            positions[orphan.id] = CGPoint(x: center.x + maxRadius * CGFloat(cos(angle)),
+                                           y: center.y + maxRadius * CGFloat(sin(angle)))
+        }
+        return positions
+    }
+
+    private var radialView: some View {
+        GeometryReader { geo in
+            let positions = radialPositions(in: geo.size)
+            let center = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
+            let edges: [RadialEdge] = store.rows.compactMap { row in
+                guard let to = positions[row.node.id] else { return nil }
+                var from = center
+                if let parentID = row.node.parentID, let parentPos = positions[parentID] {
+                    from = parentPos
+                }
+                return RadialEdge(id: row.node.id, from: from, to: to, depth: row.depth)
+            }
+            ZStack {
+                ForEach(edges) { edge in
+                    Path { path in
+                        path.move(to: edge.from)
+                        path.addLine(to: edge.to)
+                    }
+                    .stroke(depthColors[min(edge.depth, depthColors.count - 1)].opacity(0.45),
+                            lineWidth: edge.depth == 0 ? 2.2 : 1.4)
+                }
+                VStack(spacing: 1) {
+                    Text("\(store.progressPercent)٪")
+                        .font(.headline.weight(.bold))
+                    Text("إتقان")
+                        .font(.caption2)
+                }
+                .foregroundStyle(.white)
+                .frame(width: 58, height: 58)
+                .background(Color.purple.gradient, in: Circle())
+                .position(center)
+                ForEach(store.rows) { row in
+                    if let point = positions[row.node.id] {
+                        radialNode(row)
+                            .position(point)
+                    }
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .scaleEffect(mapScale)
+            .offset(mapOffset)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture()
+                    .onChanged { value in
+                        mapOffset = CGSize(width: mapBaseOffset.width + value.translation.width,
+                                           height: mapBaseOffset.height + value.translation.height)
+                    }
+                    .onEnded { _ in mapBaseOffset = mapOffset }
+            )
+            .simultaneousGesture(
+                MagnifyGesture()
+                    .onChanged { value in
+                        mapScale = min(3, max(0.5, mapBaseScale * value.magnification))
+                    }
+                    .onEnded { _ in mapBaseScale = mapScale }
+            )
+            .overlay(alignment: .bottomLeading) {
+                Button {
+                    withAnimation(.spring(duration: 0.35)) {
+                        mapScale = 1
+                        mapBaseScale = 1
+                        mapOffset = .zero
+                        mapBaseOffset = .zero
+                    }
+                } label: {
+                    Label("إعادة تمركز", systemImage: "scope")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.regularMaterial, in: Capsule())
+                }
+                .padding(12)
+            }
+        }
+        .frame(maxHeight: .infinity)
+    }
+
+    private func radialNode(_ row: KnowledgeMapStore.Row) -> some View {
+        let color = depthColors[min(row.depth, depthColors.count - 1)]
+        return Button { store.toggleLearned(id: row.node.id) } label: {
+            HStack(spacing: 4) {
+                Image(systemName: row.node.learned ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(row.node.learned ? Color.green : color)
+                Text(row.node.title)
+                    .font(row.depth == 0 ? .caption.weight(.bold) : .caption2.weight(.medium))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .frame(maxWidth: 110)
+            .background(Color(uiColor: .secondarySystemBackground).opacity(0.95), in: Capsule())
+            .overlay(Capsule().stroke(color.opacity(0.7), lineWidth: 1.2))
+            .shadow(color: color.opacity(0.25), radius: 4, y: 2)
+        }
+        .buttonStyle(.plain)
         .contextMenu {
             Button(role: .destructive) { store.deleteSubtree(id: row.node.id) } label: {
                 Label("حذف العقدة وفروعها", systemImage: "trash")

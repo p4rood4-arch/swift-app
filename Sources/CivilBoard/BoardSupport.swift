@@ -101,10 +101,49 @@ enum ShapeDetector {
             }
         }
 
+        // Regular pentagon / hexagon (engineering staples GoodNotes-style beautification misses):
+        // fitted as candidates in the same lowest-error competition, with a small penalty so a
+        // true circle/rectangle still wins near ties.
+        let aspect = bounds.width / max(bounds.height, 1)
+        if aspect >= 0.72, aspect <= 1.39 {
+            for sides in [5, 6] {
+                if let candidate = regularPolygonCandidate(points, sides: sides) {
+                    candidates.append((candidate.error + 0.004, .polygon(candidate.vertices)))
+                }
+            }
+        }
+
         guard let best = candidates.min(by: { $0.error < $1.error }), best.error <= fitTolerance else {
             return .unknown
         }
         return best.shape
+    }
+
+    /// Fits a regular polygon: centroid center, radius from the 95th-percentile point distance
+    /// (vertices, ignoring wobble overshoot), phase searched across one sector for lowest error.
+    private static func regularPolygonCandidate(_ points: [CGPoint], sides: Int) -> (error: CGFloat, vertices: [CGPoint])? {
+        guard points.count >= 12, sides >= 5 else { return nil }
+        var cx: CGFloat = 0, cy: CGFloat = 0
+        for p in points { cx += p.x; cy += p.y }
+        let center = CGPoint(x: cx / CGFloat(points.count), y: cy / CGFloat(points.count))
+        let radii = points.map { distance($0, center) }.sorted()
+        let radius = radii[min(radii.count - 1, Int(CGFloat(radii.count) * 0.95))]
+        guard radius >= 16 else { return nil }
+        let sector = CGFloat.pi * 2 / CGFloat(sides)
+        var bestError = CGFloat.greatestFiniteMagnitude
+        var bestVertices: [CGPoint] = []
+        for step in 0..<36 {
+            let phase = sector * CGFloat(step) / 36 - .pi / 2
+            var vertices: [CGPoint] = []
+            for k in 0..<sides {
+                let a = phase + sector * CGFloat(k)
+                vertices.append(CGPoint(x: center.x + cos(a) * radius, y: center.y + sin(a) * radius))
+            }
+            let error = meanBoundaryDistance(points, polygon: vertices) / radius
+            if error < bestError { bestError = error; bestVertices = vertices }
+        }
+        guard !bestVertices.isEmpty else { return nil }
+        return (bestError, bestVertices)
     }
 
     private static func rectangleShape(from box: OrientedBox) -> DetectedShape {
@@ -176,6 +215,13 @@ enum ShapeDetector {
         } else if abs(absAngle - 90) <= snap {                      // vertical
             let x = (start.x + end.x) / 2
             start.x = x; end.x = x
+        } else if abs(absAngle - 45) <= snap || abs(absAngle - 135) <= snap {  // diagonal 45°
+            let mid = CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2)
+            let half = direct / 2
+            let snapped = (angle / 45).rounded() * 45 * .pi / 180
+            let ux = cos(snapped), uy = sin(snapped)
+            start = CGPoint(x: mid.x - ux * half, y: mid.y - uy * half)
+            end = CGPoint(x: mid.x + ux * half, y: mid.y + uy * half)
         }
         return .line(from: start, to: end)
     }
@@ -200,7 +246,15 @@ enum ShapeDetector {
             }
         }
         guard let left, let right else { return nil }
-        return .arrow(body: (from: start, to: tip), head: [left, tip, right])
+        // Beautify: perfectly symmetric wings sized from what Omar actually drew,
+        // instead of keeping the two raw, usually uneven, wing endpoints.
+        let observed = (distance(left, tip) + distance(right, tip)) / 2
+        let wing = min(max(observed, 14), min(48, fullLength * 0.35))
+        let direction = atan2(tip.y - start.y, tip.x - start.x)
+        let spread: CGFloat = 28 * .pi / 180
+        let wingA = CGPoint(x: tip.x - cos(direction - spread) * wing, y: tip.y - sin(direction - spread) * wing)
+        let wingB = CGPoint(x: tip.x - cos(direction + spread) * wing, y: tip.y - sin(direction + spread) * wing)
+        return .arrow(body: (from: start, to: tip), head: [wingA, tip, wingB])
     }
 
     // MARK: Stroke building

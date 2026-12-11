@@ -14,6 +14,8 @@ struct ContentView: View {
     @ObservedObject private var focus = FocusStore.shared
     @ObservedObject private var knowledgeMap = KnowledgeMapStore.shared
     @ObservedObject private var dailyPlan = DailyPlanStore.shared
+    @ObservedObject private var instantRecall = InstantRecallStore.shared
+    @ObservedObject private var studyHub = StudyHubStore.shared
     @Environment(\.scenePhase) private var scenePhase
     
     var body: some View {
@@ -30,6 +32,8 @@ struct ContentView: View {
         .sheet(isPresented: $focus.isPresented) { FocusEngineView() }
         .sheet(isPresented: $knowledgeMap.isPresented) { KnowledgeMapView() }
         .sheet(isPresented: $dailyPlan.isPresented) { DailyPlanView() }
+        .sheet(isPresented: $instantRecall.isPresented) { InstantRecallView() }
+        .sheet(isPresented: $studyHub.isPresented) { StudyHubView() }
         .onAppear {
             MCPBridge.shared.session = session
             MCPBridge.shared.library = library
