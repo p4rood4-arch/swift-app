@@ -284,6 +284,7 @@ final class MCPServerManager: ObservableObject {
         Event topic (app -> Muse): \(relay.eventTopic)
         Publish commands: POST https://ntfy.envs.net/\(relay.commandTopic) body JSON {"kind":"tool","id":"1","name":"get_current_page","arguments":{}}
         Chat to Omar: {"kind":"chat","from":"muse","text":"..."}
+        Lesson video tool: record_lesson {title, segments:[{text, point_text?, seconds?}]}
         Speaking animation (mini call card): {"kind":"speaking","on":true} / {"kind":"speaking","on":false}
         Listen results/chat: GET https://ntfy.envs.net/\(relay.eventTopic)/json
         Local MCP URL: \(localAddress)
@@ -718,7 +719,18 @@ enum MCPTools {
                 "colorHex": prop("string", "Optional hex color"),
                 "fontSize": prop("number", "Optional font size, default 12"),
                 "bold": prop("boolean", "Optional bold")
-             ], required: ["text"])]
+             ], required: ["text"])],
+            ["name": "record_lesson",
+             "description": "Record an explanation VIDEO of the current page: Muse narrates each segment in Arabic voice (TTS rendered into the audio track) while an animated pointer traces the pointed line with highlight + subtitles, avatar call-card inset, intro title card and outro, transition clicks. Saved automatically to Photos and app Files (Lessons folder); completion alert with share button appears. Returns file name, duration and save status. Rendering takes a while; progress shows in app.",
+             "inputSchema": schema([
+                "title": prop("string", "Lesson title for intro card and file name"),
+                "segments": ["type": "array", "description": "Narration segments in order (max 20)",
+                             "items": ["type": "object", "properties": [
+                                 "text": prop("string", "Arabic narration spoken for this segment (also subtitle)"),
+                                 "point_text": prop("string", "Optional substring of the page line to point at/highlight (OCR-matched)"),
+                                 "seconds": prop("number", "Optional segment duration; default fits narration")
+                             ], "required": ["text"]]]
+             ], required: ["segments"])]
         ]
     }
 
@@ -878,7 +890,7 @@ enum MCPTools {
         let box: CGRect
     }
 
-    nonisolated private static func recogniseLines(in cgImage: CGImage) async -> [OCRLineBox] {
+    nonisolated static func recogniseLines(in cgImage: CGImage) async -> [OCRLineBox] {
         let supported = (try? VNRecognizeTextRequest().supportedRecognitionLanguages()) ?? []
         var languages: [String] = []
         for wanted in ["ar-SA", "en-US"] {
@@ -919,7 +931,7 @@ enum MCPTools {
     }
 
     /// تطبيع للمطابقة: حذف التشكيل والتطويل، توحيد الألف والياء والتاء، حذف الترقيم.
-    nonisolated private static func normalizeForMatch(_ input: String) -> String {
+    nonisolated static func normalizeForMatch(_ input: String) -> String {
         var scalars: [UnicodeScalar] = []
         for scalar in input.unicodeScalars {
             let value = scalar.value
@@ -1527,6 +1539,27 @@ enum MCPTools {
             session.save()
             return "كتبت الملاحظة في صفحة \(index + 1) من «\(doc.name)». (قابلة للتراجع بـ undo)"
 
+        case "record_lesson":
+            guard let rawSegments = args["segments"] as? [Any], !rawSegments.isEmpty else {
+                throw MCPToolError(message: "الوسيط segments مطلوب: مصفوفة {text, point_text?, seconds?}.")
+            }
+            let segments: [LessonSegment] = rawSegments.compactMap { raw in
+                guard let dict = raw as? [String: Any],
+                      let text = dict["text"] as? String, !text.isEmpty else { return nil }
+                return LessonSegment(text: text,
+                                     pointText: dict["point_text"] as? String,
+                                     seconds: doubleArg(dict, "seconds"))
+            }
+            guard !segments.isEmpty else {
+                throw MCPToolError(message: "كل مقطع يحتاج text (نص التعليق الصوتي).")
+            }
+            let result = try await LessonVideoRecorder.shared.record(
+                session: session, title: stringArg(args, "title") ?? "", segments: segments)
+            return "اكتمل فيديو الشرح: \(result.fileName) — المدة \(Int(result.duration.rounded())) ثانية، "
+                + (result.hasVoice ? "مع تعليق صوتي عربي، " : "بدون صوت (ترجمة فقط)، ")
+                + (result.savedToPhotos ? "حُفظ في الصور وفي ملفات التطبيق (Lessons)." : "حُفظ في ملفات التطبيق (Lessons) ولم يُحفظ في الصور؛ فعّل صلاحية الصور من App Settings.")
+                + " ظهر تنبيه الاكتمال مع زر مشاركة على جهاز عمر."
+
         default:
             throw MCPToolError(message: "أداة غير معروفة: \(name)")
         }
@@ -1590,6 +1623,7 @@ struct MCPSettingsView: View {
                 Text("تسجيل دخولك في موقع Muse محفوظ داخل التطبيق ولا يضيع عند إغلاقه، والربط التلقائي (MCP) يعمل في الخلفية أثناء تصفحك الموقع من النافذة العلوية.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
+            LessonVideoSettingsSection()
             Section("رمز الوصول (Token)") {
                 Text(server.token)
                     .font(.system(.footnote, design: .monospaced))

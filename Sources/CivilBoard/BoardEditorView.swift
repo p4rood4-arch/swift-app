@@ -45,6 +45,7 @@ struct BoardEditorView: View {
     @State private var showMCPPanel = false
     @State private var showMiniCallCard = false
     @StateObject private var claudeCall = ClaudeCallState.shared
+    @StateObject private var lessonRecorder = LessonVideoRecorder.shared
     @State private var musePanelFraction: CGFloat = 0.5
     @State private var musePanelDragStart: CGFloat? = nil
     @StateObject private var mcpServer = MCPServerManager.shared
@@ -214,6 +215,27 @@ struct BoardEditorView: View {
         }
         .alert("Board", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) { Button("حسناً", role: .cancel) {} } message: { Text(message ?? "") }
         .alert("Board", isPresented: Binding(get: { recorder.errorMessage != nil }, set: { if !$0 { recorder.errorMessage = nil } })) { Button("حسناً", role: .cancel) {} } message: { Text(recorder.errorMessage ?? "") }
+        .alert("اكتمل فيديو شرح Muse", isPresented: $lessonRecorder.showCompletion) {
+            if lessonRecorder.lastFileURL != nil {
+                Button("مشاركة / حفظ") { lessonRecorder.showShare = true }
+            }
+            Button("حسناً", role: .cancel) {}
+        } message: { Text(lessonRecorder.lastSummary) }
+        .sheet(isPresented: $lessonRecorder.showShare) {
+            if let url = lessonRecorder.lastFileURL { LessonShareSheet(fileURL: url) }
+        }
+        .overlay(alignment: .bottom) {
+            if lessonRecorder.isRendering {
+                HStack(spacing: 12) {
+                    ProgressView(value: lessonRecorder.progress).frame(width: 140)
+                    Text(lessonRecorder.statusMessage).font(.footnote)
+                    Button("إلغاء") { lessonRecorder.cancel() }.font(.footnote.bold())
+                }
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .background(.ultraThinMaterial, in: Capsule())
+                .padding(.bottom, 18)
+            }
+        }
         .onChange(of: claudeCall.isSpeaking) { _, speaking in
             // عندما يبدأ Muse التكلم (رسالة/إشارة/أمر speaking) تظهر نافذة الاتصال.
             if speaking && !showMCPPanel {
