@@ -1826,7 +1826,11 @@ enum MCPTools {
         if let cached = ocrCache[key] { return cached }
         guard let image = session.renderPageImage(documentID: document.id, pageIndex: pageIndex, scale: 3),
               let cgImage = image.cgImage else { return "" }
-        let text = await recogniseText(in: cgImage)
+        var text = await recogniseText(in: cgImage)
+        if text.isEmpty, let bgKey = HiddenOCRStore.key(for: document.pages[pageIndex].background),
+           let hidden = HiddenOCRStore.shared.text(forKey: bgKey) {
+            text = hidden
+        }
         if ocrCache.count > 200 { ocrCache.removeAll() }
         ocrCache[key] = text
         return text

@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 import PencilKit
 import PDFKit
-import CoreImage
+@preconcurrency import Vision
 
 // MARK: - Clipped Canvas View
 final class ClippedCanvasView: PKCanvasView {
@@ -26,102 +26,10 @@ final class BackgroundView: UIView {
     var lineSpacing: CGFloat = 1.5 { didSet { if oldValue != lineSpacing { setNeedsDisplay() } } }
     var showsMarginGuides = false { didSet { if oldValue != showsMarginGuides { setNeedsDisplay() } } }
     var template: PageTemplate? { didSet { if oldValue != template { setNeedsDisplay() } } }
-    /// أصل PDF الخام (لنسخة رسم خلفية آمنة ولمفتاح التخزين المؤقت).
-    var pdfData: Data?
-    /// صفحة PDF: النصية/المتجهية تُرسم مباشرة بدقة العرض (حادة أصلاً)،
-    /// أما الممسوحة ضوئياً (صورة منخفضة الدقة داخل PDF) فالرسم المتجهي
-    /// يكبّر صورتها فقط = ضبابية، لذا تُحسَّن مرة واحدة وتُخزَّن.
-    var pdfPage: PDFPage? { didSet { prepareScanEnhancement(); setNeedsDisplay() } }
-    private var enhancedScanImage: UIImage?
-    private var scanCacheKey: String?
-
-    private func prepareScanEnhancement() {
-        enhancedScanImage = nil
-        scanCacheKey = nil
-        guard let pdfPage, let pdfData else { return }
-        let text = (pdfPage.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.count < 20 else { return }
-        let key = "scan-\(pdfData.count)-\(pdfData.hashValue)-\(Int(pageSize.width))x\(Int(pageSize.height))"
-        scanCacheKey = key
-        if let hit = RenderCache.shared.image(key, make: { nil }) {
-            enhancedScanImage = hit
-            return
-        }
-        let size = pageSize
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let made = RenderCache.shared.image(key) {
-                Self.renderEnhancedScan(pdfData: pdfData, pageSize: size)
-            }
-            guard let made else { return }
-            DispatchQueue.main.async {
-                guard let self, self.scanCacheKey == key else { return }
-                self.enhancedScanImage = made
-                self.setNeedsDisplay()
-            }
-        }
-    }
-
-    private static func renderEnhancedScan(pdfData: Data, pageSize: BoardPageSize) -> UIImage? {
-        guard let doc = PDFDocument(data: pdfData), let page = doc.page(at: 0) else { return nil }
-        let targetWidth = min(pageSize.width * 3, 3600)
-        let scale = targetWidth / max(pageSize.width, 1)
-        let target = CGSize(width: pageSize.width * scale, height: pageSize.height * scale)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        format.opaque = true
-        let raw = UIGraphicsImageRenderer(size: target, format: format).image { ctx in
-            let context = ctx.cgContext
-            context.setFillColor(UIColor.white.cgColor)
-            context.fill(CGRect(origin: .zero, size: target))
-            context.interpolationQuality = .high
-            let b = page.bounds(for: .mediaBox)
-            let sc = min(target.width / max(b.width, 1), target.height / max(b.height, 1))
-            context.translateBy(x: (target.width - b.width * sc) / 2,
-                                y: target.height - (target.height - b.height * sc) / 2)
-            context.scaleBy(x: sc, y: -sc)
-            context.translateBy(x: -b.minX, y: -b.minY)
-            page.draw(with: .mediaBox, to: context)
-        }
-        return enhanceScanImage(raw, saturation: 0.15)
-    }
-
-    /// تحسين مسح عربي مطبوع: رمادي شبه كامل، تباين، منحنى ناعم يجعل
-    /// الحرف أسود صلباً على أبيض نظيف دون ثنائية قاسية تقتل نقاط
-    /// التشكيل، ثم حدة حواف. لا يخترع تفاصيل غير موجودة في المصدر.
-    static func enhanceScanImage(_ image: UIImage, saturation: Double) -> UIImage {
-        guard let cg = image.cgImage else { return image }
-        var output = CIImage(cgImage: cg)
-        if let controls = CIFilter(name: "CIColorControls") {
-            controls.setValue(output, forKey: kCIInputImageKey)
-            controls.setValue(1.35, forKey: kCIInputContrastKey)
-            controls.setValue(0.04, forKey: kCIInputBrightnessKey)
-            controls.setValue(saturation, forKey: kCIInputSaturationKey)
-            if let next = controls.outputImage { output = next }
-        }
-        if let curve = CIFilter(name: "CIToneCurve") {
-            curve.setValue(output, forKey: kCIInputImageKey)
-            curve.setValue(CIVector(x: 0, y: 0), forKey: "inputPoint0")
-            curve.setValue(CIVector(x: 0.25, y: 0.10), forKey: "inputPoint1")
-            curve.setValue(CIVector(x: 0.5, y: 0.40), forKey: "inputPoint2")
-            curve.setValue(CIVector(x: 0.75, y: 0.84), forKey: "inputPoint3")
-            curve.setValue(CIVector(x: 1, y: 1), forKey: "inputPoint4")
-            if let next = curve.outputImage { output = next }
-        }
-        if let unsharp = CIFilter(name: "CIUnsharpMask") {
-            unsharp.setValue(output, forKey: kCIInputImageKey)
-            unsharp.setValue(2.5, forKey: kCIInputRadiusKey)
-            unsharp.setValue(0.6, forKey: kCIInputIntensityKey)
-            if let next = unsharp.outputImage { output = next }
-        }
-        if let sharpen = CIFilter(name: "CISharpenLuminance") {
-            sharpen.setValue(output, forKey: kCIInputImageKey)
-            sharpen.setValue(0.5, forKey: "inputSharpness")
-            if let next = sharpen.outputImage { output = next }
-        }
-        let context = CIContext(options: [.useSoftwareRenderer: false])
-        guard let result = context.createCGImage(output, from: output.extent) else { return image }
-        return UIImage(cgImage: result, scale: image.scale, orientation: image.imageOrientation)
-    }
+    /// صفحة PDF تُرسم كما هي أصلاً مباشرة (pdfPage.draw) بلا أي
+    /// معالجة أو فلاتر أو تغيير ألوان — طلب عمر ٢٠٢٦-١٢-١٢: الصفحة
+    /// الأصلية بجودتها الأصلية، وOCR طبقة مخفية فوقها فقط.
+    var pdfPage: PDFPage? { didSet { setNeedsDisplay() } }
     /// خلفية مستوردة نقطية (استيراد قديم بلا أصل PDF): تُرسم مبلّطة أيضاً.
     var importedImage: UIImage? { didSet { setNeedsDisplay() } }
 
@@ -169,9 +77,7 @@ final class BackgroundView: UIView {
         context.setShouldSmoothFonts(true)
         
         context.saveGState()
-        if let cg = enhancedScanImage?.cgImage {
-            drawTiled(cg, in: rect, context: context)
-        } else if let pdfPage {
+        if let pdfPage {
             let b = pdfPage.bounds(for: .mediaBox)
             let sc = min(pageSize.width / max(b.width, 1), pageSize.height / max(b.height, 1))
             context.saveGState()
@@ -582,10 +488,216 @@ final class ShapeHandlesOverlay: UIView {
     }
 }
 
+// MARK: - Hidden OCR text layer (طبقة نص مخفية فوق الصفحة الأصلية)
+// أسلوب PDF القابل للبحث: الصفحة تُعرض كما هي أصلاً دون أي معالجة،
+// وفوقها نص OCR شفاف تماماً في مواضع سطوره الحقيقية، فيُحدَّد ويُنسخ
+// ويُبحث فيه دون أن يرى عمر إلا صفحته الأصلية. الطبقة تفاعلية فقط
+// مع أداة التحديد؛ بغيرها تمر اللمسات للقلم والأدوات كأنها غير موجودة.
+
+struct HiddenOCRLine {
+    let text: String
+    /// صندوق Vision المطبّع (الأصل أسفل-يسار، ٠...١).
+    let box: CGRect
+}
+
+final class HiddenOCRStore: @unchecked Sendable {
+    static let shared = HiddenOCRStore()
+    private let lock = NSLock()
+    private var cache: [String: [HiddenOCRLine]] = [:]
+
+    private init() {}
+
+    static func key(for background: BoardPageBackground) -> String? {
+        guard background.kind != .plain else { return nil }
+        if let pdf = background.pdfData { return "ocr-pdf-\(pdf.count)-\(pdf.hashValue)" }
+        if let img = background.imageData { return "ocr-img-\(img.count)-\(img.hashValue)" }
+        return nil
+    }
+
+    func lines(forKey key: String) -> [HiddenOCRLine]? {
+        lock.lock(); defer { lock.unlock() }
+        return cache[key]
+    }
+
+    func store(_ lines: [HiddenOCRLine], forKey key: String) {
+        lock.lock(); defer { lock.unlock() }
+        if cache.count > 120 { cache.removeAll() }
+        cache[key] = lines
+    }
+
+    /// نص الصفحة بترتيب القراءة (من الأعلى إلى الأسفل) لأدوات Muse.
+    func text(forKey key: String) -> String? {
+        guard let lines = lines(forKey: key), !lines.isEmpty else { return nil }
+        return lines.map(\.text).joined(separator: "\n")
+    }
+}
+
+final class HiddenTextLayerView: UIView {
+    private(set) var lines: [HiddenOCRLine] = []
+    var pageSize = BoardPageSize.a4 { didSet { if oldValue != pageSize { rebuild() } } }
+    /// تفاعلية فقط مع أداة التحديد.
+    var interactive = false {
+        didSet {
+            isUserInteractionEnabled = interactive
+            if !interactive { endSelection() }
+        }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func setLines(_ newLines: [HiddenOCRLine]) {
+        lines = newLines
+        rebuild()
+    }
+
+    func clear() {
+        lines = []
+        rebuild()
+    }
+
+    /// مستطيل السطر بإحداثيات الصفحة (الأصل أعلى-يسار).
+    private func pageRect(for line: HiddenOCRLine) -> CGRect {
+        let w = pageSize.width
+        let h = pageSize.height
+        let rect = CGRect(x: line.box.minX * w,
+                          y: (1 - line.box.maxY) * h,
+                          width: line.box.width * w,
+                          height: line.box.height * h)
+        return rect.insetBy(dx: -3, dy: -2)
+    }
+
+    func containsLine(at point: CGPoint) -> Bool {
+        guard interactive, !lines.isEmpty else { return false }
+        return lines.contains { pageRect(for: $0).contains(point) }
+    }
+
+    private func endSelection() {
+        for view in subviews {
+            if let textView = view as? UITextView, textView.selectedRange.length > 0 {
+                textView.selectedRange = NSRange(location: 0, length: 0)
+            }
+        }
+        endEditing(true)
+    }
+
+    private func rebuild() {
+        for view in subviews { view.removeFromSuperview() }
+        guard !lines.isEmpty else { return }
+        for line in lines {
+            let rect = pageRect(for: line)
+            guard rect.width > 8, rect.height > 6 else { continue }
+            let textView = UITextView(frame: rect)
+            textView.text = line.text
+            textView.textColor = .clear
+            textView.backgroundColor = .clear
+            textView.isEditable = false
+            textView.isSelectable = true
+            textView.isScrollEnabled = false
+            textView.showsVerticalScrollIndicator = false
+            textView.showsHorizontalScrollIndicator = false
+            textView.textContainerInset = .zero
+            textView.textContainer.lineFragmentPadding = 0
+            textView.textContainer.maximumNumberOfLines = 1
+            textView.textContainer.lineBreakMode = .byClipping
+            // حجم خط يملأ ارتفاع السطر حتى يقع التحديد على الكلمات نفسها.
+            textView.font = UIFont.systemFont(ofSize: max(rect.height * 0.82, 6))
+            // لون التحديد والمقابض ظاهر، والنص نفسه شفاف.
+            textView.tintColor = UIColor.systemBlue.withAlphaComponent(0.55)
+            let arabic = line.text.unicodeScalars.contains { (0x0600...0x06FF).contains($0.value) }
+            textView.semanticContentAttribute = arabic ? .forceRightToLeft : .forceLeftToRight
+            textView.textAlignment = arabic ? .right : .left
+            addSubview(textView)
+        }
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard interactive else { return nil }
+        for view in subviews.reversed() where view.frame.contains(point) {
+            return view.hitTest(convert(point, to: view), with: event) ?? view
+        }
+        return nil
+    }
+}
+
+/// OCR خلفي للصفحة الأصلية كما هي (عربي+إنجليزي) مع صناديق السطور.
+enum HiddenOCRRecognizer {
+    static func recognise(cgImage: CGImage, completion: @escaping ([HiddenOCRLine]) -> Void) {
+        let supported = (try? VNRecognizeTextRequest().supportedRecognitionLanguages()) ?? []
+        var languages: [String] = []
+        for wanted in ["ar-SA", "en-US"] {
+            let match = supported.first { $0.lowercased() == wanted.lowercased() }
+                ?? supported.first { $0.lowercased().hasPrefix(String(wanted.prefix(2))) }
+            if let match, !languages.contains(match) { languages.append(match) }
+        }
+        if languages.isEmpty { languages = ["en-US"] }
+        let request = VNRecognizeTextRequest { request, _ in
+            let observations = (request.results as? [VNRecognizedTextObservation]) ?? []
+            let lines: [HiddenOCRLine] = observations.compactMap { observation in
+                guard let candidate = observation.topCandidates(1).first else { return nil }
+                let text = candidate.string.trimmingCharacters(in: .whitespaces)
+                guard !text.isEmpty else { return nil }
+                return HiddenOCRLine(text: text, box: observation.boundingBox)
+            }.sorted { $0.box.midY > $1.box.midY }
+            DispatchQueue.main.async { completion(lines) }
+        }
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        request.recognitionLanguages = languages
+        request.minimumTextHeight = 0
+        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
+        DispatchQueue.global(qos: .utility).async {
+            do {
+                try handler.perform([request])
+            } catch {
+                DispatchQueue.main.async { completion([]) }
+            }
+        }
+    }
+
+    /// رسم الصفحة الأصلية كما هي لصورة OCR فقط (لا يغيّر العرض أبداً).
+    static func renderForOCR(background: BoardPageBackground, pageSize: BoardPageSize) -> CGImage? {
+        if let pdfData = background.pdfData,
+           let doc = PDFDocument(data: pdfData), let page = doc.page(at: 0) {
+            let targetWidth = min(pageSize.width * 2.5, 3000)
+            let scale = targetWidth / max(pageSize.width, 1)
+            let target = CGSize(width: pageSize.width * scale, height: pageSize.height * scale)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            format.opaque = true
+            let image = UIGraphicsImageRenderer(size: target, format: format).image { ctx in
+                let context = ctx.cgContext
+                context.setFillColor(UIColor.white.cgColor)
+                context.fill(CGRect(origin: .zero, size: target))
+                let b = page.bounds(for: .mediaBox)
+                let sc = min(target.width / max(b.width, 1), target.height / max(b.height, 1))
+                context.translateBy(x: (target.width - b.width * sc) / 2,
+                                    y: target.height - (target.height - b.height * sc) / 2)
+                context.scaleBy(x: sc, y: -sc)
+                context.translateBy(x: -b.minX, y: -b.minY)
+                page.draw(with: .mediaBox, to: context)
+            }
+            return image.cgImage
+        }
+        if let data = background.imageData {
+            return UIImage(data: data)?.cgImage
+        }
+        return nil
+    }
+}
+
 // MARK: - Canvas host
 final class BoardCanvasHostView: UIView {
     let importedImageView = UIImageView()
     let backgroundView = BackgroundView()
+    let hiddenTextLayer = HiddenTextLayerView()
+    private var hiddenOCRKey: String?
     let liveHighlightView = UIView()
     let canvasView = ClippedCanvasView()
     let shapeHandles = ShapeHandlesOverlay()
@@ -618,6 +730,8 @@ final class BoardCanvasHostView: UIView {
         importedImageView.layer.contentsScale = UIScreen.main.scale * 4
         
         backgroundView.frame = currentPageSize.rect
+        hiddenTextLayer.frame = currentPageSize.rect
+        hiddenTextLayer.pageSize = currentPageSize
         
         liveHighlightView.isHidden = true
         liveHighlightView.isUserInteractionEnabled = false
@@ -650,6 +764,7 @@ final class BoardCanvasHostView: UIView {
         
         addSubview(importedImageView)
         addSubview(backgroundView)
+        addSubview(hiddenTextLayer)
         addSubview(liveHighlightView)
         addSubview(canvasView)
         addSubview(shapeHandles)
@@ -658,9 +773,9 @@ final class BoardCanvasHostView: UIView {
     
     func applyBackground(_ background: BoardPageBackground) {
         backgroundView.pageBackgroundKind = background.kind
+        prepareHiddenTextLayer(background)
         if background.pdfData != appliedPDFData {
             appliedPDFData = background.pdfData
-            backgroundView.pdfData = background.pdfData
             backgroundView.pdfPage = background.pdfData.flatMap { PDFDocument(data: $0)?.page(at: 0) }
         }
         importedImageView.isHidden = true
@@ -671,17 +786,43 @@ final class BoardCanvasHostView: UIView {
             backgroundView.importedImage = nil
             return
         }
+        // الصورة الأصلية كما هي، بلا أي تحسين أو فلتر.
         backgroundView.importedImage = RenderCache.shared.image("bg-\(data.count)-\(data.hashValue)-\(data.suffix(512).hashValue)") {
-            UIImage(data: data).map { Self.enhancedScan($0) }
+            UIImage(data: data)
         }
     }
     
-    /// خلفية نقطية مستوردة: نفس تحسين المسح مهما كان حجمها، بتشبع
-    /// أعلى قليلاً حتى لا تموت ألوان الأشكال الملونة.
-    private static func enhancedScan(_ image: UIImage) -> UIImage {
-        BackgroundView.enhanceScanImage(image, saturation: 0.35)
-    }
     
+    /// طبقة OCR مخفية: تُبنى في الخلفية مرة واحدة لكل صفحة وتُخزَّن،
+    /// والعرض الأصلي لا يُمسّ. التفاعل فقط مع أداة التحديد.
+    func prepareHiddenTextLayer(_ background: BoardPageBackground) {
+        guard let key = HiddenOCRStore.key(for: background) else {
+            hiddenOCRKey = nil
+            hiddenTextLayer.clear()
+            return
+        }
+        guard key != hiddenOCRKey else { return }
+        hiddenOCRKey = key
+        if let cached = HiddenOCRStore.shared.lines(forKey: key) {
+            hiddenTextLayer.setLines(cached)
+            return
+        }
+        hiddenTextLayer.clear()
+        let size = currentPageSize
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let cg = HiddenOCRRecognizer.renderForOCR(background: background, pageSize: size) else { return }
+            HiddenOCRRecognizer.recognise(cgImage: cg) { lines in
+                HiddenOCRStore.shared.store(lines, forKey: key)
+                guard let self, self.hiddenOCRKey == key else { return }
+                self.hiddenTextLayer.setLines(lines)
+            }
+        }
+    }
+
+    func setHiddenTextInteractive(_ interactive: Bool) {
+        hiddenTextLayer.interactive = interactive
+    }
+
     func applyPageSize(_ pageSize: BoardPageSize) {
         guard currentPageSize != pageSize else { return }
         currentPageSize = pageSize
@@ -690,6 +831,8 @@ final class BoardCanvasHostView: UIView {
         frame.size = pageSize.cgSize
         importedImageView.frame = pageSize.rect
         backgroundView.frame = pageSize.rect
+        hiddenTextLayer.frame = pageSize.rect
+        hiddenTextLayer.pageSize = pageSize
         canvasView.frame = pageSize.rect
         canvasView.contentSize = pageSize.cgSize
         canvasView.contentOffset = .zero
@@ -745,6 +888,7 @@ final class BoardCanvasHostView: UIView {
         super.layoutSubviews()
         importedImageView.frame = currentPageSize.rect
         backgroundView.frame = currentPageSize.rect
+        hiddenTextLayer.frame = currentPageSize.rect
         canvasView.frame = currentPageSize.rect
         canvasView.contentSize = currentPageSize.cgSize
         shapeHandles.frame = currentPageSize.rect
@@ -857,6 +1001,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             if host.canvasView.isUserInteractionEnabled { host.canvasView.isUserInteractionEnabled = false }
         }
         if effectiveTool != .pen { host.shapeHandles.hide() }
+        host.setHiddenTextInteractive(effectiveTool == .select)
         
         coordinator.syncGestures(host: host, tool: effectiveTool, fingerDrawing: fingerDrawing)
         coordinator.lastTool = effectiveTool
@@ -982,6 +1127,11 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         }
         
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === selectionPan || gestureRecognizer === shapeTap {
+                guard let host else { return true }
+                // سحب يبدأ على سطر نص مخفي = تحديد نص، لا تحديد عناصر.
+                return !host.hiddenTextLayer.containsLine(at: gestureRecognizer.location(in: host))
+            }
             guard gestureRecognizer === eraserPress, let host else { return true }
             let point = eraserPress.location(in: host)
             return !host.shapeHandles.isOverHandle(point) && !host.shapeHandles.isOverBody(point)
