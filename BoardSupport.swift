@@ -1,0 +1,928 @@
+import SwiftUI
+import UIKit
+import PencilKit
+@preconcurrency import Vision
+
+// MARK: - Sendable Wrapper
+struct UncheckedSendable<T>: @unchecked Sendable {
+    let value: T
+}
+
+// MARK: - Detected shape
+
+enum DetectedShape {
+    case line(from: CGPoint, to: CGPoint)
+    case rectangle(CGRect)
+    case polygon([CGPoint])            // Closed polygon (e.g. a rotated rectangle or square)
+    case circle(center: CGPoint, radius: CGFloat)
+    case ellipse(CGRect)
+    case freeform([CGPoint])           // Pre-sampled dense points (e.g. a rotated ellipse)
+    case triangle([CGPoint])
+    case arrow(body: (from: CGPoint, to: CGPoint), head: [CGPoint])
+    case unknown
+}
+
+// MARK: - Shape detector
+
+/// Relies on template matching: a rectangle, an ellipse and a triangle are fitted to the same points,
+/// and the one with the lowest error wins, provided the error is very small. Otherwise the original stroke is kept.
+enum ShapeDetector {
+
+    static let holdDuration: TimeInterval = 0.68
+
+    private static let closureThreshold: CGFloat = 30
+    private static let fitTolerance: CGFloat = 0.060
+    private static let axisSnapDegrees: CGFloat = 8
+
+    // MARK: Entry
+
+    static func detect(from stroke: PKStroke) -> DetectedShape {
+        let dense = densePoints(from: stroke)
+        guard dense.count >= 3 else { return .unknown }
+        let points = resample(dense, count: 128)
+        return detectShape(from: points)
+    }
+
+    static func detectShape(from points: [CGPoint]) -> DetectedShape {
+        guard points.count >= 3 else { return .unknown }
+        let bounds = boundingRect(points)
+        guard hypot(bounds.width, bounds.height) >= 28 else { return .unknown }
+
+        if isClosed(points, bounds: bounds) {
+            return detectClosedShape(points, bounds: bounds)
+        }
+
+        if let line = detectLine(points) { return line }
+        let simplified = douglasPeucker(points: points, epsilon: 6)
+        if let arrow = detectArrow(original: points, simplified: simplified) { return arrow }
+        return .unknown
+    }
+
+    // MARK: Closed shapes
+
+    private static func detectClosedShape(_ points: [CGPoint], bounds: CGRect) -> DetectedShape {
+        let hull = convexHull(points)
+        guard hull.count >= 3 else { return .unknown }
+
+        var candidates: [(error: CGFloat, shape: DetectedShape)] = []
+
+        // Rectangle / square (minimum-area bounding rectangle of the convex hull)
+        let box = minimumAreaBox(hull)
+        if box.width >= 12, box.height >= 12 {
+            let corners = boxCorners(box)
+            let scale = max(sqrt(box.width * box.height), 1)
+            let error = meanBoundaryDistance(points, polygon: corners) / scale
+            candidates.append((error, rectangleShape(from: box)))
+        }
+
+        // Ellipse / circle (aligned to the axes of the minimum bounding box)
+        if box.width >= 12, box.height >= 12 {
+            let rx = box.width / 2, ry = box.height / 2
+            let cosA = cos(box.angle), sinA = sin(box.angle)
+            var total: CGFloat = 0
+            for p in points {
+                let dx = p.x - box.center.x, dy = p.y - box.center.y
+                let lx = (dx * cosA + dy * sinA) / rx
+                let ly = (-dx * sinA + dy * cosA) / ry
+                total += abs(sqrt(lx * lx + ly * ly) - 1)
+            }
+            let meanRadial = total / CGFloat(points.count)
+            let error = meanRadial * ((rx + ry) / 2) / max(sqrt(box.width * box.height), 1)
+            candidates.append((error, ellipseShape(from: box)))
+        }
+
+        // Triangle (largest triangle inscribed in the convex hull)
+        if let triangle = largestTriangle(in: hull) {
+            let area = polygonArea(triangle)
+            let boundsArea = max(bounds.width * bounds.height, 1)
+            if area >= 0.22 * boundsArea, minimumAngle(triangle) >= 0.26 {
+                let error = meanBoundaryDistance(points, polygon: triangle) / max(sqrt(area), 1)
+                candidates.append((error, .triangle(triangle)))
+            }
+        }
+
+        guard let best = candidates.min(by: { $0.error < $1.error }), best.error <= fitTolerance else {
+            return .unknown
+        }
+        return best.shape
+    }
+
+    private static func rectangleShape(from box: OrientedBox) -> DetectedShape {
+        var w = box.width, h = box.height
+        var angle = box.angle
+
+        // Normalize the angle to the range -45° to 45°
+        while angle > .pi / 4 { angle -= .pi / 2; swap(&w, &h) }
+        while angle < -.pi / 4 { angle += .pi / 2; swap(&w, &h) }
+
+        // Snap precisely to the horizontal / vertical axes
+        if abs(angle) * 180 / .pi <= axisSnapDegrees { angle = 0 }
+
+        // True square if the difference is small
+        if abs(w - h) / max(w, h) <= 0.10 {
+            let side = (w + h) / 2
+            w = side; h = side
+        }
+
+        if angle == 0 {
+            return .rectangle(CGRect(x: box.center.x - w / 2, y: box.center.y - h / 2, width: w, height: h))
+        }
+        let snapped = OrientedBox(center: box.center, width: w, height: h, angle: angle)
+        return .polygon(boxCorners(snapped))
+    }
+
+    private static func ellipseShape(from box: OrientedBox) -> DetectedShape {
+        let longSide = max(box.width, box.height)
+        let shortSide = min(box.width, box.height)
+        if shortSide / longSide >= 0.88 {
+            return .circle(center: box.center, radius: (box.width + box.height) / 4)
+        }
+        var w = box.width, h = box.height
+        var angle = box.angle
+        while angle > .pi / 4 { angle -= .pi / 2; swap(&w, &h) }
+        while angle < -.pi / 4 { angle += .pi / 2; swap(&w, &h) }
+        if abs(angle) * 180 / .pi <= axisSnapDegrees {
+            return .ellipse(CGRect(x: box.center.x - w / 2, y: box.center.y - h / 2, width: w, height: h))
+        }
+        let cosA = cos(angle), sinA = sin(angle)
+        let count = 128
+        let pts = (0...count).map { index -> CGPoint in
+            let t = CGFloat(index) / CGFloat(count) * .pi * 2
+            let x = cos(t) * w / 2, y = sin(t) * h / 2
+            return CGPoint(x: box.center.x + x * cosA - y * sinA, y: box.center.y + x * sinA + y * cosA)
+        }
+        return .freeform(pts)
+    }
+
+    // MARK: Open shapes
+
+    private static func detectLine(_ points: [CGPoint]) -> DetectedShape? {
+        guard let first = points.first, let last = points.last else { return nil }
+        let direct = distance(first, last)
+        guard direct >= 28 else { return nil }
+        let maxDeviation = points.map { perpendicularDistance(point: $0, lineStart: first, lineEnd: last) }.max() ?? .greatestFiniteMagnitude
+        let travelled = pathLength(points)
+        guard travelled > 0 else { return nil }
+        let tolerance = min(max(direct * 0.05, 7), 16)
+        guard maxDeviation <= tolerance, direct / travelled >= 0.86 else { return nil }
+
+        var start = first, end = last
+        let angle = atan2(end.y - start.y, end.x - start.x) * 180 / .pi
+        let snap: CGFloat = 4
+        let absAngle = abs(angle)
+        if absAngle <= snap || absAngle >= 180 - snap {            // horizontal
+            let y = (start.y + end.y) / 2
+            start.y = y; end.y = y
+        } else if abs(absAngle - 90) <= snap {                      // vertical
+            let x = (start.x + end.x) / 2
+            start.x = x; end.x = x
+        }
+        return .line(from: start, to: end)
+    }
+
+    private static func detectArrow(original: [CGPoint], simplified: [CGPoint]) -> DetectedShape? {
+        guard simplified.count >= 4, let start = original.first, let tip = original.last else { return nil }
+        let fullLength = distance(start, tip)
+        guard fullLength >= 42 else { return nil }
+        let searchStart = max(simplified.count - 5, 1)
+        let candidates = Array(simplified[searchStart...])
+        guard candidates.count >= 3 else { return nil }
+        var left: CGPoint?
+        var right: CGPoint?
+        for point in candidates {
+            let distanceToTip = distance(point, tip)
+            guard distanceToTip >= 8, distanceToTip <= fullLength * 0.42 else { continue }
+            let side = cross(start, tip, point)
+            if side > 0 {
+                if left == nil || distance(point, tip) > distance(left!, tip) { left = point }
+            } else if side < 0 {
+                if right == nil || distance(point, tip) > distance(right!, tip) { right = point }
+            }
+        }
+        guard let left, let right else { return nil }
+        return .arrow(body: (from: start, to: tip), head: [left, tip, right])
+    }
+
+    // MARK: Stroke building
+
+    static func stroke(for shape: DetectedShape, ink: PKInk, originalStroke: PKStroke) -> PKStroke? {
+        let width = estimatedWidth(from: originalStroke)
+
+        switch shape {
+        case .line(let from, let to):
+            return buildStroke(points: interpolatedLine(from: from, to: to), ink: ink, width: width)
+        case .rectangle(let rect):
+            let corners = [
+                CGPoint(x: rect.minX, y: rect.minY),
+                CGPoint(x: rect.maxX, y: rect.minY),
+                CGPoint(x: rect.maxX, y: rect.maxY),
+                CGPoint(x: rect.minX, y: rect.maxY),
+                CGPoint(x: rect.minX, y: rect.minY)
+            ]
+            return buildStroke(points: interpolatedPolygon(corners), ink: ink, width: width)
+        case .polygon(let vertices):
+            guard vertices.count >= 3 else { return nil }
+            return buildStroke(points: interpolatedPolygon(vertices + [vertices[0]]), ink: ink, width: width)
+        case .circle(let center, let radius):
+            let rect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+            return buildStroke(points: ellipsePoints(rect: rect), ink: ink, width: width)
+        case .ellipse(let rect):
+            return buildStroke(points: ellipsePoints(rect: rect), ink: ink, width: width)
+        case .freeform(let points):
+            return buildStroke(points: points, ink: ink, width: width)
+        case .triangle(let vertices):
+            guard vertices.count == 3 else { return nil }
+            return buildStroke(points: interpolatedPolygon(vertices + [vertices[0]]), ink: ink, width: width)
+        case .arrow(let body, let head):
+            guard head.count == 3 else { return nil }
+            var result = interpolatedLine(from: body.from, to: body.to)
+            result += interpolatedLine(from: head[1], to: head[0])
+            result += interpolatedLine(from: head[1], to: head[2])
+            return buildStroke(points: result, ink: ink, width: width)
+        case .unknown:
+            return nil
+        }
+    }
+
+    // MARK: Sampling
+
+    private static func densePoints(from stroke: PKStroke) -> [CGPoint] {
+        stroke.path.interpolatedPoints(by: .distance(2)).map { $0.location.applying(stroke.transform) }
+    }
+
+    /// Resamples the stroke at equal distances along its length.
+    private static func resample(_ points: [CGPoint], count: Int) -> [CGPoint] {
+        guard points.count >= 2 else { return points }
+        let total = pathLength(points)
+        guard total > 0 else { return points }
+        let step = total / CGFloat(count - 1)
+        var result: [CGPoint] = [points[0]]
+        var carried: CGFloat = 0
+        var previous = points[0]
+        for index in 1..<points.count {
+            var current = points[index]
+            var segment = distance(previous, current)
+            while carried + segment >= step, segment > 0 {
+                let t = (step - carried) / segment
+                let point = CGPoint(x: previous.x + (current.x - previous.x) * t, y: previous.y + (current.y - previous.y) * t)
+                result.append(point)
+                previous = point
+                segment = distance(previous, current)
+                carried = 0
+            }
+            carried += segment
+            previous = current
+            current = points[index]
+        }
+        if let last = points.last, let resultLast = result.last, distance(last, resultLast) > 0.5 { result.append(last) }
+        return result
+    }
+
+    // MARK: Geometry models
+
+    private struct OrientedBox {
+        var center: CGPoint
+        var width: CGFloat
+        var height: CGFloat
+        var angle: CGFloat
+    }
+
+    private static func boxCorners(_ box: OrientedBox) -> [CGPoint] {
+        let cosA = cos(box.angle), sinA = sin(box.angle)
+        let hw = box.width / 2, hh = box.height / 2
+        let local = [CGPoint(x: -hw, y: -hh), CGPoint(x: hw, y: -hh), CGPoint(x: hw, y: hh), CGPoint(x: -hw, y: hh)]
+        return local.map { CGPoint(x: box.center.x + $0.x * cosA - $0.y * sinA, y: box.center.y + $0.x * sinA + $0.y * cosA) }
+    }
+
+    private static func minimumAreaBox(_ hull: [CGPoint]) -> OrientedBox {
+        var best = OrientedBox(center: .zero, width: .greatestFiniteMagnitude, height: .greatestFiniteMagnitude, angle: 0)
+        var bestArea = CGFloat.greatestFiniteMagnitude
+        for index in hull.indices {
+            let a = hull[index], b = hull[(index + 1) % hull.count]
+            let angle = atan2(b.y - a.y, b.x - a.x)
+            let cosA = cos(angle), sinA = sin(angle)
+            var minX = CGFloat.greatestFiniteMagnitude, maxX = -CGFloat.greatestFiniteMagnitude
+            var minY = CGFloat.greatestFiniteMagnitude, maxY = -CGFloat.greatestFiniteMagnitude
+            for p in hull {
+                let x = p.x * cosA + p.y * sinA
+                let y = -p.x * sinA + p.y * cosA
+                minX = min(minX, x); maxX = max(maxX, x)
+                minY = min(minY, y); maxY = max(maxY, y)
+            }
+            let w = maxX - minX, h = maxY - minY
+            let area = w * h
+            if area < bestArea {
+                bestArea = area
+                let cx = (minX + maxX) / 2, cy = (minY + maxY) / 2
+                best = OrientedBox(
+                    center: CGPoint(x: cx * cosA - cy * sinA, y: cx * sinA + cy * cosA),
+                    width: w, height: h, angle: angle
+                )
+            }
+        }
+        return best
+    }
+
+    private static func convexHull(_ input: [CGPoint]) -> [CGPoint] {
+        let sorted = input.sorted { $0.x == $1.x ? $0.y < $1.y : $0.x < $1.x }
+        guard sorted.count >= 3 else { return sorted }
+        func turn(_ o: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
+            (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+        }
+        var lower: [CGPoint] = []
+        for p in sorted {
+            while lower.count >= 2, turn(lower[lower.count - 2], lower[lower.count - 1], p) <= 0 { lower.removeLast() }
+            lower.append(p)
+        }
+        var upper: [CGPoint] = []
+        for p in sorted.reversed() {
+            while upper.count >= 2, turn(upper[upper.count - 2], upper[upper.count - 1], p) <= 0 { upper.removeLast() }
+            upper.append(p)
+        }
+        lower.removeLast(); upper.removeLast()
+        return lower + upper
+    }
+
+    private static func largestTriangle(in hull: [CGPoint]) -> [CGPoint]? {
+        guard hull.count >= 3 else { return nil }
+        var pts = hull
+        if pts.count > 48 {
+            let stride = Double(pts.count) / 48.0
+            pts = (0..<48).map { hull[Int(Double($0) * stride)] }
+        }
+        var best: [CGPoint]?
+        var bestArea: CGFloat = 0
+        let n = pts.count
+        for i in 0..<(n - 2) {
+            for j in (i + 1)..<(n - 1) {
+                for k in (j + 1)..<n {
+                    let area = abs(cross(pts[i], pts[j], pts[k])) / 2
+                    if area > bestArea {
+                        bestArea = area
+                        best = [pts[i], pts[j], pts[k]]
+                    }
+                }
+            }
+        }
+        return best
+    }
+
+    private static func minimumAngle(_ t: [CGPoint]) -> CGFloat {
+        guard t.count == 3 else { return 0 }
+        return (0..<3).map { angleAt(t[($0 + 2) % 3], t[$0], t[($0 + 1) % 3]) }.min() ?? 0
+    }
+
+    private static func meanBoundaryDistance(_ points: [CGPoint], polygon: [CGPoint]) -> CGFloat {
+        guard !points.isEmpty, polygon.count >= 2 else { return .greatestFiniteMagnitude }
+        var total: CGFloat = 0
+        for p in points {
+            var best = CGFloat.greatestFiniteMagnitude
+            for i in polygon.indices {
+                let d = distanceToSegment(p, polygon[i], polygon[(i + 1) % polygon.count])
+                if d < best { best = d }
+            }
+            total += best
+        }
+        return total / CGFloat(points.count)
+    }
+
+    private static func distanceToSegment(_ p: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
+        let dx = b.x - a.x, dy = b.y - a.y
+        let lengthSquared = dx * dx + dy * dy
+        guard lengthSquared > 0 else { return distance(p, a) }
+        let t = min(max(((p.x - a.x) * dx + (p.y - a.y) * dy) / lengthSquared, 0), 1)
+        return distance(p, CGPoint(x: a.x + t * dx, y: a.y + t * dy))
+    }
+
+    // MARK: Builders
+
+    private static func buildStroke(points: [CGPoint], ink: PKInk, width: CGFloat) -> PKStroke? {
+        guard points.count >= 2 else { return nil }
+        let safeWidth = max(width, 1)
+        let controlPoints = points.enumerated().map { index, point in
+            PKStrokePoint(location: point, timeOffset: TimeInterval(index) * 0.008, size: CGSize(width: safeWidth, height: safeWidth), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
+        }
+        let path = PKStrokePath(controlPoints: controlPoints, creationDate: Date())
+        return PKStroke(ink: ink, path: path)
+    }
+
+    private static func interpolatedLine(from start: CGPoint, to end: CGPoint) -> [CGPoint] {
+        let length = distance(start, end)
+        let segmentCount = max(Int(length / 3), 2)
+        return (0...segmentCount).map { index in
+            let progress = CGFloat(index) / CGFloat(segmentCount)
+            return CGPoint(x: start.x + (end.x - start.x) * progress, y: start.y + (end.y - start.y) * progress)
+        }
+    }
+
+    private static func interpolatedPolygon(_ vertices: [CGPoint]) -> [CGPoint] {
+        guard vertices.count >= 2 else { return vertices }
+        var result: [CGPoint] = []
+        for index in 1..<vertices.count {
+            let segment = interpolatedLine(from: vertices[index - 1], to: vertices[index])
+            if result.isEmpty { result += segment } else { result += segment.dropFirst() }
+        }
+        return result
+    }
+
+    private static func ellipsePoints(rect: CGRect) -> [CGPoint] {
+        let segmentCount = 128
+        return (0...segmentCount).map { index in
+            let angle = CGFloat(index) / CGFloat(segmentCount) * .pi * 2
+            return CGPoint(x: rect.midX + cos(angle) * rect.width / 2, y: rect.midY + sin(angle) * rect.height / 2)
+        }
+    }
+
+    private static func estimatedWidth(from stroke: PKStroke) -> CGFloat {
+        let path = stroke.path
+        guard path.count > 0 else { return 3 }
+        var total: CGFloat = 0
+        for index in 0..<path.count {
+            total += max(path[index].size.width, path[index].size.height)
+        }
+        return max(total / CGFloat(path.count), 1)
+    }
+
+    // MARK: Small helpers
+
+    private static func isClosed(_ points: [CGPoint], bounds: CGRect) -> Bool {
+        guard let first = points.first, let last = points.last else { return false }
+        let smallSide = min(bounds.width, bounds.height)
+        let largeSide = max(bounds.width, bounds.height)
+        guard smallSide >= largeSide * 0.12 else { return false }
+        let threshold = max(closureThreshold, smallSide * 0.25)
+        return distance(first, last) <= threshold
+    }
+
+    private static func boundingRect(_ points: [CGPoint]) -> CGRect {
+        guard let first = points.first else { return .zero }
+        var minX = first.x, maxX = first.x
+        var minY = first.y, maxY = first.y
+        for point in points.dropFirst() {
+            minX = min(minX, point.x); maxX = max(maxX, point.x)
+            minY = min(minY, point.y); maxY = max(maxY, point.y)
+        }
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+
+    private static func pathLength(_ points: [CGPoint]) -> CGFloat {
+        guard points.count >= 2 else { return 0 }
+        var total: CGFloat = 0
+        for index in 1..<points.count { total += distance(points[index - 1], points[index]) }
+        return total
+    }
+
+    private static func distance(_ first: CGPoint, _ second: CGPoint) -> CGFloat {
+        hypot(second.x - first.x, second.y - first.y)
+    }
+
+    private static func perpendicularDistance(point: CGPoint, lineStart: CGPoint, lineEnd: CGPoint) -> CGFloat {
+        let lineLength = distance(lineStart, lineEnd)
+        guard lineLength > 0 else { return distance(point, lineStart) }
+        let numerator = abs((lineEnd.y - lineStart.y) * point.x - (lineEnd.x - lineStart.x) * point.y + lineEnd.x * lineStart.y - lineEnd.y * lineStart.x)
+        return numerator / lineLength
+    }
+
+    private static func cross(_ first: CGPoint, _ second: CGPoint, _ third: CGPoint) -> CGFloat {
+        (second.x - first.x) * (third.y - first.y) - (second.y - first.y) * (third.x - first.x)
+    }
+
+    private static func polygonArea(_ points: [CGPoint]) -> CGFloat {
+        guard points.count >= 3 else { return 0 }
+        var sum: CGFloat = 0
+        for index in points.indices {
+            let next = points[(index + 1) % points.count]
+            sum += points[index].x * next.y
+            sum -= next.x * points[index].y
+        }
+        return abs(sum) / 2
+    }
+
+    private static func angleAt(_ first: CGPoint, _ middle: CGPoint, _ last: CGPoint) -> CGFloat {
+        let vectorA = CGVector(dx: first.x - middle.x, dy: first.y - middle.y)
+        let vectorB = CGVector(dx: last.x - middle.x, dy: last.y - middle.y)
+        let lengthA = hypot(vectorA.dx, vectorA.dy)
+        let lengthB = hypot(vectorB.dx, vectorB.dy)
+        guard lengthA > 0, lengthB > 0 else { return 0 }
+        let value = min(max((vectorA.dx * vectorB.dx + vectorA.dy * vectorB.dy) / (lengthA * lengthB), -1), 1)
+        return acos(value)
+    }
+
+    private static func douglasPeucker(points: [CGPoint], epsilon: CGFloat) -> [CGPoint] {
+        guard points.count > 2, let first = points.first, let last = points.last else { return points }
+        var maximumDistance: CGFloat = 0
+        var maximumIndex = 0
+        for index in 1..<(points.count - 1) {
+            let currentDistance = perpendicularDistance(point: points[index], lineStart: first, lineEnd: last)
+            if currentDistance > maximumDistance {
+                maximumDistance = currentDistance
+                maximumIndex = index
+            }
+        }
+        guard maximumDistance > epsilon else { return [first, last] }
+        let firstPart = douglasPeucker(points: Array(points[0...maximumIndex]), epsilon: epsilon)
+        let secondPart = douglasPeucker(points: Array(points[maximumIndex...]), epsilon: epsilon)
+        return Array(firstPart.dropLast()) + secondPart
+    }
+}
+
+// MARK: - Handwriting recognition result
+
+struct HandwritingRecognitionResult {
+    let text: String
+    let confidence: Float
+    let rect: CGRect
+}
+
+// MARK: - Handwriting recognition errors
+
+enum HandwritingRecognitionError: LocalizedError {
+    case noStrokes
+    case renderingFailed
+    case noRecognisedText
+
+    var errorDescription: String? {
+        switch self {
+        case .noStrokes: return "لا توجد كتابة لتحويلها."
+        case .renderingFailed: return "تعذّر تجهيز الكتابة للتعرّف."
+        case .noRecognisedText: return "لم يُعثر على نص إنجليزي واضح."
+        }
+    }
+}
+
+// MARK: - Handwriting recognizer
+
+final class HandwritingRecognizer {
+
+    /// يتعرف على أقرب حرف/كلمة إنجليزية لما كُتب (بدون تصحيح لغوي)، مع إعادة المحاولة بتكبير الهامش إن لم يُعثر على شيء.
+    func recogniseStrokes(_ strokes: [PKStroke], language: String) async throws -> HandwritingRecognitionResult {
+        var lastError: Error = HandwritingRecognitionError.noRecognisedText
+        let attempts: [(CGFloat, CGFloat)] = [(30, 4), (70, 3)]
+        for attempt in attempts {
+            do {
+                let raw = try await recogniseOnce(strokes, language: language, padding: attempt.0, scale: attempt.1)
+                return HandwritingRecognitionResult(text: Self.lookalikeLetters(raw.text), confidence: raw.confidence, rect: raw.rect)
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+    /// عند كتابة حرف واحد يُفضَّل الحرف الإنجليزي الأقرب شكلاً (مثلاً o بدل 0).
+    private static func lookalikeLetters(_ text: String) -> String {
+        guard text.count == 1 else { return text }
+        let map: [String: String] = ["0": "o", "1": "l", "|": "l", "5": "s", "$": "s", "¢": "c"]
+        return map[text] ?? text
+    }
+
+    private func recogniseOnce(_ strokes: [PKStroke], language: String, padding: CGFloat, scale: CGFloat) async throws -> HandwritingRecognitionResult {
+        guard !strokes.isEmpty else { throw HandwritingRecognitionError.noStrokes }
+
+        let unionBounds = strokes.map(\.renderBounds).reduce(CGRect.null) { $0.union($1) }.standardized
+        guard !unionBounds.isNull, !unionBounds.isEmpty else { throw HandwritingRecognitionError.renderingFailed }
+
+        let paddedBounds = unionBounds.insetBy(dx: -padding, dy: -padding)
+
+        let drawing = PKDrawing(strokes: strokes).transformed(using: CGAffineTransform(translationX: -paddedBounds.minX, y: -paddedBounds.minY))
+        let imageRect = CGRect(origin: .zero, size: paddedBounds.size)
+        let image = drawing.image(from: imageRect, scale: scale)
+
+        guard let cgImage = image.cgImage else { throw HandwritingRecognitionError.renderingFailed }
+
+        let selectedLanguage = normalizedRecognitionLanguage(language)
+
+        return try await withCheckedThrowingContinuation { continuation in
+            let request = VNRecognizeTextRequest { request, error in
+                if let error { continuation.resume(throwing: error); return }
+
+                guard let observations = request.results as? [VNRecognizedTextObservation] else {
+                    continuation.resume(throwing: HandwritingRecognitionError.noRecognisedText); return
+                }
+
+                let candidates = observations.compactMap { $0.topCandidates(1).first }
+                guard !candidates.isEmpty else {
+                    continuation.resume(throwing: HandwritingRecognitionError.noRecognisedText); return
+                }
+
+                let text = candidates.map(\.string).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else {
+                    continuation.resume(throwing: HandwritingRecognitionError.noRecognisedText); return
+                }
+
+                let confidence = candidates.map(\.confidence).reduce(0, +) / Float(candidates.count)
+                continuation.resume(returning: HandwritingRecognitionResult(text: text, confidence: confidence, rect: unionBounds))
+            }
+
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = false
+            request.recognitionLanguages = [selectedLanguage]
+            request.minimumTextHeight = 0
+
+            let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
+
+            // Use UncheckedSendable to avoid Swift 6 concurrency warnings
+            let safeHandler = UncheckedSendable(value: handler)
+            let safeRequest = UncheckedSendable(value: request)
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try safeHandler.value.perform([safeRequest.value])
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func normalizedRecognitionLanguage(_ language: String) -> String {
+        let lower = language.lowercased()
+        if lower.hasPrefix("en") { return "en-US" }
+        return "en-US"
+    }
+}
+
+// MARK: - Editable board image
+
+struct InteractiveBoardImageView: View {
+
+    let image: BoardImage
+    let selected: Bool
+    let editable: Bool
+
+    let onSelect: () -> Void
+    let onCommit: (CGRect, Bool) -> Void
+    let onRotationChange: (Double, Bool) -> Void
+
+    @State private var dragStartRect: CGRect?
+    @State private var resizeStartRect: CGRect?
+    @State private var rotateStartRotation: Double?
+
+    private let minimumSide: CGFloat = 30
+    private let handleSize: CGFloat = 22
+
+    var body: some View {
+        imageBody
+            .frame(width: max(image.w, 1), height: max(image.h, 1))
+            .rotationEffect(.radians(image.rotation))
+            .overlay {
+                if editable && selected {
+                    selectionOverlay
+                }
+            }
+            .contentShape(Rectangle())
+            .position(x: image.x + image.w / 2, y: image.y + image.h / 2)
+            .onTapGesture {
+                guard editable else { return }
+                onSelect()
+            }
+            .gesture(moveGesture)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("صورة داخل الصفحة")
+            .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+
+    @ViewBuilder
+    private var imageBody: some View {
+        if let uiImage = image.croppedImage {
+            Image(uiImage: uiImage)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fill)
+                .clipped()
+        } else {
+            ZStack {
+                Color(uiColor: .secondarySystemBackground)
+                Image(systemName: "photo.badge.exclamationmark").font(.system(size: 28)).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var selectionOverlay: some View {
+        ZStack {
+            Rectangle().stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+            rotateHandle.position(x: handleSize / 2, y: handleSize / 2)
+            resizeHandle.position(x: max(image.w - handleSize / 2, handleSize / 2), y: max(image.h - handleSize / 2, handleSize / 2))
+        }
+    }
+
+    private var rotateHandle: some View {
+        ZStack {
+            Circle().fill(Color.white)
+            Circle().stroke(Color.accentColor, lineWidth: 2)
+            Image(systemName: "arrow.clockwise").font(.system(size: 9, weight: .semibold)).foregroundStyle(Color.accentColor)
+        }
+        .frame(width: handleSize, height: handleSize)
+        .contentShape(Circle())
+        .highPriorityGesture(rotateGesture)
+        .accessibilityLabel("تدوير الصورة")
+    }
+
+    private var resizeHandle: some View {
+        ZStack {
+            Circle().fill(Color.white)
+            Circle().stroke(Color.accentColor, lineWidth: 2)
+            Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 9)).foregroundStyle(Color.accentColor)
+        }
+        .frame(width: handleSize, height: handleSize)
+        .contentShape(Circle())
+        .highPriorityGesture(resizeGesture)
+        .accessibilityLabel("تغيير حجم الصورة")
+    }
+
+    // All gestures are measured in the fixed page space (unrotated and unmirrored),
+    // so the image follows the finger exactly even when rotated.
+    private var pageSpace: CoordinateSpace { .named(BoardPageSpace.name) }
+
+    private var center: CGPoint { CGPoint(x: image.x + image.w / 2, y: image.y + image.h / 2) }
+
+    private var moveGesture: some Gesture {
+        DragGesture(minimumDistance: 2, coordinateSpace: pageSpace)
+            .onChanged { value in
+                guard editable else { return }
+                if dragStartRect == nil { dragStartRect = image.rect; if !selected { onSelect() } }
+                let start = dragStartRect ?? image.rect
+                onCommit(start.offsetBy(dx: value.translation.width, dy: value.translation.height), false)
+            }
+            .onEnded { value in
+                guard editable else { dragStartRect = nil; return }
+                let start = dragStartRect ?? image.rect
+                dragStartRect = nil
+                onCommit(start.offsetBy(dx: value.translation.width, dy: value.translation.height), true)
+            }
+    }
+
+    private var resizeGesture: some Gesture {
+        DragGesture(minimumDistance: 1, coordinateSpace: pageSpace)
+            .onChanged { value in
+                guard editable, selected else { return }
+                if resizeStartRect == nil { resizeStartRect = image.rect }
+                let start = resizeStartRect ?? image.rect
+                onCommit(resizedRect(from: start, pageTranslation: value.translation), false)
+            }
+            .onEnded { value in
+                guard editable, selected else { resizeStartRect = nil; return }
+                let start = resizeStartRect ?? image.rect
+                resizeStartRect = nil
+                onCommit(resizedRect(from: start, pageTranslation: value.translation), true)
+            }
+    }
+
+    /// Converts finger movement in page space into the rotated image's axes, then pins the opposite corner in place.
+    private func resizedRect(from startRect: CGRect, pageTranslation t: CGSize) -> CGRect {
+        let theta = CGFloat(image.rotation)
+        let c = cos(theta), sn = sin(theta)
+        let local = CGSize(width: t.width * c + t.height * sn, height: -t.width * sn + t.height * c)
+
+        let ratio = startRect.width / max(startRect.height, 1)
+        let proposedWidth = max(startRect.width + local.width, minimumSide)
+        let heightFromWidth = proposedWidth / max(ratio, 0.01)
+        let proposedHeight = max(startRect.height + local.height, minimumSide)
+        let widthFromHeight = proposedHeight * ratio
+        let useWidth = abs(local.width) >= abs(local.height)
+        let w = max(useWidth ? proposedWidth : widthFromHeight, minimumSide)
+        let h = max(useWidth ? heightFromWidth : proposedHeight, minimumSide)
+
+        // Position of the top-left corner (opposite the resize handle) in page space before and after
+        func topLeft(_ r: CGRect) -> CGPoint {
+            let mid = CGPoint(x: r.midX, y: r.midY)
+            let dx = -r.width / 2, dy = -r.height / 2
+            return CGPoint(x: mid.x + dx * c - dy * sn, y: mid.y + dx * sn + dy * c)
+        }
+        let before = topLeft(startRect)
+        var result = CGRect(x: startRect.minX, y: startRect.minY, width: w, height: h)
+        let after = topLeft(result)
+        result.origin.x += before.x - after.x
+        result.origin.y += before.y - after.y
+        return result
+    }
+
+    private var rotateGesture: some Gesture {
+        DragGesture(minimumDistance: 1, coordinateSpace: pageSpace)
+            .onChanged { value in
+                guard editable, selected else { return }
+                if rotateStartRotation == nil { rotateStartRotation = image.rotation }
+                onRotationChange(rotation(for: value), false)
+            }
+            .onEnded { value in
+                guard editable, selected else { rotateStartRotation = nil; return }
+                let result = rotation(for: value)
+                rotateStartRotation = nil
+                onRotationChange(result, true)
+            }
+    }
+
+    /// Rotation follows the finger around the image center (clockwise = positive).
+    private func rotation(for value: DragGesture.Value) -> Double {
+        let start = rotateStartRotation ?? image.rotation
+        let o = center
+        let a0 = atan2(Double(value.startLocation.y - o.y), Double(value.startLocation.x - o.x))
+        let a1 = atan2(Double(value.location.y - o.y), Double(value.location.x - o.x))
+        var delta = a1 - a0
+        while delta > .pi { delta -= 2 * .pi }
+        while delta < -.pi { delta += 2 * .pi }
+        return start + delta
+    }
+}
+
+// MARK: - Image crop view
+
+struct ImageCropView: View {
+    let image: UIImage
+    let initialCropRect: CGRect?
+    let onCancel: () -> Void
+    let onConfirm: (CGRect?) -> Void
+
+    @State private var left: CGFloat
+    @State private var right: CGFloat
+    @State private var top: CGFloat
+    @State private var bottom: CGFloat
+
+    init(image: UIImage, initialCropRect: CGRect?, onCancel: @escaping () -> Void, onConfirm: @escaping (CGRect?) -> Void) {
+        self.image = image
+        self.initialCropRect = initialCropRect
+        self.onCancel = onCancel
+        self.onConfirm = onConfirm
+        let initial = initialCropRect ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        _left = State(initialValue: initial.minX)
+        _right = State(initialValue: initial.maxX)
+        _top = State(initialValue: initial.minY)
+        _bottom = State(initialValue: initial.maxY)
+    }
+
+    private var cropRect: CGRect {
+        CGRect(x: left, y: top, width: max(right - left, 0.05), height: max(bottom - top, 0.05))
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                preview.frame(maxWidth: .infinity).frame(height: 260).padding(.horizontal, 16).padding(.top, 12)
+                sliders.padding(.horizontal, 16)
+                Spacer(minLength: 0)
+            }
+            .navigationTitle("قص الصورة").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("إلغاء") { onCancel() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("تطبيق") {
+                        let isFull = left <= 0.001 && top <= 0.001 && right >= 0.999 && bottom >= 0.999
+                        onConfirm(isFull ? nil : cropRect)
+                    }
+                }
+                ToolbarItem(placement: .bottomBar) {
+                    Button("إعادة الضبط") { left = 0; top = 0; right = 1; bottom = 1 }
+                }
+            }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
+    }
+
+    private var preview: some View {
+        GeometryReader { geo in
+            let fitted = fittedRect(for: image.size, in: geo.size)
+            let inner = CGRect(
+                x: fitted.minX + fitted.width * cropRect.minX,
+                y: fitted.minY + fitted.height * cropRect.minY,
+                width: fitted.width * cropRect.width,
+                height: fitted.height * cropRect.height
+            )
+            ZStack {
+                Image(uiImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
+                    .frame(width: fitted.width, height: fitted.height).position(x: fitted.midX, y: fitted.midY)
+                Path { path in
+                    path.addRect(CGRect(origin: .zero, size: geo.size))
+                    path.addRect(inner)
+                }.fill(Color.black.opacity(0.45), style: FillStyle(eoFill: true))
+                Rectangle().stroke(Color.accentColor, lineWidth: 2)
+                    .frame(width: inner.width, height: inner.height).position(x: inner.midX, y: inner.midY)
+            }
+        }.background(Color(uiColor: .secondarySystemBackground)).clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func fittedRect(for imageSize: CGSize, in bounds: CGSize) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0 else { return CGRect(origin: .zero, size: bounds) }
+        let scale = min(bounds.width / imageSize.width, bounds.height / imageSize.height)
+        let w = imageSize.width * scale
+        let h = imageSize.height * scale
+        return CGRect(x: (bounds.width - w) / 2, y: (bounds.height - h) / 2, width: w, height: h)
+    }
+
+    private var sliders: some View {
+        VStack(spacing: 10) {
+            cropSlider(label: "يسار", value: $left, range: 0...(max(right - 0.05, 0.05)))
+            cropSlider(label: "يمين", value: $right, range: (min(left + 0.05, 0.95))...1)
+            cropSlider(label: "أعلى", value: $top, range: 0...(max(bottom - 0.05, 0.05)))
+            cropSlider(label: "أسفل", value: $bottom, range: (min(top + 0.05, 0.95))...1)
+        }
+        .environment(\.layoutDirection, .leftToRight)
+    }
+
+    private func cropSlider(label: String, value: Binding<CGFloat>, range: ClosedRange<CGFloat>) -> some View {
+        HStack(spacing: 10) {
+            Text(label).font(.caption).foregroundStyle(.secondary).frame(width: 42, alignment: .leading)
+            Slider(value: value, in: range)
+            Text("\(Int(value.wrappedValue * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 48, alignment: .trailing)
+        }
+    }
+}
