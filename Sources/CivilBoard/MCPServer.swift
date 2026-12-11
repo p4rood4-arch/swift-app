@@ -2165,7 +2165,8 @@ struct MuseChatPanelView: View {
         .frame(height: 28)
         .contentShape(Rectangle())
         .highPriorityGesture(moveGesture)
-        .accessibilityLabel("اسحب من الأعلى لتحريك نافذة Muse")
+        .onTapGesture(count: 2) { onSnapToHalf?() }
+        .accessibilityLabel("اسحب من الأعلى لتحريك نافذة Muse، نقر مزدوج لإعادتها إلى النصف العلوي")
     }
 
     /// مقبض جانبي واضح (يمين ويسار): اسحبه لتحريك النافذة، لا لتغيير حجمها.
@@ -2242,6 +2243,12 @@ struct MuseChatPanelView: View {
                     .frame(width: 38, height: 40)
             }
             .accessibilityLabel(isMinimized ? "استعادة حجم نافذة Muse" : "تصغير نافذة Muse إلى نافذة عائمة صغيرة")
+            Button { onSnapToHalf?() } label: {
+                Image(systemName: "rectangle.split.1x2.fill")
+                    .font(.system(size: 22)).foregroundStyle(Color.accentColor)
+                    .frame(width: 38, height: 40)
+            }
+            .accessibilityLabel("إعادة نافذة Muse إلى النصف العلوي داخل الشاشة")
             Image(systemName: "sparkles").foregroundStyle(Color.accentColor)
             VStack(alignment: .leading, spacing: 1) {
                 Text("Muse").font(.headline)

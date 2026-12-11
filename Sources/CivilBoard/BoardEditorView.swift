@@ -82,6 +82,56 @@ struct BoardEditorView: View {
     private var activeDocumentForPane: UUID? { activePane == 0 ? firstDocumentID : secondDocumentID }
     private var activeIndex: Int { activePane == 0 ? session.activePageIndex : session.secondaryPageIndex }
     
+
+    // MARK: - Muse window frame clamping (always fully on-screen, >= 8pt margins)
+    private func museClampedValues(x: Double, y: Double, w: Double, h: Double, width W: CGFloat, height H: CGFloat) -> (x: Double, y: Double, w: Double, h: Double) {
+        let mx = Double(8 / max(W, 1))
+        let my = Double(8 / max(H, 1))
+        let maxW = max(1 - 2 * mx, 0.1)
+        let maxH = max(1 - 2 * my, 0.1)
+        let minW = min(0.24, maxW)
+        let minH = min(0.18, maxH)
+        let cw = w.isFinite ? min(max(w, minW), maxW) : maxW
+        let ch = h.isFinite ? min(max(h, minH), maxH) : min(0.5, maxH)
+        let cx = x.isFinite ? min(max(x, mx), max(mx, 1 - mx - cw)) : mx
+        let cy = y.isFinite ? min(max(y, my), max(my, 1 - my - ch)) : my
+        return (cx, cy, cw, ch)
+    }
+
+    private func applyMuseFrame(x: Double, y: Double, w: Double, h: Double, width W: CGFloat, height H: CGFloat) {
+        let c = museClampedValues(x: x, y: y, w: w, h: h, width: W, height: H)
+        museFX = c.x; museFY = c.y; museFW = c.w; museFH = c.h
+    }
+
+    private func clampMuseFrame(width W: CGFloat, height H: CGFloat) {
+        applyMuseFrame(x: museFX, y: museFY, w: museFW, h: museFH, width: W, height: H)
+    }
+
+    private func resetMuseFrame(width W: CGFloat, height H: CGFloat) {
+        museMinimized = false
+        museDragStart = nil
+        let mx = Double(8 / max(W, 1))
+        let my = Double(8 / max(H, 1))
+        applyMuseFrame(x: mx, y: my, w: 1 - 2 * mx, h: 0.5 - my, width: W, height: H)
+    }
+
+    /// Persisted frame validation: any part off-screen / invalid size resets to top-half.
+    private func validateMuseFrame(width W: CGFloat, height H: CGFloat) {
+        let mx = Double(8 / max(W, 1))
+        let my = Double(8 / max(H, 1))
+        let eps = 0.001
+        let valid = museFX.isFinite && museFY.isFinite && museFW.isFinite && museFH.isFinite
+            && museFW >= 0.24 - eps && museFH >= 0.18 - eps
+            && museFX >= mx - eps && museFY >= my - eps
+            && museFX + museFW <= 1 - mx + eps
+            && museFY + museFH <= 1 - my + eps
+        if valid {
+            clampMuseFrame(width: W, height: H)
+        } else {
+            resetMuseFrame(width: W, height: H)
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             ZStack(alignment: .bottom) {
@@ -112,58 +162,82 @@ struct BoardEditorView: View {
             if showMCPPanel {
                 GeometryReader { geometry in
                     let W = geometry.size.width, H = geometry.size.height
+                    let mx = Double(8 / max(W, 1))
+                    let my = Double(8 / max(H, 1))
+                    // Render with clamped values so the window is never drawn off-screen,
+                    // even before onAppear validation runs.
+                    let disp = museClampedValues(x: museFX, y: museFY, w: museFW, h: museFH, width: W, height: H)
                     MuseChatPanelView(onClose: { withAnimation { showMCPPanel = false } },
                         onDragHeight: { delta in
-                            if museDragStart == nil { museDragStart = [museFX, museFY, museFW, museFH] }
-                            let st = museDragStart ?? [museFX, museFY, museFW, museFH]
-                            museFH = min(max(st[3] + Double(delta / max(H, 1)), 0.18), max(1 - st[1], 0.18))
-                        }, onDragEnded: { museDragStart = nil }, onSnapToHalf: {
-                            museDragStart = nil; museMinimized = false
+                            if museDragStart == nil { museDragStart = [disp.x, disp.y, disp.w, disp.h] }
+                            let st = museDragStart ?? [disp.x, disp.y, disp.w, disp.h]
+                            let maxH = max(1 - my - st[1], 0.18)
+                            let newH = min(max(st[3] + Double(delta / max(H, 1)), 0.18), maxH)
+                            applyMuseFrame(x: st[0], y: st[1], w: st[2], h: newH, width: W, height: H)
+                        }, onDragEnded: { museDragStart = nil; clampMuseFrame(width: W, height: H) }, onSnapToHalf: {
                             withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                                museFX = 0; museFY = 0; museFW = 1; museFH = 0.5
+                                resetMuseFrame(width: W, height: H)
                             }
                         }, onMove: { t in
-                            if museDragStart == nil { museDragStart = [museFX, museFY, museFW, museFH] }
-                            let st = museDragStart ?? [museFX, museFY, museFW, museFH]
-                            // تتحرك بحرية يميناً ويساراً حتى لو كانت بعرض الشاشة،
-                            // لكن يبقى منها دائماً جزء واضح (30% من العرض والرأس العلوي)
-                            // فلا تضيع خارج الشاشة أبداً.
-                            let minX = -(st[2] - 0.30)
-                            let maxX = 0.70
-                            museFX = min(max(st[0] + Double(t.width / max(W, 1)), minX), maxX)
-                            museFY = min(max(st[1] + Double(t.height / max(H, 1)), 0), 0.82)
-                        }, onMoveEnded: { museDragStart = nil },
+                            if museDragStart == nil { museDragStart = [disp.x, disp.y, disp.w, disp.h] }
+                            let st = museDragStart ?? [disp.x, disp.y, disp.w, disp.h]
+                            // Fully inside the screen at all times (>= 8pt margins).
+                            let newX = min(max(st[0] + Double(t.width / max(W, 1)), mx), max(mx, 1 - mx - st[2]))
+                            let newY = min(max(st[1] + Double(t.height / max(H, 1)), my), max(my, 1 - my - st[3]))
+                            applyMuseFrame(x: newX, y: newY, w: st[2], h: st[3], width: W, height: H)
+                        }, onMoveEnded: { museDragStart = nil; clampMuseFrame(width: W, height: H) },
                         onResize: { t, leading in
-                            if museDragStart == nil { museDragStart = [museFX, museFY, museFW, museFH] }
-                            let st = museDragStart ?? [museFX, museFY, museFW, museFH]
-                            let dw = Double(t.width / max(W, 1)) * (leading ? -1 : 1)
-                            museFW = min(max(st[2] + dw, 0.24), 1.30 - (leading ? 0 : st[0]))
-                            if leading { museFX = min(max(st[0] + st[2] - museFW, -(museFW - 0.30)), 0.70) }
-                            museFH = min(max(st[3] + Double(t.height / max(H, 1)), 0.18), max(1 - st[1], 0.18))
-                        }, onResizeEnded: { museDragStart = nil },
+                            if museDragStart == nil { museDragStart = [disp.x, disp.y, disp.w, disp.h] }
+                            let st = museDragStart ?? [disp.x, disp.y, disp.w, disp.h]
+                            let maxH = max(1 - my - st[1], 0.18)
+                            let newH = min(max(st[3] + Double(t.height / max(H, 1)), 0.18), maxH)
+                            if leading {
+                                // Right edge stays fixed; left edge never crosses the margin.
+                                let right = st[0] + st[2]
+                                let maxW = max(right - mx, 0.24)
+                                let newW = min(max(st[2] - Double(t.width / max(W, 1)), 0.24), maxW)
+                                applyMuseFrame(x: right - newW, y: st[1], w: newW, h: newH, width: W, height: H)
+                            } else {
+                                let maxW = max(1 - mx - st[0], 0.24)
+                                let newW = min(max(st[2] + Double(t.width / max(W, 1)), 0.24), maxW)
+                                applyMuseFrame(x: st[0], y: st[1], w: newW, h: newH, width: W, height: H)
+                            }
+                        }, onResizeEnded: { museDragStart = nil; clampMuseFrame(width: W, height: H) },
                         isMinimized: museMinimized,
                         onToggleMinimize: {
                             withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
                                 if museMinimized {
                                     let v = musePrevFrame.split(separator: ",").compactMap { Double($0) }
-                                    if v.count == 4 { museFX = v[0]; museFY = v[1]; museFW = v[2]; museFH = v[3] }
                                     museMinimized = false
+                                    if v.count == 4 {
+                                        let eps = 0.001
+                                        let valid = v.allSatisfy { $0.isFinite }
+                                            && v[2] >= 0.24 - eps && v[3] >= 0.18 - eps
+                                            && v[0] >= mx - eps && v[1] >= my - eps
+                                            && v[0] + v[2] <= 1 - mx + eps
+                                            && v[1] + v[3] <= 1 - my + eps
+                                        if valid {
+                                            applyMuseFrame(x: v[0], y: v[1], w: v[2], h: v[3], width: W, height: H)
+                                        } else {
+                                            resetMuseFrame(width: W, height: H)
+                                        }
+                                    } else {
+                                        resetMuseFrame(width: W, height: H)
+                                    }
                                 } else {
-                                    musePrevFrame = "\(museFX),\(museFY),\(museFW),\(museFH)"
-                                    museFX = 0.02; museFY = 0.06; museFW = 0.34; museFH = 0.32
+                                    musePrevFrame = "\(disp.x),\(disp.y),\(disp.w),\(disp.h)"
+                                    applyMuseFrame(x: mx, y: max(my, 0.06), w: 0.34, h: 0.32, width: W, height: H)
                                     museMinimized = true
                                 }
                             }
                         })
-                    .frame(width: W * CGFloat(museFW), height: H * CGFloat(museFH))
-                    .position(x: W * CGFloat(museFX + museFW / 2), y: H * CGFloat(museFY + museFH / 2))
+                    .frame(width: W * CGFloat(disp.w), height: H * CGFloat(disp.h))
+                    .position(x: W * CGFloat(disp.x + disp.w / 2), y: H * CGFloat(disp.y + disp.h / 2))
                     .transition(.opacity)
-                    .onAppear {
-                        // إن كان الموضع المحفوظ خارج الشاشة أعد النافذة لموضع ظاهر دائماً.
-                        museFW = min(max(museFW, 0.24), 1)
-                        museFH = min(max(museFH, 0.18), 1)
-                        museFX = min(max(museFX, -(museFW - 0.30)), 0.70)
-                        museFY = min(max(museFY, 0), 0.82)
+                    .onAppear { validateMuseFrame(width: W, height: H) }
+                    .onChange(of: geometry.size) { _, newSize in
+                        // Rotation / resize: keep the whole window inside with 8pt margins.
+                        clampMuseFrame(width: newSize.width, height: newSize.height)
                     }
                 }
             }
