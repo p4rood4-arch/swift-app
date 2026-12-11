@@ -33,6 +33,7 @@ struct BoardEditorView: View {
     @State private var showPhotos = false
     @State private var showCamera = false
     @State private var showRecordings = false
+    @State private var showAudioClips = false
     @State private var showPageList = false
     @State private var showDeletedPages = false
     @State private var showSelectActions = false
@@ -63,10 +64,19 @@ struct BoardEditorView: View {
     @StateObject private var pointerController = PointerController()
     
     private var toolbarOrder: [ToolbarItemID] {
-        // ترتيب ثابت: تسجيل فيديو وصوت، ثم التسجيل الصوتي يمينه، ثم الكاميرا يمين الصوتي.
+        // الترتيب من الإعدادات/MCP (set_toolbar_order)؛ الناقص يُلحق بالافتراضي.
         // أسهم الصفحات والتراجع/الإعادة في مجموعة عمودية منفصلة أسفل الشريط.
-        _ = toolbarOrderString
-        return [.pages, .split, .record, .audioRecord, .camera, .shapes, .tables, .select, .pen, .highlighter, .pointer, .search, .muse, .settings]
+        let fallback: [ToolbarItemID] = [.pages, .split, .record, .audioRecord, .camera, .shapes, .tables, .select, .pen, .highlighter, .pointer, .search, .muse, .settings]
+        var result: [ToolbarItemID] = []
+        for raw in toolbarOrderString.split(separator: ",") {
+            let id = raw.trimmingCharacters(in: .whitespaces)
+            if let item = ToolbarItemID(rawValue: id), item != .prev, item != .next,
+               !result.contains(item) {
+                result.append(item)
+            }
+        }
+        for item in fallback where !result.contains(item) { result.append(item) }
+        return result
     }
     
     private var firstDocumentID: UUID? { session.activeDocumentID ?? session.documents.first?.id }
@@ -229,6 +239,7 @@ struct BoardEditorView: View {
             }, onClose: { showSecondDocPicker = false })
         }
         .sheet(isPresented: $showRecordings) { RecordingLibraryView(recorder: recorder) }
+        .sheet(isPresented: $showAudioClips) { AudioClipsLibraryView() }
         .sheet(isPresented: $showShapeGallery) {
             BoardShapeGalleryView { kind in
                 commitPageText()
@@ -284,7 +295,30 @@ struct BoardEditorView: View {
         }
         .onChange(of: session.documents) { library.syncDocuments(session.documents) }
         .onChange(of: showPageList) { _, newValue in if newValue { showDeletedPages = false } }
+        .onReceive(NotificationCenter.default.publisher(for: .civilBoardSettingsControl)) { note in
+            let info = note.userInfo ?? [:]
+            if let v = info["fingerDrawing"] as? Bool { fingerDrawing = v }
+            if let v = info["shapeRecognition"] as? Bool { shapeRecognitionEnabled = v }
+            if let v = info["handwriting"] as? Bool { handwritingEnabled = v }
+            if let v = info["recognitionLanguage"] as? String { recognitionLanguage = v }
+            if let v = info["penColorHex"] as? String, let c = UIColor(hex: v) { penColor = c }
+            if let v = info["highlighterColorHex"] as? String, let c = UIColor(hex: v) { highlighterColor = c }
+            if let v = info["highlighterWidth"] as? Double { highlighterWidth = CGFloat(v) }
+            if let v = info["eraseHighlighterWithEraser"] as? Bool { eraseHighlighterWithEraser = v }
+        }
         .onAppear {
+            let defaults = UserDefaults.standard
+            if let hex = defaults.string(forKey: "CivilBoard.PenColorHex"),
+               let c = UIColor(hex: hex) { penColor = c }
+            if let hex = defaults.string(forKey: "CivilBoard.HighlighterColorHex"),
+               let c = UIColor(hex: hex) { highlighterColor = c }
+            let savedWidth = defaults.double(forKey: "CivilBoard.HighlighterWidth")
+            if savedWidth > 0 { highlighterWidth = CGFloat(savedWidth) }
+            fingerDrawing = defaults.bool(forKey: "CivilBoard.FingerDrawing")
+            shapeRecognitionEnabled = defaults.bool(forKey: "CivilBoard.ShapeRecognition")
+            if let lang = defaults.string(forKey: "CivilBoard.RecognitionLanguage") {
+                recognitionLanguage = lang
+            }
             loadLastToolForActiveDocument()
             // Muse يستطيع تبديل أداة المحرر عبر MCP/الترحيل (set_tool).
             MCPBridge.shared.setToolHandler = { newTool in tool = newTool }
@@ -357,7 +391,7 @@ struct BoardEditorView: View {
         case .pages: editorToolbarButton(selected: showPageList, icon: "square.grid.2x2", action: { withAnimation { showPageList = true } }, longPress: { session.save(); library.syncDocuments(session.documents); onBackToLibrary() })
         case .split: editorToolbarButton(selected: splitEnabled, icon: "rectangle.split.1x2", action: { showSplitOptions = true }, longPress: { sameDocumentInSplit.toggle() })
         case .record: editorToolbarButton(selected: recorder.isRecording, icon: recorder.isRecording ? "stop.circle.fill" : "record.circle", action: { recorder.toggleRecording() }, longPress: { showRecordings = true })
-        case .audioRecord: editorToolbarButton(selected: audioRecorder.isRecording, icon: audioRecorder.isRecording ? "stop.circle.fill" : AudioAnchorIcon.systemName, action: { toggleAudioRecording() }, longPress: nil)
+        case .audioRecord: editorToolbarButton(selected: audioRecorder.isRecording, icon: audioRecorder.isRecording ? "stop.circle.fill" : AudioAnchorIcon.systemName, action: { toggleAudioRecording() }, longPress: { showAudioClips = true })
         case .camera: editorToolbarButton(selected: false, icon: "camera", action: { openCamera() }, longPress: { commitPageText(); showPhotos = true })
         case .shapes: editorToolbarButton(selected: false, icon: "square.on.circle", action: { commitPageText(); showShapeGallery = true }, longPress: nil)
         case .tables: editorToolbarButton(selected: false, icon: "tablecells", action: { commitPageText(); showTableGallery = true }, longPress: nil)

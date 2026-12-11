@@ -150,12 +150,31 @@ extension MCPTools {
             let d = UserDefaults.standard
             let font = d.double(forKey: "CivilBoard.DefaultFontSize")
             let spacing = d.double(forKey: "CivilBoard.DefaultLineSpacing")
-            return "الخط الافتراضي: Times New Roman، الحجم \(font == 0 ? 12 : font)، تباعد الأسطر \(spacing == 0 ? 1.5 : spacing)، الزووم \(d.double(forKey: "CivilBoard.PageZoom") == 0 ? 1 : d.double(forKey: "CivilBoard.PageZoom"))"
+            let zoom = d.double(forKey: "CivilBoard.PageZoom")
+            var lines: [String] = []
+            lines.append("الخط الافتراضي: Times New Roman، الحجم \(font == 0 ? 12 : font)، تباعد الأسطر \(spacing == 0 ? 1.5 : spacing)، الزووم \(zoom == 0 ? 1 : zoom)")
+            lines.append("القلم: لون \(d.string(forKey: "CivilBoard.PenColorHex") ?? "أسود")، رسم بالإصبع \(d.bool(forKey: "CivilBoard.FingerDrawing"))، تعرف أشكال \(d.bool(forKey: "CivilBoard.ShapeRecognition"))")
+            lines.append("الهايلايتر: لون \(d.string(forKey: "CivilBoard.HighlighterColorHex") ?? "أصفر")، عرض \(d.double(forKey: "CivilBoard.HighlighterWidth") == 0 ? 24 : d.double(forKey: "CivilBoard.HighlighterWidth"))، مسح بالممحاة \(d.object(forKey: "CivilBoard.EraseHighlighterWithEraser") == nil ? true : d.bool(forKey: "CivilBoard.EraseHighlighterWithEraser"))")
+            lines.append("خط اليد: \(d.bool(forKey: "CivilBoard.HandwritingEnabled"))، لغة التعرف \(d.string(forKey: "CivilBoard.RecognitionLanguage") ?? "en-US")، الكيبورد عربي \(d.bool(forKey: "CivilBoard.KeyboardArabic"))")
+            lines.append("ترتيب شريط الأدوات: \(d.string(forKey: "CivilBoard.ToolbarOrder") ?? "افتراضي")")
+            lines.append("المظهر: \(d.string(forKey: "CivilBoard.Theme") ?? "light")، خادم MCP مفعّل: \(d.bool(forKey: "CivilBoard.MCP.Enabled"))")
+            return lines.joined(separator: "\n")
         case "set_settings":
             let d = UserDefaults.standard
             if let f = doubleArg(args, "fontSize") { d.set(f, forKey: "CivilBoard.DefaultFontSize") }
             if let s = doubleArg(args, "lineSpacing") { d.set(s, forKey: "CivilBoard.DefaultLineSpacing") }
-            return "حُفظت الإعدادات."
+            if let z = doubleArg(args, "zoom") { d.set(min(max(z, 0.4), 3), forKey: "CivilBoard.PageZoom") }
+            if let v = boolArg(args, "fingerDrawing") { d.set(v, forKey: "CivilBoard.FingerDrawing") }
+            if let v = boolArg(args, "shapeRecognition") { d.set(v, forKey: "CivilBoard.ShapeRecognition") }
+            if let v = boolArg(args, "handwriting") { d.set(v, forKey: "CivilBoard.HandwritingEnabled") }
+            if let v = boolArg(args, "keyboardArabic") { d.set(v, forKey: "CivilBoard.KeyboardArabic") }
+            if let v = stringArg(args, "theme") { d.set(v.lowercased(), forKey: "CivilBoard.Theme") }
+            var info: [String: Any] = [:]
+            if let v = boolArg(args, "fingerDrawing") { info["fingerDrawing"] = v }
+            if let v = boolArg(args, "shapeRecognition") { info["shapeRecognition"] = v }
+            if let v = boolArg(args, "handwriting") { info["handwriting"] = v }
+            NotificationCenter.default.post(name: .civilBoardSettingsControl, object: nil, userInfo: info)
+            return "حُفظت الإعدادات وطُبّقت."
         case "create_document":
             let name = stringArg(args, "name") ?? "ملف جديد"
             let id = session.createDocument(name: name)

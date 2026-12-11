@@ -36,6 +36,7 @@ struct ClaudeHeaderButtonStyle: ButtonStyle {
 final class MCPBridge {
     static let shared = MCPBridge()
     weak var session: EditorSession?
+    weak var library: LibraryStore?
     /// يفتح مستنداً في المحرر (يضبطه ContentView).
     var openDocumentHandler: ((UUID) -> Void)?
     /// يبدّل أداة المحرر الحالية (يضبطه BoardEditorView) حتى يستخدم Muse كل أدوات التطبيق.
@@ -804,13 +805,18 @@ enum MCPTools {
         ]
         let part2: [[String: Any]] = [
             ["name": "insert_text",
-             "description": "Append formatted text to the current page body. Optional colorHex (#RRGGBB), fontSize, bold, italic.",
+             "description": "Write formatted text as its OWN positioned text box on the current page, never stacked over printed lines. Optional x,y,width,height are fractions 0-1 of the page (x=0 physical left, y=0 top) for exact placement anywhere; without x/y it auto-places in the first empty area (below existing content / bottom margin) detected via OCR line boxes + existing objects. Optional colorHex (#RRGGBB), fontSize, bold, italic, underline. Returns the new box id/index/position for move_text_box/delete_text_box/set_text_box_style.",
              "inputSchema": schema([
                 "text": prop("string", "Text to insert"),
+                "x": prop("number", "Optional left edge, fraction 0-1 of page width (physical left)"),
+                "y": prop("number", "Optional top edge, fraction 0-1 of page height"),
+                "width": prop("number", "Optional box width, fraction 0-1 of page width"),
+                "height": prop("number", "Optional box height, fraction 0-1 of page height"),
                 "colorHex": prop("string", "Optional hex color like #FF0000"),
                 "fontSize": prop("number", "Optional font size, default 12"),
                 "bold": prop("boolean", "Optional bold"),
-                "italic": prop("boolean", "Optional italic")
+                "italic": prop("boolean", "Optional italic"),
+                "underline": prop("boolean", "Optional underline")
              ], required: ["text"])],
             ["name": "set_text_style",
              "description": "Apply style (colorHex, fontSize, bold, italic, underline) to text matching 'find' on current page, or whole body if find omitted.",
@@ -947,12 +953,18 @@ enum MCPTools {
         ]
         let part6: [[String: Any]] = [
             ["name": "write_note",
-             "description": "Write a note/summary/translation/explanation as a new text box at the page margin below existing content. Optional colorHex, fontSize, bold. Undoable.",
+             "description": "Write a note/summary/translation/explanation as a new positioned text box. Optional x,y,width,height fractions 0-1 of the page for exact placement; without them auto-places in empty area below existing/printed content (OCR-aware), never overlapping printed lines. Optional colorHex, fontSize, bold, italic, underline. Returns box id/index/position. Undoable.",
              "inputSchema": schema([
                 "text": prop("string", "Note text"),
+                "x": prop("number", "Optional left edge, fraction 0-1 (physical left)"),
+                "y": prop("number", "Optional top edge, fraction 0-1"),
+                "width": prop("number", "Optional width, fraction 0-1"),
+                "height": prop("number", "Optional height, fraction 0-1"),
                 "colorHex": prop("string", "Optional hex color"),
                 "fontSize": prop("number", "Optional font size, default 12"),
-                "bold": prop("boolean", "Optional bold")
+                "bold": prop("boolean", "Optional bold"),
+                "italic": prop("boolean", "Optional italic"),
+                "underline": prop("boolean", "Optional underline")
              ], required: ["text"])],
             ["name": "record_lesson",
              "description": "Record an explanation VIDEO of the current page: Muse narrates each segment in Arabic voice (TTS rendered into the audio track) while an animated pointer traces the pointed line with highlight + subtitles, avatar call-card inset, intro title card and outro, transition clicks. Saved automatically to Photos and app Files (Lessons folder); completion alert with share button appears. Returns file name, duration and save status. Rendering takes a while; progress shows in app.",
@@ -1039,7 +1051,83 @@ enum MCPTools {
                 "fingerDrawing": prop("boolean", "finger drawing"), "eraseWithEraser": prop("boolean", "erase highlighter")
              ])]
         }
-        return part1 + part2 + part3 + part4 + part5 + part6 + part7 + part8 + part9
+        let part10: [[String: Any]] = [
+            ["name": "list_text_boxes",
+             "description": "List every text box on the current page with index, id, position/size as fractions 0-1 of the page (x=0 physical left, y=0 top), fontSize/bold/italic and text preview. Use before move/delete/style, and to see free space.",
+             "inputSchema": schema([:])],
+            ["name": "move_text_box",
+             "description": "Move and/or resize a text box on the current page (identify by id UUID or index from list_text_boxes). x,y,width,height are fractions 0-1 of the page (x=0 physical left, y=0 top); give any subset, omitted values keep current. Clamped on-page. Undoable.",
+             "inputSchema": schema([
+                "id": prop("string", "Text box UUID from list_text_boxes"),
+                "index": prop("integer", "Text box index, 0-based"),
+                "x": prop("number", "Left edge, fraction 0-1"),
+                "y": prop("number", "Top edge, fraction 0-1"),
+                "width": prop("number", "Width, fraction 0-1"),
+                "height": prop("number", "Height, fraction 0-1")
+             ])],
+            ["name": "delete_text_box",
+             "description": "Delete a text box from the current page by id UUID or index from list_text_boxes. Undoable.",
+             "inputSchema": schema([
+                "id": prop("string", "Text box UUID from list_text_boxes"),
+                "index": prop("integer", "Text box index, 0-based")
+             ])],
+            ["name": "set_text_box_style",
+             "description": "Style a whole text box (id UUID or index): colorHex, fontSize, bold, italic, underline, strikethrough. Optional text replaces the box content. Undoable.",
+             "inputSchema": schema([
+                "id": prop("string", "Text box UUID from list_text_boxes"),
+                "index": prop("integer", "Text box index, 0-based"),
+                "colorHex": prop("string", "Hex color like #0000FF"),
+                "fontSize": prop("number", "Font size"),
+                "bold": prop("boolean", "Bold"),
+                "italic": prop("boolean", "Italic"),
+                "underline": prop("boolean", "Underline"),
+                "strikethrough": prop("boolean", "Strikethrough"),
+                "text": prop("string", "Optional replacement text")
+             ])]
+        ]
+        let part11: [[String: Any]] = (extraToolNames3 + extraToolNames4).map { name in
+            ["name": name,
+             "description": "CivilBoard full-access tool: " + name + ". Coordinates x,y,width,height are fractions 0-1; x=0 physical left. Video/audio indices from list_lesson_videos/list_audio_clips; deletes are soft (trash) unless noted.",
+             "inputSchema": schema([
+                "style": prop("string", "plain/lined/grid/dotted/color"),
+                "background": prop("string", "plain/lined/grid/dotted/color"),
+                "colorHex": prop("string", "hex color"),
+                "all_pages": prop("boolean", "apply to all pages"),
+                "force": prop("boolean", "replace imported background"),
+                "orientation": prop("string", "portrait/landscape/toggle"),
+                "writingGuides": prop("boolean", "show writing lines"),
+                "edge": prop("boolean", "edge guides"), "center": prop("boolean", "center guides"),
+                "spacing": prop("boolean", "spacing guides"),
+                "lineSpacing": prop("number", "line spacing"),
+                "order": ["type": "array", "description": "toolbar item ids in order", "items": ["type": "string"]],
+                "width": prop("number", "width"), "height": prop("number", "height"),
+                "eraseHighlighter": prop("boolean", "eraser also erases highlighter"),
+                "fingerDrawing": prop("boolean", "draw with finger"),
+                "shapeRecognition": prop("boolean", "recognize shapes"),
+                "handwriting": prop("boolean", "handwriting conversion"),
+                "recognitionLanguage": prop("string", "ar-SA/en-US"),
+                "penColorHex": prop("string", "pen hex color"),
+                "highlighterColorHex": prop("string", "highlighter hex color"),
+                "highlighterWidth": prop("number", "highlighter/eraser width"),
+                "keyboardArabic": prop("boolean", "custom keyboard Arabic"),
+                "index": prop("integer", "index from list tool, 0-based"),
+                "indices": ["type": "array", "description": "video indices in merge order", "items": ["type": "integer"]],
+                "name": prop("string", "file/folder name"), "file": prop("string", "file name"),
+                "source": prop("string", "lesson/recording/all"),
+                "title": prop("string", "output title"),
+                "start": prop("number", "trim start seconds"), "end": prop("number", "trim end seconds"),
+                "action": prop("string", "play/stop"),
+                "text": prop("string", "voice note text"),
+                "point_text": prop("string", "page line to anchor beside (OCR)"),
+                "x": prop("number", "physical left 0-1"), "y": prop("number", "top 0-1"),
+                "anchor": prop("boolean", "index refers to page audio anchor"),
+                "item_id": prop("string", "library item UUID"),
+                "folder_id": prop("string", "folder UUID, empty=root"),
+                "parent_id": prop("string", "parent folder UUID"),
+                "url": prop("string", "image URL"), "base64": prop("string", "image base64")
+             ])]
+        }
+        return part1 + part2 + part3 + part4 + part5 + part6 + part7 + part8 + part9 + part10 + part11
     }
 
     // MARK: Tool implementations
@@ -1066,6 +1154,227 @@ enum MCPTools {
             parts.append("[جدول]\n" + rows.joined(separator: "\n"))
         }
         return parts.joined(separator: "\n")
+    }
+
+    // MARK: Text boxes (صناديق نص موضّعة بلا تداخل مع المطبوع)
+
+    static func frac(_ value: CGFloat, _ total: CGFloat) -> String {
+        String(format: "%.3f", Double(value / max(total, 1)))
+    }
+
+    private static func textBoxLine(page: BoardPageData, box: BoardText, index: Int) -> String {
+        let preview = box.text
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+        let clipped = preview.count > 80 ? String(preview.prefix(80)) + "…" : preview
+        let kind = box.id == page.id ? "body" : "note"
+        var line = "[\(index)] id=\(box.id.uuidString) kind=\(kind)"
+        line += " x=\(frac(box.rect.minX, page.pageSize.width))"
+        line += " y=\(frac(box.rect.minY, page.pageSize.height))"
+        line += " w=\(frac(box.rect.width, page.pageSize.width))"
+        line += " h=\(frac(box.rect.height, page.pageSize.height))"
+        line += " fontSize=\(Int(box.fontSize)) bold=\(box.isBold) italic=\(box.isItalic)"
+        line += " text=\"\(clipped)\""
+        return line
+    }
+
+    private static func textBoxesDescription(page: BoardPageData) -> String {
+        if page.extras.texts.isEmpty { return "صناديق النص: لا شيء." }
+        var lines: [String] = ["صناديق النص (المواضع كسور 0-1 من الصفحة، x=0 اليسار الفعلي):"]
+        for (index, box) in page.extras.texts.enumerated() {
+            lines.append(textBoxLine(page: page, box: box, index: index))
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func estimatedTextHeight(text: String, width: CGFloat, fontSize: CGFloat) -> CGFloat {
+        let usableWidth = max(width - 8, 40)
+        let font = UIFont(name: "TimesNewRomanPSMT", size: fontSize)
+            ?? UIFont.systemFont(ofSize: fontSize)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = fontSize * 0.5
+        let bounds = (text as NSString).boundingRect(
+            with: CGSize(width: usableWidth, height: 100000),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font, .paragraphStyle: paragraph],
+            context: nil)
+        return max(ceil(bounds.height) + 14, fontSize * 1.5 + 10)
+    }
+
+    /// مستطيلات مشغولة على الصفحة: نصوص موجودة (بارتفاعها الفعلي لا صندوقها كله)،
+    /// جداول، أشكال، صور، وسطور OCR المطبوعة إن توفرت.
+    private static func occupiedRects(page: BoardPageData, ocrRects: [CGRect]) -> [CGRect] {
+        var rects: [CGRect] = []
+        for box in page.extras.texts {
+            let trimmed = box.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            let actual = estimatedTextHeight(text: box.text, width: box.rect.width,
+                                             fontSize: box.fontSize)
+            let height = min(box.rect.height, actual)
+            rects.append(CGRect(x: box.rect.minX, y: box.rect.minY,
+                                width: box.rect.width, height: max(height, box.fontSize * 1.5)))
+        }
+        rects.append(contentsOf: page.extras.tables.map(\.rect))
+        rects.append(contentsOf: page.extras.shapes.map(\.rect))
+        rects.append(contentsOf: page.extras.images.map(\.rect))
+        rects.append(contentsOf: ocrRects)
+        return rects
+    }
+
+    /// سطور OCR للصفحة كاملة كمستطيلات بإحداثيات الصفحة (نقاط)، لكشف المطبوع.
+    private static func ocrOccupiedRects(session: EditorSession, document: BoardDocument,
+                                         pageIndex: Int) async -> [CGRect] {
+        guard let image = session.renderPageImage(documentID: document.id,
+                                                  pageIndex: pageIndex, scale: 2),
+              let cgImage = image.cgImage else { return [] }
+        let lines = await recogniseLines(in: cgImage)
+        let page = document.pages[pageIndex]
+        let width = page.pageSize.width
+        let height = page.pageSize.height
+        return lines.map { line in
+            let box = line.box
+            return CGRect(x: box.minX * width - 4,
+                          y: (1 - box.maxY) * height - 3,
+                          width: box.width * width + 8,
+                          height: box.height * height + 6)
+        }
+    }
+
+    /// أول موضع فارغ لا يتداخل مع المطبوع/الموجود: يفضّل أسفل كل المحتوى،
+    /// ثم أكبر فجوة فارغة، ثم منطقة الهامش السفلي.
+    private static func emptyPlacement(page: BoardPageData, width: CGFloat,
+                                       neededHeight: CGFloat,
+                                       occupied: [CGRect]) -> CGRect {
+        let writable = page.writableRect
+        let boxWidth = min(max(width, 80), writable.width)
+        let xCandidates: [CGFloat] = boxWidth >= writable.width - 1
+            ? [writable.minX]
+            : [writable.minX, writable.maxX - boxWidth]
+        struct Gap { let x: CGFloat; let top: CGFloat; let bottom: CGFloat }
+        var gaps: [Gap] = []
+        for x in xCandidates {
+            let column = CGRect(x: x, y: writable.minY, width: boxWidth, height: writable.height)
+            let blockers = occupied
+                .filter { $0.intersects(column.insetBy(dx: -4, dy: 0)) }
+                .sorted { $0.minY < $1.minY }
+            var cursor = writable.minY
+            for blocker in blockers {
+                let top = max(blocker.minY - 8, writable.minY)
+                if top > cursor { gaps.append(Gap(x: x, top: cursor, bottom: top)) }
+                cursor = max(cursor, min(blocker.maxY + 10, writable.maxY))
+            }
+            if cursor < writable.maxY {
+                gaps.append(Gap(x: x, top: cursor, bottom: writable.maxY))
+            }
+        }
+        // أسفل كل المحتوى أولاً (الفجوة الأخيرة) إن كفت.
+        if let last = gaps.max(by: { $0.top < $1.top }),
+           last.bottom - last.top >= neededHeight {
+            return CGRect(x: last.x, y: last.top, width: boxWidth, height: neededHeight)
+        }
+        // ثم أول فجوة تكفي من الأعلى.
+        let fitting = gaps.filter { $0.bottom - $0.top >= neededHeight }
+            .sorted { $0.top < $1.top }
+        if let gap = fitting.first {
+            return CGRect(x: gap.x, y: gap.top, width: boxWidth, height: neededHeight)
+        }
+        // ثم أكبر فجوة إن كانت معقولة.
+        if let largest = gaps.max(by: { ($0.bottom - $0.top) < ($1.bottom - $1.top) }),
+           largest.bottom - largest.top >= 48 {
+            return CGRect(x: largest.x, y: largest.top, width: boxWidth,
+                          height: largest.bottom - largest.top)
+        }
+        // أخيراً الهامش السفلي تحت منطقة الكتابة.
+        let bottomTop = writable.maxY + 6
+        let bottomSpace = page.pageSize.height - 28 - bottomTop
+        if bottomSpace >= 36 {
+            return CGRect(x: writable.minX, y: bottomTop, width: boxWidth,
+                          height: min(neededHeight, bottomSpace))
+        }
+        let fallbackTop = max(writable.maxY - neededHeight, writable.minY)
+        return CGRect(x: writable.minX, y: fallbackTop, width: boxWidth, height: neededHeight)
+    }
+
+    /// يبني صندوق نص جديداً موضّعاً: بموضع صريح (كسور) أو تلقائياً في فراغ.
+    private static func makePlacedTextBox(page: BoardPageData, text: String,
+                                          args: [String: Any], occupied: [CGRect]) -> BoardText {
+        let pageWidth = page.pageSize.width
+        let pageHeight = page.pageSize.height
+        let writable = page.writableRect
+        let fontSize = CGFloat(doubleArg(args, "fontSize") ?? Double(PageMetrics.fontSize))
+        let width: CGFloat
+        if let widthFrac = doubleArg(args, "width") ?? doubleArg(args, "w") {
+            width = min(max(CGFloat(widthFrac) * pageWidth, 80), pageWidth)
+        } else if let xFrac = doubleArg(args, "x") {
+            width = max(min(writable.width, pageWidth * (1 - CGFloat(xFrac)) - 12), 80)
+        } else {
+            width = writable.width
+        }
+        let neededHeight: CGFloat
+        if let heightFrac = doubleArg(args, "height") ?? doubleArg(args, "h") {
+            neededHeight = min(max(CGFloat(heightFrac) * pageHeight, 30), pageHeight)
+        } else {
+            neededHeight = estimatedTextHeight(text: text, width: width, fontSize: fontSize)
+        }
+        let rect: CGRect
+        if doubleArg(args, "x") != nil || doubleArg(args, "y") != nil {
+            let auto = emptyPlacement(page: page, width: width,
+                                      neededHeight: neededHeight, occupied: occupied)
+            var x = auto.minX
+            var y = auto.minY
+            if let xFrac = doubleArg(args, "x") { x = CGFloat(min(max(xFrac, 0), 1)) * pageWidth }
+            if let yFrac = doubleArg(args, "y") { y = CGFloat(min(max(yFrac, 0), 1)) * pageHeight }
+            x = min(max(x, 0), max(pageWidth - width, 0))
+            y = min(max(y, 0), max(pageHeight - neededHeight, 0))
+            rect = CGRect(x: x, y: y, width: width, height: neededHeight)
+        } else {
+            rect = emptyPlacement(page: page, width: width,
+                                  neededHeight: neededHeight, occupied: occupied)
+        }
+        let isArabic = text.unicodeScalars.contains {
+            (0x0600...0x06FF).contains($0.value) || (0x0750...0x077F).contains($0.value)
+        }
+        var box = BoardText(text: text, rect: rect,
+                            languageCode: isArabic ? "ar" : "en",
+                            fontSize: fontSize,
+                            isBold: boolArg(args, "bold") ?? false,
+                            isItalic: boolArg(args, "italic") ?? false,
+                            isUnderlined: boolArg(args, "underline") ?? false)
+        if let colorHex = stringArg(args, "colorHex") {
+            box.styleRuns.append(TextStyleRun(location: 0,
+                                              length: (text as NSString).length,
+                                              isBold: boolArg(args, "bold"),
+                                              isItalic: boolArg(args, "italic"),
+                                              isUnderlined: boolArg(args, "underline"),
+                                              colorHex: colorHex, fontSize: fontSize))
+        }
+        return box
+    }
+
+    private static func placedBoxResult(page: BoardPageData, box: BoardText,
+                                        index: Int, pageNumber: Int, docName: String) -> String {
+        var out = "كُتب النص في صفحة \(pageNumber) من «\(docName)» في صندوق مستقل بلا تداخل."
+        out += "\n" + textBoxLine(page: page, box: box, index: index)
+        out += "\nحرّكه بـ move_text_box أو احذفه بـ delete_text_box أو نسّقه بـ set_text_box_style (id أو index). قابل للتراجع بـ undo."
+        return out
+    }
+
+    /// يجد صندوق نص بـ id (UUID) أو index (0-based) داخل الصفحة.
+    private static func textBoxIndex(page: BoardPageData, args: [String: Any]) throws -> Int {
+        if let idString = stringArg(args, "id") ?? stringArg(args, "text_box_id"),
+           let uuid = UUID(uuidString: idString) {
+            guard let found = page.extras.texts.firstIndex(where: { $0.id == uuid }) else {
+                throw MCPToolError(message: "لا صندوق نص بهذا id في الصفحة الحالية. استخدم list_text_boxes.")
+            }
+            return found
+        }
+        if let index = intArg(args, "index") {
+            guard page.extras.texts.indices.contains(index) else {
+                throw MCPToolError(message: "index خارج النطاق: الصفحة فيها \(page.extras.texts.count) صندوق نص. استخدم list_text_boxes.")
+            }
+            return index
+        }
+        throw MCPToolError(message: "أعطِ id أو index لصندوق النص (من list_text_boxes).")
     }
 
     static func stringArg(_ args: [String: Any], _ key: String) -> String? {
@@ -1261,7 +1570,7 @@ enum MCPTools {
 
 
     /// يجد مستطيلات سطور OCR المطابقة لنص البحث بإحداثيات الصفحة (نقاط).
-    private static func matchedTextRects(session: EditorSession, args: [String: Any])
+    static func matchedTextRects(session: EditorSession, args: [String: Any])
         async throws -> (doc: BoardDocument, index: Int, rects: [CGRect], matchedText: String) {
         guard let query = stringArg(args, "text")?.trimmingCharacters(in: .whitespacesAndNewlines),
               !query.isEmpty else {
@@ -1525,6 +1834,7 @@ enum MCPTools {
                 out += "\nخط اليد (OCR محفوظ):\n\(ocr)"
             }
             out += "\nأشكال: \(page.extras.shapes.count)، جداول: \(page.extras.tables.count)، صور: \(page.extras.images.count)"
+            out += "\n" + textBoxesDescription(page: page)
             if pageText(page).isEmpty {
                 out += "\nملاحظة: لا نص مكتوباً داخل التطبيق؛ قد تحتوي الصفحة نصاً مطبوعاً (PDF/صورة/خط يد) يُقرأ بأداة ocr_current_page."
             }
@@ -1582,44 +1892,29 @@ enum MCPTools {
             }
             return out
 
-        case "insert_text":
+        case "insert_text", "write_note":
             guard let text = stringArg(args, "text"), !text.isEmpty else {
                 throw MCPToolError(message: "الوسيط text مطلوب.")
             }
             let doc = try currentDocument(session)
             let index = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
-            let colorHex = stringArg(args, "colorHex")
-            let fontSize = doubleArg(args, "fontSize").map { CGFloat($0) }
-            let bold = boolArg(args, "bold")
-            let italic = boolArg(args, "italic")
-            session.performPageEdit(documentID: doc.id, pageIndex: index, actionName: "إدراج نص MCP") { page in
-                let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
-                let bodyIndex: Int
-                if let found = page.extras.texts.firstIndex(where: { $0.id == page.id || $0.rect == writable }) {
-                    bodyIndex = found
-                } else {
-                    page.extras.texts.append(BoardText(id: page.id, text: "", rect: writable,
-                                                       languageCode: "ar", fontSize: PageMetrics.fontSize))
-                    bodyIndex = page.extras.texts.count - 1
-                }
-                var body = page.extras.texts[bodyIndex]
-                let separator = body.text.isEmpty || body.text.hasSuffix("\n") ? "" : "\n"
-                let start = (body.text as NSString).length + (separator as NSString).length
-                body.text += separator + text
-                if colorHex != nil || fontSize != nil || bold != nil || italic != nil {
-                    body.styleRuns.append(TextStyleRun(
-                        location: start,
-                        length: (text as NSString).length,
-                        isBold: bold,
-                        isItalic: italic,
-                        colorHex: colorHex,
-                        fontSize: fontSize
-                    ))
-                }
-                page.extras.texts[bodyIndex] = body
+            let page = doc.pages[index]
+            // كشف المطبوع بسطور OCR حتى لا يُكدَّس النص فوق سطور الدرس.
+            let ocrRects = (doubleArg(args, "x") == nil && doubleArg(args, "y") == nil)
+                ? await ocrOccupiedRects(session: session, document: doc, pageIndex: index)
+                : []
+            let occupied = occupiedRects(page: page, ocrRects: ocrRects)
+            let box = makePlacedTextBox(page: page, text: text, args: args, occupied: occupied)
+            var newIndex = page.extras.texts.count
+            session.performPageEdit(documentID: doc.id, pageIndex: index,
+                                    actionName: name == "write_note" ? "ملاحظة Muse" : "إدراج نص MCP") { page in
+                page.extras.texts.append(box)
+                newIndex = page.extras.texts.count - 1
             }
             session.save()
-            return "أُدرج النص في صفحة \(index + 1) من «\(doc.name)»."
+            let updated = session.document(doc.id)?.pages[index] ?? page
+            return placedBoxResult(page: updated, box: box, index: newIndex,
+                                   pageNumber: index + 1, docName: doc.name)
 
         case "set_text_style":
             let doc = try currentDocument(session)
@@ -1854,40 +2149,95 @@ enum MCPTools {
         case "redo":
             return session.redoImageEdit() ? "أعدت آخر تعديل متراجَع عنه." : "لا شيء لإعادته."
 
-        case "write_note":
-            guard let text = stringArg(args, "text"), !text.isEmpty else {
-                throw MCPToolError(message: "الوسيط text مطلوب.")
-            }
+        case "list_text_boxes":
             let doc = try currentDocument(session)
             let index = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
-            let fontSize = CGFloat(doubleArg(args, "fontSize") ?? Double(PageMetrics.fontSize))
-            session.performPageEdit(documentID: doc.id, pageIndex: index, actionName: "ملاحظة Muse") { page in
-                let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
-                let contentBottom = page.extras.texts
-                    .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                    .map(\.rect.maxY).max() ?? writable.minY
-                let tablesBottom = page.extras.tables.map(\.rect.maxY).max() ?? writable.minY
-                let top = min(max(contentBottom, tablesBottom) + 14, writable.maxY - 60)
-                let lineCount = max(text.components(separatedBy: "\n").count, 1)
-                let charsPerLine = max(Int(writable.width / max(fontSize * 0.55, 1)), 10)
-                let wrappedLines = text.components(separatedBy: "\n")
-                    .reduce(0) { $0 + max(($1.count + charsPerLine - 1) / charsPerLine, 1) }
-                let height = min(CGFloat(max(lineCount, wrappedLines)) * fontSize * 1.5 + 18,
-                                 max(writable.maxY - top, 60))
-                var note = BoardText(text: text,
-                                     rect: CGRect(x: writable.minX, y: top,
-                                                  width: writable.width, height: height),
-                                     languageCode: "ar", fontSize: fontSize,
-                                     isBold: boolArg(args, "bold") ?? false)
-                if let colorHex = stringArg(args, "colorHex") {
-                    note.styleRuns.append(TextStyleRun(location: 0,
-                                                       length: (text as NSString).length,
-                                                       colorHex: colorHex, fontSize: fontSize))
-                }
-                page.extras.texts.append(note)
+            return "الملف: \(doc.name) — صفحة \(index + 1) من \(doc.pages.count)\n"
+                + textBoxesDescription(page: doc.pages[index])
+
+        case "move_text_box":
+            let doc = try currentDocument(session)
+            let index = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
+            let page = doc.pages[index]
+            let boxIndex = try textBoxIndex(page: page, args: args)
+            let nx = doubleArg(args, "x")
+            let ny = doubleArg(args, "y")
+            let nw = doubleArg(args, "width") ?? doubleArg(args, "w")
+            let nh = doubleArg(args, "height") ?? doubleArg(args, "h")
+            guard nx != nil || ny != nil || nw != nil || nh != nil else {
+                throw MCPToolError(message: "أعطِ واحداً على الأقل من x,y,width,height (كسور 0-1).")
+            }
+            var moved: BoardText?
+            session.performPageEdit(documentID: doc.id, pageIndex: index,
+                                    actionName: "تحريك صندوق نص MCP") { page in
+                var box = page.extras.texts[boxIndex]
+                let pageWidth = page.pageSize.width
+                let pageHeight = page.pageSize.height
+                var rect = box.rect
+                if let nw { rect.size.width = min(max(CGFloat(nw) * pageWidth, 40), pageWidth) }
+                if let nh { rect.size.height = min(max(CGFloat(nh) * pageHeight, 24), pageHeight) }
+                if let nx { rect.origin.x = CGFloat(min(max(nx, 0), 1)) * pageWidth }
+                if let ny { rect.origin.y = CGFloat(min(max(ny, 0), 1)) * pageHeight }
+                rect.origin.x = min(max(rect.origin.x, 0), max(pageWidth - rect.width, 0))
+                rect.origin.y = min(max(rect.origin.y, 0), max(pageHeight - rect.height, 0))
+                box.x = rect.minX; box.y = rect.minY; box.w = rect.width; box.h = rect.height
+                page.extras.texts[boxIndex] = box
+                moved = box
             }
             session.save()
-            return "كتبت الملاحظة في صفحة \(index + 1) من «\(doc.name)». (قابلة للتراجع بـ undo)"
+            let updatedPage = session.document(doc.id)?.pages[index] ?? page
+            let shown = moved ?? updatedPage.extras.texts[boxIndex]
+            return "حُرّك صندوق النص:\n" + textBoxLine(page: updatedPage, box: shown, index: boxIndex)
+
+        case "delete_text_box":
+            let doc = try currentDocument(session)
+            let index = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
+            let page = doc.pages[index]
+            let boxIndex = try textBoxIndex(page: page, args: args)
+            let removed = page.extras.texts[boxIndex]
+            session.performPageEdit(documentID: doc.id, pageIndex: index,
+                                    actionName: "حذف صندوق نص MCP") { page in
+                page.extras.texts.remove(at: boxIndex)
+            }
+            session.save()
+            let preview = String(removed.text.prefix(60)).replacingOccurrences(of: "\n", with: " ")
+            return "حُذف صندوق النص [\(boxIndex)] id=\(removed.id.uuidString) «\(preview)». قابل للتراجع بـ undo."
+
+        case "set_text_box_style":
+            let doc = try currentDocument(session)
+            let index = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
+            let page = doc.pages[index]
+            let boxIndex = try textBoxIndex(page: page, args: args)
+            var styled: BoardText?
+            session.performPageEdit(documentID: doc.id, pageIndex: index,
+                                    actionName: "تنسيق صندوق نص MCP") { page in
+                var box = page.extras.texts[boxIndex]
+                if let newText = stringArg(args, "text") { box.text = newText }
+                if let fontSize = doubleArg(args, "fontSize") { box.fontSize = CGFloat(fontSize) }
+                if let bold = boolArg(args, "bold") { box.isBold = bold }
+                if let italic = boolArg(args, "italic") { box.isItalic = italic }
+                if let underline = boolArg(args, "underline") { box.isUnderlined = underline }
+                if let strike = boolArg(args, "strikethrough") { box.isStrikethrough = strike }
+                let needsRun = stringArg(args, "colorHex") != nil
+                    || doubleArg(args, "fontSize") != nil
+                    || boolArg(args, "bold") != nil || boolArg(args, "italic") != nil
+                    || boolArg(args, "underline") != nil || boolArg(args, "strikethrough") != nil
+                if needsRun, !box.text.isEmpty {
+                    box.styleRuns.append(TextStyleRun(
+                        location: 0, length: (box.text as NSString).length,
+                        isBold: boolArg(args, "bold"), isItalic: boolArg(args, "italic"),
+                        isUnderlined: boolArg(args, "underline"),
+                        isStrikethrough: boolArg(args, "strikethrough"),
+                        colorHex: stringArg(args, "colorHex"),
+                        fontSize: doubleArg(args, "fontSize").map { CGFloat($0) }))
+                }
+                page.extras.texts[boxIndex] = box
+                styled = box
+            }
+            session.save()
+            let updatedPage2 = session.document(doc.id)?.pages[index] ?? page
+            let shown2 = styled ?? updatedPage2.extras.texts[boxIndex]
+            return "نُسّق صندوق النص:\n" + textBoxLine(page: updatedPage2, box: shown2, index: boxIndex)
 
         case "record_lesson":
             guard let rawSegments = args["segments"] as? [Any], !rawSegments.isEmpty else {
@@ -1915,6 +2265,12 @@ enum MCPTools {
                 return text
             }
             if let text = try extraTool2(name: name, args: args, session: session) {
+                return text
+            }
+            if let text = try await extraTool3(name: name, args: args, session: session) {
+                return text
+            }
+            if let text = try await extraTool4(name: name, args: args, session: session) {
                 return text
             }
             throw MCPToolError(message: "أداة غير معروفة: \(name)")

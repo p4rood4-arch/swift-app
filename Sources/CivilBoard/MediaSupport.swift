@@ -413,6 +413,7 @@ struct RecordingLibraryView: View {
         NavigationStack {
             List {
                 Section { recordButton; Toggle("تسجيل صوت المايكروفون", isOn: $recorder.microphoneEnabled).disabled(recorder.isRecording); Button("وضع المايكروفون (إلغاء الضوضاء)") { recorder.showMicrophoneModes() } } footer: { Text("يسجّل الشاشة كاملة. أوقف التسجيل ليُحفظ المقطع هنا.") }
+                LessonVideosSection()
                 Section("التسجيلات") { if recorder.recordings.isEmpty { Text("لا توجد تسجيلات بعد.").foregroundStyle(.secondary) } else { ForEach(recorder.recordings) { recording in recordingRow(recording) } } }
             }
             .navigationTitle("التسجيل").navigationBarTitleDisplayMode(.inline)

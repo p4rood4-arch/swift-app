@@ -23,6 +23,7 @@ struct ContentView: View {
         .overlay(FloatingYouTubeView(isPresented: $showYouTube))
         .onAppear {
             MCPBridge.shared.session = session
+            MCPBridge.shared.library = library
             MCPBridge.shared.openDocumentHandler = { id in openDocument(id) }
             // ربط تلقائي: إن فعّل عمر خادم MCP من قبل يعمل فور فتح التطبيق بنفس الرمز الثابت.
             MCPServerManager.shared.startIfPreviouslyEnabled()
