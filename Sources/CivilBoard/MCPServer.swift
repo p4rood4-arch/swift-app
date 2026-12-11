@@ -89,8 +89,10 @@ final class ClaudeWindowState: ObservableObject {
         let my = Double(8 / max(H, 1))
         let maxW = max(1 - 2 * mx, 0.1)
         let maxH = max(1 - 2 * my, 0.1)
-        let minW = min(0.24, maxW)
-        let minH = min(0.18, maxH)
+        // حد أدنى بالنقاط لا بالكسور: النافذة المصغّرة تبقى مقروءة
+        // مهما صغُرت هندسة العرض (تكبير/تصغير الموقع أو الصفحة).
+        let minW = min(max(0.24, Double(300 / max(W, 1))), maxW)
+        let minH = min(max(0.18, Double(320 / max(H, 1))), maxH)
         let cw = w.isFinite ? min(max(w, minW), maxW) : maxW
         let ch = h.isFinite ? min(max(h, minH), maxH) : min(0.5, maxH)
         let cx = x.isFinite ? min(max(x, mx), max(mx, 1 - mx - cw)) : mx
@@ -183,7 +185,9 @@ final class ClaudeWindowState: ObservableObject {
         isVisible = true
         let mx = Double(8 / max(size.width, 1))
         let my = Double(8 / max(size.height, 1))
-        apply(x: mx, y: max(my, 0.06), w: 0.34, h: 0.32, animated: animated)
+        apply(x: mx, y: max(my, 0.06),
+              w: Double(340 / max(size.width, 1)),
+              h: Double(360 / max(size.height, 1)), animated: animated)
         minimized = true
         persist()
     }
@@ -1124,7 +1128,11 @@ enum MCPTools {
                 "item_id": prop("string", "library item UUID"),
                 "folder_id": prop("string", "folder UUID, empty=root"),
                 "parent_id": prop("string", "parent folder UUID"),
-                "url": prop("string", "image URL"), "base64": prop("string", "image base64")
+                "url": prop("string", "image URL for add_image_from_url"), "base64": prop("string", "small image base64 for insert_image_base64 (ntfy payload limits; prefer URL)"),
+                "id": prop("string", "image UUID for delete_image"),
+                "title": prop("string", "diagram title for add_diagram"),
+                "kind": prop("string", "diagram kind beam/triangle/circle/axes/rectangle"),
+                "labels": prop("string", "diagram labels, comma-separated")
              ])]
         }
         return part1 + part2 + part3 + part4 + part5 + part6 + part7 + part8 + part9 + part10 + part11

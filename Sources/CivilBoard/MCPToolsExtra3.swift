@@ -23,7 +23,8 @@ extension MCPTools {
         "share_document", "share_page_image",
         "list_library", "create_folder", "move_to_folder",
         "trash_item", "restore_item", "empty_trash",
-        "insert_image"
+        "insert_image", "add_image_from_url", "insert_image_base64",
+        "delete_image", "add_diagram"
     ]
 
     static func extraTool3(name: String, args: [String: Any],
@@ -318,7 +319,42 @@ extension MCPTools {
             return "فُرّغت المهملات (\(removed.count) ملف مرتبط)."
 
         // MARK: Insert image from URL / base64
-        case "insert_image":
+        case "delete_image":
+            let i: Int
+            if let idString = stringArg(args, "id"), let uuid = UUID(uuidString: idString),
+               let found = page.extras.images.firstIndex(where: { $0.id == uuid }) {
+                i = found
+            } else {
+                i = intArg(args, "index") ?? -1
+            }
+            guard page.extras.images.indices.contains(i) else {
+                throw MCPToolError(message: "لا صورة برقم \(i)؛ انظر get_page_objects.")
+            }
+            session.deleteImage(page.extras.images[i].id, documentID: doc.id, pageIndex: index)
+            session.save()
+            return "حُذفت الصورة \(i) (قابل للتراجع)."
+
+        case "add_diagram":
+            let title = stringArg(args, "title") ?? stringArg(args, "text") ?? "Diagram"
+            let kind = (stringArg(args, "kind") ?? "beam").lowercased()
+            let labelsRaw = stringArg(args, "labels") ?? ""
+            let labels = labelsRaw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            let image = Self.diagramImage(title: title, kind: kind, labels: labels)
+            let wFrac = doubleArg(args, "width") ?? doubleArg(args, "w") ?? 0.42
+            let width = CGFloat(min(max(wFrac, 0.05), 1)) * page.pageSize.width
+            let height = width * image.size.height / max(image.size.width, 1)
+            let x = CGFloat(doubleArg(args, "x") ?? 0.08) * page.pageSize.width
+            let y = CGFloat(doubleArg(args, "y") ?? 0.55) * page.pageSize.height
+            session.addImage(image, documentID: doc.id, pageIndex: index,
+                             center: CGPoint(x: x + width / 2, y: y + height / 2))
+            if let last = session.document(doc.id)?.pages[index].extras.images.last {
+                session.updateImage(last.id, rect: CGRect(x: x, y: y, width: width, height: height),
+                                    documentID: doc.id, pageIndex: index)
+            }
+            session.save()
+            return "رُسم مخطط \(kind) بعنوان «\(title)» بجانب النص في صفحة \(index + 1)."
+
+        case "insert_image", "add_image_from_url", "insert_image_base64":
             let image: UIImage?
             if let base64 = stringArg(args, "base64"),
                let data = Data(base64Encoded: base64) {
@@ -332,26 +368,82 @@ extension MCPTools {
             guard let image else {
                 throw MCPToolError(message: "تعذّر قراءة الصورة من المصدر المعطى.")
             }
+            // x,y = الزاوية العلوية اليسرى (كسور 0-1، يسار فيزيائي)،
+            // width كسر من عرض الصفحة والارتفاع تلقائي بنسبة الصورة.
+            let exact = name != "insert_image" || doubleArg(args, "width") != nil
             var center: CGPoint?
-            if let x = doubleArg(args, "x"), let y = doubleArg(args, "y") {
+            if let x = doubleArg(args, "x"), let y = doubleArg(args, "y"), !exact {
                 center = CGPoint(x: CGFloat(x) * page.pageSize.width,
                                  y: CGFloat(y) * page.pageSize.height)
             }
             session.addImage(image, documentID: doc.id, pageIndex: index, center: center)
-            if doubleArg(args, "width") != nil || doubleArg(args, "height") != nil {
-                let updated = session.document(doc.id)?.pages[index]
-                if let last = updated?.extras.images.last {
-                    var rect = last.rect
-                    if let w = doubleArg(args, "width") { rect.size.width = CGFloat(w) * page.pageSize.width }
-                    if let h = doubleArg(args, "height") { rect.size.height = CGFloat(h) * page.pageSize.height }
-                    session.updateImage(last.id, rect: rect, documentID: doc.id, pageIndex: index)
+            if exact, let last = session.document(doc.id)?.pages[index].extras.images.last {
+                var rect = last.rect
+                if let w = doubleArg(args, "width") ?? doubleArg(args, "w") {
+                    rect.size.width = CGFloat(min(max(w, 0.02), 1)) * page.pageSize.width
+                    rect.size.height = rect.size.width * image.size.height / max(image.size.width, 1)
                 }
+                if let h = doubleArg(args, "height") ?? doubleArg(args, "h") {
+                    rect.size.height = CGFloat(min(max(h, 0.02), 1)) * page.pageSize.height
+                }
+                if let x = doubleArg(args, "x") { rect.origin.x = CGFloat(x) * page.pageSize.width }
+                if let y = doubleArg(args, "y") { rect.origin.y = CGFloat(y) * page.pageSize.height }
+                rect.origin.x = min(max(rect.origin.x, 0), max(page.pageSize.width - rect.width, 0))
+                rect.origin.y = min(max(rect.origin.y, 0), max(page.pageSize.height - rect.height, 0))
+                session.updateImage(last.id, rect: rect, documentID: doc.id, pageIndex: index)
             }
             session.save()
-            return "أُدرجت الصورة في صفحة \(index + 1) (حرّكها بـ move_image واحذفها بـ delete_object kind=image)."
+            return "أُدرجت الصورة في صفحة \(index + 1) بجانب النص (حرّكها بـ move_image، كبّرها بـ resize_image، احذفها بـ delete_image)."
 
         default:
             return nil
+        }
+    }
+
+    /// مخطط هندسي بسيط مرسوم ومُعنوَن (beam/triangle/circle/axes/rectangle).
+    private static func diagramImage(title: String, kind: String, labels: [String]) -> UIImage {
+        let size = CGSize(width: 900, height: 560)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { ctx in
+            UIColor.white.setFill(); ctx.fill(CGRect(origin: .zero, size: size))
+            let ink = UIColor(red: 0.05, green: 0.25, blue: 0.65, alpha: 1)
+            ink.setStroke(); ink.setFill()
+            let titleAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.boldSystemFont(ofSize: 40), .foregroundColor: ink]
+            (title as NSString).draw(at: CGPoint(x: 40, y: 24), withAttributes: titleAttrs)
+            let path = UIBezierPath(); path.lineWidth = 7; path.lineCapStyle = .round
+            switch kind {
+            case "triangle":
+                path.move(to: CGPoint(x: 150, y: 460)); path.addLine(to: CGPoint(x: 750, y: 460))
+                path.addLine(to: CGPoint(x: 450, y: 150)); path.close()
+            case "circle":
+                path.append(UIBezierPath(ovalIn: CGRect(x: 270, y: 120, width: 360, height: 360)))
+                path.move(to: CGPoint(x: 450, y: 300)); path.addLine(to: CGPoint(x: 630, y: 300))
+            case "axes":
+                path.move(to: CGPoint(x: 140, y: 480)); path.addLine(to: CGPoint(x: 800, y: 480))
+                path.move(to: CGPoint(x: 140, y: 480)); path.addLine(to: CGPoint(x: 140, y: 120))
+                path.move(to: CGPoint(x: 140, y: 480)); path.addCurve(to: CGPoint(x: 780, y: 160),
+                    controlPoint1: CGPoint(x: 420, y: 470), controlPoint2: CGPoint(x: 560, y: 300))
+            case "rectangle", "rect":
+                path.append(UIBezierPath(rect: CGRect(x: 180, y: 160, width: 540, height: 300)))
+            default: // beam with supports and load arrow
+                path.move(to: CGPoint(x: 110, y: 330)); path.addLine(to: CGPoint(x: 790, y: 330))
+                path.move(to: CGPoint(x: 170, y: 330)); path.addLine(to: CGPoint(x: 120, y: 430))
+                path.addLine(to: CGPoint(x: 220, y: 430)); path.close()
+                path.move(to: CGPoint(x: 730, y: 330)); path.addLine(to: CGPoint(x: 680, y: 430))
+                path.addLine(to: CGPoint(x: 780, y: 430)); path.close()
+                path.move(to: CGPoint(x: 450, y: 150)); path.addLine(to: CGPoint(x: 450, y: 315))
+                path.move(to: CGPoint(x: 420, y: 280)); path.addLine(to: CGPoint(x: 450, y: 320))
+                path.addLine(to: CGPoint(x: 480, y: 280))
+            }
+            path.stroke()
+            let labelAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 34), .foregroundColor: UIColor.black]
+            for (i, label) in labels.prefix(4).enumerated() {
+                let points = [CGPoint(x: 120, y: 478), CGPoint(x: 700, y: 478),
+                              CGPoint(x: 465, y: 130), CGPoint(x: 430, y: 478)]
+                (label as NSString).draw(at: points[i], withAttributes: labelAttrs)
+            }
         }
     }
 

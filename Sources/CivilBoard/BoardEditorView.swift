@@ -188,8 +188,10 @@ struct BoardEditorView: View {
                             museWindow.screenSize = CGSize(width: W, height: H)
                             museWindow.toggleMinimize(animated: true)
                         })
-                    .frame(width: W * CGFloat(disp.w), height: H * CGFloat(disp.h))
-                    .position(x: W * CGFloat(disp.x + disp.w / 2), y: H * CGFloat(disp.y + disp.h / 2))
+                    .frame(width: museWindow.minimized ? min(max(W * CGFloat(disp.w), 340), max(W - 16, 200)) : W * CGFloat(disp.w),
+                           height: museWindow.minimized ? min(max(H * CGFloat(disp.h), 360), max(H - 16, 220)) : H * CGFloat(disp.h))
+                    .position(x: min(max(W * CGFloat(disp.x + disp.w / 2), 178), max(W - 178, 178)),
+                              y: min(max(H * CGFloat(disp.y + disp.h / 2), 188), max(H - 188, 188)))
                     .transition(.opacity)
                     .onAppear {
                         museWindow.screenSize = geometry.size
