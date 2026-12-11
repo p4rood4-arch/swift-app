@@ -1,0 +1,563 @@
+import SwiftUI
+import UIKit
+import CoreText
+
+/// الكتابة الحية أمام عمر: قلم يتحرك فعلاً والحروف تتشكّل بالحبر
+/// حرفاً حرفاً (مسارات الحروف الحقيقية من CoreText تُملأ تدريجياً
+/// باتجاه الكتابة)، والنص المطبوع يمشي بإيقاع النطق مع مؤشر كتابة.
+/// لا يظهر أي نص جاهز دفعة واحدة بعد الآن في أدوات كتابة Muse.
+enum LiveWriteMode {
+    case pen
+    case typed
+}
+
+struct LiveGlyph {
+    let path: Path
+    let bbox: CGRect
+    let rtl: Bool
+    let isSpace: Bool
+    let penStart: CGPoint
+    let penEnd: CGPoint
+    var start: Double = 0
+    var duration: Double = 0.15
+}
+
+@MainActor
+final class LiveWriteState: ObservableObject {
+    static let shared = LiveWriteState()
+    @Published private(set) var glyphs: [LiveGlyph] = []
+    @Published private(set) var documentID: UUID?
+    @Published private(set) var pageIndex: Int = -1
+    @Published private(set) var startedAt = Date()
+    @Published private(set) var totalDuration: Double = 0
+    @Published private(set) var mode: LiveWriteMode = .pen
+    @Published private(set) var colorHex: String = "#1A3FA0"
+    @Published private(set) var fontSize: CGFloat = 15
+    private var sessionID = UUID()
+    private init() {}
+
+    var isWriting: Bool { !glyphs.isEmpty }
+
+    func begin(glyphs: [LiveGlyph], documentID: UUID, pageIndex: Int,
+               mode: LiveWriteMode, colorHex: String, fontSize: CGFloat,
+               totalDuration: Double) {
+        sessionID = UUID()
+        self.glyphs = glyphs
+        self.documentID = documentID
+        self.pageIndex = pageIndex
+        self.mode = mode
+        self.colorHex = colorHex
+        self.fontSize = fontSize
+        self.totalDuration = totalDuration
+        startedAt = Date()
+    }
+
+    /// رفع القلم: تبقى الحروف لحظة ثم تختفي الطبقة لأن النص الحقيقي ظهر تحتها.
+    func endSoon() {
+        let id = sessionID
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 380_000_000)
+            if self.sessionID == id { self.clear() }
+        }
+    }
+
+    func clear() {
+        sessionID = UUID()
+        glyphs = []
+        documentID = nil
+        pageIndex = -1
+    }
+}
+
+// MARK: - نافذة Muse الذكية: تبتعد عن موضع الشرح وتعود وحدها
+
+@MainActor
+private enum WindowAutoState {
+    static var token = UUID()
+    static var returnFrame: (x: Double, y: Double, w: Double, h: Double)?
+    static var movedFrame: (x: Double, y: Double, w: Double, h: Double)?
+}
+
+extension ClaudeWindowState {
+    /// هل تبتعد النافذة تلقائياً عن موضع الكتابة/الإشارة؟ (افتراضياً نعم)
+    var autoAvoidEnabled: Bool {
+        get {
+            let d = UserDefaults.standard
+            return d.object(forKey: "CivilBoard.Claude.AutoAvoid") as? Bool ?? true
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "CivilBoard.Claude.AutoAvoid") }
+    }
+
+    /// عمر يتفرج فقط: إن غطّت النافذة موضع التركيز (كسور من الصفحة)
+    /// تنزلق بنعومة للجهة المقابلة مصغّرة قليلاً، ثم تعود لمكانها بعد
+    /// انتهاء الكتابة/الشرح إن لم يحرّكها عمر بيده في الأثناء.
+    func avoidFocus(fractionX fx: Double, fractionY fy: Double, seconds: Double) {
+        guard autoAvoidEnabled, isVisible else { return }
+        let focusTop = fy - 0.07
+        let focusBottom = fy + 0.07
+        let overlapsY = y < focusBottom && y + h > focusTop
+        let overlapsX = x < fx + 0.18 && x + w > fx - 0.18
+        guard overlapsY, overlapsX else { return }
+        let token = UUID()
+        WindowAutoState.token = token
+        if WindowAutoState.returnFrame == nil {
+            WindowAutoState.returnFrame = (x, y, w, h)
+        }
+        let newH = min(h, 0.44)
+        let newW = min(w, 0.62)
+        let newY = fy < 0.5 ? max(0.012, 1 - newH - 0.015) : 0.015
+        let newX = fx < 0.5 ? max(0.01, 1 - newW - 0.01) : 0.01
+        WindowAutoState.movedFrame = (newX, newY, newW, newH)
+        apply(x: newX, y: newY, w: newW, h: newH, animated: true)
+        let wait = max(seconds, 1) + 1.4
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            guard WindowAutoState.token == token,
+                  let back = WindowAutoState.returnFrame,
+                  let moved = WindowAutoState.movedFrame else { return }
+            WindowAutoState.returnFrame = nil
+            WindowAutoState.movedFrame = nil
+            // إن حرّكها عمر بيده لا نزاحمه؛ نعود فقط إن بقيت حيث وضعناها.
+            let stillThere = abs(self.x - moved.x) < 0.03
+                && abs(self.y - moved.y) < 0.03
+                && abs(self.w - moved.w) < 0.03
+                && abs(self.h - moved.h) < 0.03
+            if stillThere, self.isVisible, !self.minimized {
+                self.apply(x: back.x, y: back.y, w: back.w, h: back.h, animated: true)
+            }
+        }
+    }
+}
+
+// MARK: - محرك الكتابة الحية
+
+extension MCPTools {
+
+    static let extraToolNames8: [String] = ["live_write", "set_window_auto"]
+
+    /// يبني حروف النص بمساراتها الحقيقية في إحداثيات الصفحة،
+    /// بترتيب الكتابة الفعلي (العربية من اليمين) وبنفس خط الصندوق ومحاذاته.
+    static func buildLiveGlyphs(text: String, box: BoardText,
+                                lineSpacing: CGFloat) -> [LiveGlyph] {
+        let color = UIColor.black
+        let attributed = TextFlow.attributed(text, font: box.font,
+                                             spacing: lineSpacing,
+                                             color: color, arabic: box.isArabic)
+        let framesetter = CTFramesetterCreateWithAttributedString(attributed)
+        let frameHeight: CGFloat = 4000
+        let pathRect = CGRect(x: 0, y: 0, width: max(box.rect.width, 40),
+                              height: frameHeight)
+        let framePath = CGPath(rect: pathRect, transform: nil)
+        let frame = CTFramesetterCreateFrame(
+            framesetter, CFRange(location: 0, length: 0), framePath, nil)
+        let drawRect = box.rect.offsetBy(
+            dx: 0, dy: TextFlow.baselineShift(font: box.font, spacing: lineSpacing))
+        let cfLines = CTFrameGetLines(frame)
+        let lineCount = CFArrayGetCount(cfLines)
+        guard lineCount > 0 else { return [] }
+        var origins = [CGPoint](repeating: .zero, count: lineCount)
+        CTFrameGetLineOrigins(frame, CFRange(location: 0, length: lineCount), &origins)
+        var glyphs: [LiveGlyph] = []
+        for lineIndex in 0..<lineCount {
+            let line = unsafeBitCast(CFArrayGetValueAtIndex(cfLines, lineIndex),
+                                     to: CTLine.self)
+            let origin = origins[lineIndex]
+            let baselineY = drawRect.minY + (frameHeight - origin.y)
+            let cfRuns = CTLineGetGlyphRuns(line)
+            let runCount = CFArrayGetCount(cfRuns)
+            for runIndex in 0..<runCount {
+                let run = unsafeBitCast(CFArrayGetValueAtIndex(cfRuns, runIndex),
+                                        to: CTRun.self)
+                appendRunGlyphs(run: run, origin: origin, baselineY: baselineY,
+                                drawRect: drawRect, box: box, into: &glyphs)
+            }
+        }
+        return glyphs
+    }
+
+    private static func appendRunGlyphs(run: CTRun, origin: CGPoint,
+                                        baselineY: CGFloat, drawRect: CGRect,
+                                        box: BoardText, into glyphs: inout [LiveGlyph]) {
+        let count = CTRunGetGlyphCount(run)
+        guard count > 0 else { return }
+        var runGlyphs = [CGGlyph](repeating: 0, count: count)
+        var positions = [CGPoint](repeating: .zero, count: count)
+        var advances = [CGSize](repeating: .zero, count: count)
+        let full = CFRange(location: 0, length: count)
+        CTRunGetGlyphs(run, full, &runGlyphs)
+        CTRunGetPositions(run, full, &positions)
+        CTRunGetAdvances(run, full, &advances)
+        let attrs = CTRunGetAttributes(run) as NSDictionary
+        let runFont: CTFont
+        if let value = attrs[kCTFontAttributeName as String] {
+            runFont = value as! CTFont
+        } else {
+            runFont = CTFontCreateWithName(box.font.fontName as CFString,
+                                           box.font.pointSize, nil)
+        }
+        let rtl = CTRunGetStatus(run).contains(.rightToLeft)
+        let order: [Int] = rtl ? Array((0..<count).reversed()) : Array(0..<count)
+        let midY = baselineY - box.fontSize * 0.35
+        for i in order {
+            let baseX = drawRect.minX + origin.x + positions[i].x
+            let advance = max(advances[i].width, 2)
+            var transform = CGAffineTransform(a: 1, b: 0, c: 0, d: -1,
+                                              tx: baseX, ty: baselineY)
+            let cgPath = CTFontCreatePathForGlyph(runFont, runGlyphs[i], nil)
+            let moved = cgPath?.copy(using: &transform)
+            let isSpace = moved == nil || moved!.isEmpty
+            let bbox: CGRect
+            if let moved, !moved.isEmpty {
+                bbox = moved.boundingBoxOfPath
+            } else {
+                bbox = CGRect(x: baseX, y: midY - box.fontSize * 0.3,
+                              width: advance, height: box.fontSize * 0.6)
+            }
+            let startX = rtl ? bbox.maxX : bbox.minX
+            let endX = rtl ? baseX : baseX + advance
+            glyphs.append(LiveGlyph(
+                path: moved.map { Path($0) } ?? Path(),
+                bbox: bbox, rtl: rtl, isSpace: isSpace,
+                penStart: CGPoint(x: startX, y: bbox.midY),
+                penEnd: CGPoint(x: endX, y: midY)))
+        }
+    }
+
+    /// توقيت طبيعي: القلم يمشي بسرعة يد حقيقية، والمطبوع بإيقاع النطق
+    /// (وقفة عند المسافة وعند علامات الترقيم). seconds يفرض المدة الكلية.
+    static func timeLiveGlyphs(_ glyphs: inout [LiveGlyph], mode: LiveWriteMode,
+                               seconds: Double?, pace: Double) -> Double {
+        let speed = max(pace, 0.2)
+        var total = 0.0
+        for i in glyphs.indices {
+            let g = glyphs[i]
+            let duration: Double
+            if g.isSpace {
+                duration = (mode == .pen ? 0.07 : 0.16) / speed
+            } else if mode == .pen {
+                let travel = Double(g.bbox.width * 2.4 + g.bbox.height * 1.5)
+                duration = min(max(travel, 16), 110) / 250 / speed
+            } else {
+                duration = 0.085 / speed
+            }
+            glyphs[i].duration = duration
+            glyphs[i].start = total
+            total += duration + (mode == .pen && !g.isSpace ? 0.028 / speed : 0)
+        }
+        let target: Double?
+        if let seconds, seconds > 0.3 {
+            target = seconds
+        } else if total > 26 {
+            target = 26
+        } else {
+            target = nil
+        }
+        if let target, total > 0 {
+            let scale = target / total
+            for i in glyphs.indices {
+                glyphs[i].start *= scale
+                glyphs[i].duration *= scale
+            }
+            total = target
+        }
+        return total
+    }
+
+    /// يكتب صندوقاً أُضيف فارغاً أمام عمر حرفاً حرفاً ثم يثبّت النص الحقيقي.
+    /// النافذة تبتعد عن موضع الكتابة وحدها وتعود بعدها.
+    static func liveWriteBox(session: EditorSession, documentID: UUID,
+                             pageIndex: Int, box: BoardText, fullText: String,
+                             mode: LiveWriteMode, seconds: Double?,
+                             pace: Double, lineSpacing: CGFloat,
+                             pageSize: BoardPageSize) async {
+        var glyphs = buildLiveGlyphs(text: fullText, box: box,
+                                     lineSpacing: lineSpacing)
+        let colorHex = box.styleRuns.compactMap(\.colorHex).first
+            ?? (mode == .pen ? "#1A3FA0" : "#111111")
+        if glyphs.isEmpty {
+            await prefixReveal(session: session, documentID: documentID,
+                               pageIndex: pageIndex, boxID: box.id,
+                               fullText: fullText, seconds: seconds)
+            return
+        }
+        let total = timeLiveGlyphs(&glyphs, mode: mode,
+                                   seconds: seconds, pace: pace)
+        ClaudeWindowState.shared.avoidFocus(
+            fractionX: Double(box.rect.midX / max(pageSize.width, 1)),
+            fractionY: Double(box.rect.midY / max(pageSize.height, 1)),
+            seconds: total)
+        LiveWriteState.shared.begin(
+            glyphs: glyphs, documentID: documentID, pageIndex: pageIndex,
+            mode: mode, colorHex: colorHex, fontSize: box.fontSize,
+            totalDuration: total)
+        try? await Task.sleep(nanoseconds: UInt64((total + 0.3) * 1_000_000_000))
+        setBoxText(session: session, documentID: documentID,
+                   pageIndex: pageIndex, boxID: box.id, text: fullText)
+        session.save()
+        LiveWriteState.shared.endSoon()
+    }
+
+    static func setBoxText(session: EditorSession, documentID: UUID,
+                           pageIndex: Int, boxID: UUID, text: String) {
+        guard let di = session.documents.firstIndex(where: { $0.id == documentID }),
+              session.documents[di].pages.indices.contains(pageIndex),
+              let bi = session.documents[di].pages[pageIndex].extras.texts
+                  .firstIndex(where: { $0.id == boxID }) else { return }
+        session.documents[di].pages[pageIndex].extras.texts[bi].text = text
+    }
+
+    /// احتياط إن تعذّر بناء مسارات الحروف: إظهار تدريجي بإيقاع النطق.
+    private static func prefixReveal(session: EditorSession, documentID: UUID,
+                                     pageIndex: Int, boxID: UUID,
+                                     fullText: String, seconds: Double?) async {
+        let chars = Array(fullText)
+        guard chars.count > 1 else {
+            setBoxText(session: session, documentID: documentID,
+                       pageIndex: pageIndex, boxID: boxID, text: fullText)
+            session.save()
+            return
+        }
+        let total = seconds ?? min(max(Double(chars.count) * 0.085, 0.8), 26)
+        let steps = min(chars.count, 160)
+        let started = Date()
+        for step in 1...steps {
+            let count = max(1, chars.count * step / steps)
+            setBoxText(session: session, documentID: documentID,
+                       pageIndex: pageIndex, boxID: boxID,
+                       text: String(chars.prefix(count)))
+            let deadline = started.addingTimeInterval(total * Double(step) / Double(steps))
+            let wait = deadline.timeIntervalSinceNow
+            if wait > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            }
+        }
+        setBoxText(session: session, documentID: documentID,
+                   pageIndex: pageIndex, boxID: boxID, text: fullText)
+        session.save()
+    }
+
+    // MARK: - أدوات جديدة
+
+    static func extraTool8(name: String, args: [String: Any],
+                           session: EditorSession) async throws -> String? {
+        guard extraToolNames8.contains(name) else { return nil }
+        if name == "set_window_auto" {
+            let enabled = boolArg(args, "enabled") ?? true
+            ClaudeWindowState.shared.autoAvoidEnabled = enabled
+            return enabled
+                ? "نافذة Muse صارت ذكية: تبتعد وحدها عن موضع الكتابة والشرح وتعود لمكانها، وعمر يتفرج فقط."
+                : "أُوقف ابتعاد النافذة التلقائي؛ تبقى حيث تضعها أو يضعها عمر."
+        }
+        // live_write: كتابة حية بقلم أو مطبوع في أي موضع
+        guard let text = stringArg(args, "text"), !text.isEmpty else {
+            throw MCPToolError(message: "الوسيط text مطلوب.")
+        }
+        let doc = try currentDocument(session)
+        let index = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
+        let page = doc.pages[index]
+        let mode: LiveWriteMode = (stringArg(args, "mode") ?? "pen").lowercased() == "typed"
+            ? .typed : .pen
+        let fontSize = CGFloat(doubleArg(args, "fontSize")
+            ?? Double(mode == .pen ? 15 : PageMetrics.fontSize))
+        let writable = page.writableRect
+        let spacing = rulingSpacing(page: page)
+        let rawY: CGFloat
+        if let lineIndex = intArg(args, "line_index") {
+            rawY = writable.minY + CGFloat(max(lineIndex, 0)) * spacing
+        } else if let yFrac = doubleArg(args, "y") {
+            rawY = CGFloat(min(max(yFrac, 0), 1)) * page.pageSize.height
+        } else {
+            rawY = writable.minY
+        }
+        let y = snappedLineY(page: page, y: rawY)
+        let x: CGFloat
+        let width: CGFloat
+        if let xFrac = doubleArg(args, "x") {
+            x = CGFloat(min(max(xFrac, 0), 1)) * page.pageSize.width
+            width = max(min(writable.maxX - x, writable.width), 80)
+        } else {
+            x = writable.minX
+            width = writable.width
+        }
+        let lines = max(text.components(separatedBy: "\n").count, 1)
+        let height = min(spacing * CGFloat(lines) + spacing,
+                         max(writable.maxY - y, spacing))
+        let arabic = isArabicText(text)
+        var box = BoardText(text: "", rect: CGRect(x: x, y: y, width: width,
+                                                   height: height),
+                            languageCode: arabic ? "ar" : "en",
+                            fontSize: fontSize)
+        if mode == .pen {
+            box.fontName = handwritingFontName(arabic: arabic, size: fontSize)
+        }
+        let colorHex = stringArg(args, "colorHex")
+            ?? (mode == .pen ? "#1A3FA0" : nil)
+        if let colorHex {
+            box.styleRuns.append(TextStyleRun(
+                location: 0, length: (text as NSString).length,
+                colorHex: colorHex, fontName: box.fontName, fontSize: fontSize))
+        }
+        session.performPageEdit(documentID: doc.id, pageIndex: index,
+                                actionName: mode == .pen ? "قلم حي Muse" : "كتابة حية Muse") { p in
+            p.extras.texts.append(box)
+        }
+        session.save()
+        if boolArg(args, "animate") ?? true {
+            await liveWriteBox(session: session, documentID: doc.id,
+                               pageIndex: index, box: box, fullText: text,
+                               mode: mode, seconds: doubleArg(args, "seconds"),
+                               pace: doubleArg(args, "pace") ?? 1,
+                               lineSpacing: page.lineSpacing,
+                               pageSize: page.pageSize)
+        } else {
+            setBoxText(session: session, documentID: doc.id, pageIndex: index,
+                       boxID: box.id, text: text)
+            session.save()
+        }
+        return "كُتب \(mode == .pen ? "بالقلم حياً حرفاً حرفاً" : "مطبوعاً بإيقاع النطق") "
+            + "أمام عمر في صفحة \(index + 1)، والنافذة ابتعدت عن موضع الكتابة وعادت. قابل للتراجع بـ undo."
+    }
+}
+
+// MARK: - طبقة عرض الكتابة الحية (داخل إحداثيات الصفحة)
+
+struct LiveWriteOverlay: View {
+    @ObservedObject private var state = LiveWriteState.shared
+    let documentID: UUID
+    let pageIndex: Int
+    let pageSize: BoardPageSize
+
+    private var isVisible: Bool {
+        state.documentID == documentID && state.pageIndex == pageIndex
+            && !state.glyphs.isEmpty
+    }
+
+    var body: some View {
+        Group {
+            if isVisible {
+                TimelineView(.animation) { timeline in
+                    content(elapsed: timeline.date.timeIntervalSince(state.startedAt))
+                }
+                .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private var inkColor: Color {
+        Color(uiColor: UIColor(hex: state.colorHex) ?? .systemBlue)
+    }
+
+    private func content(elapsed: Double) -> some View {
+        ZStack {
+            Canvas { context, _ in
+                drawGlyphs(context: &context, elapsed: elapsed)
+            }
+            .frame(width: pageSize.width, height: pageSize.height)
+            penOrCaret(elapsed: elapsed)
+        }
+        .frame(width: pageSize.width, height: pageSize.height)
+    }
+
+    private func drawGlyphs(context: inout GraphicsContext, elapsed: Double) {
+        let color = inkColor
+        for glyph in state.glyphs {
+            if glyph.isSpace { continue }
+            if elapsed >= glyph.start + glyph.duration {
+                // حبر رطب يلمع لحظة ثم يجف بلون النص النهائي
+                let wet = elapsed < glyph.start + glyph.duration + 0.45
+                context.fill(glyph.path,
+                             with: .color(wet ? color.opacity(0.82) : color))
+            } else if elapsed > glyph.start {
+                let fraction = CGFloat((elapsed - glyph.start)
+                    / max(glyph.duration, 0.001))
+                if state.mode == .pen {
+                    // الحرف يتشكّل بالحبر باتجاه الكتابة تحت سن القلم
+                    var clipped = context
+                    let w = glyph.bbox.width * fraction
+                    let clipRect = glyph.rtl
+                        ? CGRect(x: glyph.bbox.maxX - w, y: glyph.bbox.minY - 2,
+                                 width: w, height: glyph.bbox.height + 4)
+                        : CGRect(x: glyph.bbox.minX, y: glyph.bbox.minY - 2,
+                                 width: w, height: glyph.bbox.height + 4)
+                    clipped.clip(to: Path(clipRect))
+                    clipped.fill(glyph.path, with: .color(color))
+                    context.stroke(glyph.path.trimmedPath(from: 0, to: fraction),
+                                   with: .color(color.opacity(0.5)),
+                                   lineWidth: 1.1)
+                } else {
+                    context.fill(glyph.path,
+                                 with: .color(color.opacity(Double(fraction))))
+                }
+            }
+        }
+    }
+
+    /// موضع سن القلم الآن: على حافة الحبر داخل الحرف الحالي،
+    /// وينزلق بين الحروف كيد حقيقية ترفع القلم قليلاً.
+    private func penTip(elapsed: Double) -> CGPoint? {
+        let glyphs = state.glyphs
+        guard let first = glyphs.first else { return nil }
+        if elapsed <= 0 { return first.penStart }
+        for i in glyphs.indices {
+            let g = glyphs[i]
+            if elapsed < g.start {
+                let prev = glyphs[i - 1]
+                let gap = max(g.start - (prev.start + prev.duration), 0.001)
+                let t = CGFloat(min(max((elapsed - prev.start - prev.duration) / gap, 0), 1))
+                let eased = t * t * (3 - 2 * t)
+                let lift = sin(Double(t) * .pi) * 5
+                return CGPoint(
+                    x: prev.penEnd.x + (g.penStart.x - prev.penEnd.x) * eased,
+                    y: prev.penEnd.y + (g.penStart.y - prev.penEnd.y) * eased
+                        - CGFloat(lift))
+            }
+            if elapsed <= g.start + g.duration {
+                let fraction = CGFloat((elapsed - g.start) / max(g.duration, 0.001))
+                if g.isSpace {
+                    return CGPoint(
+                        x: g.penStart.x + (g.penEnd.x - g.penStart.x) * fraction,
+                        y: g.penEnd.y - sin(Double(fraction) * .pi) * 4)
+                }
+                let edgeX = g.rtl
+                    ? g.bbox.maxX - g.bbox.width * fraction
+                    : g.bbox.minX + g.bbox.width * fraction
+                let bob = sin(Double(fraction) * .pi * 2) * Double(g.bbox.height) * 0.16
+                return CGPoint(x: edgeX, y: g.bbox.midY + CGFloat(bob))
+            }
+        }
+        return glyphs.last?.penEnd
+    }
+
+    @ViewBuilder
+    private func penOrCaret(elapsed: Double) -> some View {
+        if let tip = penTip(elapsed: elapsed) {
+            if state.mode == .pen {
+                ZStack {
+                    Circle()
+                        .fill(inkColor.opacity(0.25))
+                        .frame(width: 16, height: 16)
+                        .blur(radius: 4)
+                    Circle()
+                        .fill(inkColor)
+                        .frame(width: 4.5, height: 4.5)
+                    Image(systemName: "pencil")
+                        .font(.system(size: 34, weight: .semibold))
+                        .foregroundStyle(
+                            LinearGradient(colors: [.indigo, .blue, .cyan],
+                                           startPoint: .topLeading,
+                                           endPoint: .bottomTrailing))
+                        .shadow(color: .black.opacity(0.3), radius: 3, x: 2, y: 3)
+                        .rotationEffect(.degrees(8))
+                        .offset(x: 15, y: -15)
+                }
+                .position(x: tip.x, y: tip.y)
+            } else {
+                let blink = (elapsed.truncatingRemainder(dividingBy: 1.0)) < 0.62
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(inkColor.opacity(blink ? 0.95 : 0.25))
+                    .frame(width: 2.6, height: state.fontSize * 1.25)
+                    .position(x: tip.x, y: tip.y)
+            }
+        }
+    }
+}

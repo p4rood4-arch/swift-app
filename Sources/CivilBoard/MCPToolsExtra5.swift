@@ -145,15 +145,19 @@ extension MCPTools {
                 throw MCPToolError(message: "الوسيط text مطلوب.")
             }
             let handwriting = name == "pen_write"
+            let animate = boolArg(args, "animate") ?? true
             let fontSize = CGFloat(doubleArg(args, "fontSize")
                 ?? Double(handwriting ? 15 : PageMetrics.fontSize))
-            let box = linedBox(page: page, text: text,
+            var box = linedBox(page: page, text: text,
                                lineIndex: intArg(args, "line_index"),
                                yFraction: doubleArg(args, "y"),
                                fontSize: fontSize,
                                colorHex: stringArg(args, "colorHex")
                                    ?? (handwriting ? "#1A3FA0" : nil),
                                handwriting: handwriting)
+            // الكتابة حية دائماً: الصندوق يبدأ فارغاً والقلم/المؤشر
+            // يرسم الحروف أمام عمر، ثم يثبت النص الحقيقي.
+            if animate { box.text = "" }
             var boxIndex = page.extras.texts.count
             session.performPageEdit(documentID: doc.id, pageIndex: index,
                                     actionName: handwriting ? "قلم Muse" : "كتابة مسطرة Muse") { p in
@@ -161,9 +165,14 @@ extension MCPTools {
                 boxIndex = p.extras.texts.count - 1
             }
             session.save()
-            if handwriting, boolArg(args, "animate") ?? true {
-                await animateReveal(session: session, documentID: doc.id,
-                                    pageIndex: index, boxID: box.id, fullText: text)
+            if animate {
+                await liveWriteBox(session: session, documentID: doc.id,
+                                   pageIndex: index, box: box, fullText: text,
+                                   mode: handwriting ? .pen : .typed,
+                                   seconds: doubleArg(args, "seconds"),
+                                   pace: doubleArg(args, "pace") ?? 1,
+                                   lineSpacing: page.lineSpacing,
+                                   pageSize: page.pageSize)
             }
             let lineNo = Int(((box.rect.minY - page.writableRect.minY)
                 / rulingSpacing(page: page)).rounded())
@@ -178,33 +187,6 @@ extension MCPTools {
         default:
             return nil
         }
-    }
-
-    /// إظهار حرفاً حرفاً كأن القلم يكتب الآن (دون إغراق التراجع).
-    private static func animateReveal(session: EditorSession, documentID: UUID,
-                                      pageIndex: Int, boxID: UUID,
-                                      fullText: String) async {
-        let chars = Array(fullText)
-        guard chars.count > 1 else { return }
-        let steps = min(chars.count, 90)
-        for step in 1...steps {
-            let count = max(1, chars.count * step / steps)
-            let prefix = String(chars.prefix(count))
-            if let di = session.documents.firstIndex(where: { $0.id == documentID }),
-               session.documents[di].pages.indices.contains(pageIndex),
-               let bi = session.documents[di].pages[pageIndex].extras.texts
-                   .firstIndex(where: { $0.id == boxID }) {
-                session.documents[di].pages[pageIndex].extras.texts[bi].text = prefix
-            }
-            try? await Task.sleep(nanoseconds: 28_000_000)
-        }
-        if let di = session.documents.firstIndex(where: { $0.id == documentID }),
-           session.documents[di].pages.indices.contains(pageIndex),
-           let bi = session.documents[di].pages[pageIndex].extras.texts
-               .firstIndex(where: { $0.id == boxID }) {
-            session.documents[di].pages[pageIndex].extras.texts[bi].text = fullText
-        }
-        session.save()
     }
 
     /// ترجمة/شرح صغير تحت كل سطر في الفراغ تحته مباشرة.
@@ -264,12 +246,32 @@ extension MCPTools {
         guard !boxes.isEmpty else {
             throw MCPToolError(message: "لا نصوص صالحة في lines.")
         }
+        let animate = boolArg(args, "animate") ?? true
+        let fullTexts = boxes.map(\.text)
+        if animate {
+            for i in boxes.indices { boxes[i].text = "" }
+        }
         session.performPageEdit(documentID: doc.id, pageIndex: index,
                                 actionName: "ترجمة تحت السطر Muse") { p in
             p.extras.texts.append(contentsOf: boxes)
         }
         session.save()
-        return "أضفت \(boxes.count) ترجمة/شرحاً صغيراً (خط \(Int(fontSize))) تحت سطورها "
+        if animate {
+            // كل ترجمة تُكتب حية أمام عمر واحدة تلو الأخرى بإيقاع النطق.
+            let perBox = doubleArg(args, "seconds").map {
+                max($0 / Double(boxes.count), 0.5)
+            }
+            for i in boxes.indices {
+                await liveWriteBox(session: session, documentID: doc.id,
+                                   pageIndex: index, box: boxes[i],
+                                   fullText: fullTexts[i], mode: .typed,
+                                   seconds: perBox,
+                                   pace: doubleArg(args, "pace") ?? 1.4,
+                                   lineSpacing: page.lineSpacing,
+                                   pageSize: page.pageSize)
+            }
+        }
+        return "كتبت \(boxes.count) ترجمة/شرحاً صغيراً حياً أمام عمر (خط \(Int(fontSize))) تحت سطورها "
             + "في صفحة \(index + 1) دون تداخل مع النص الأصلي. قابل للتراجع بـ undo."
     }
 
@@ -304,7 +306,7 @@ extension MCPTools {
             + "مكتبة مقاطع الشرح والصوت (list_lesson_videos/merge/trim/share، voice_note/list_audio_clips).")
         lines.append("الكتابة والشرح: OCR كامل (ocr_current_page/ocr_document)، مؤشر يمشي سطراً سطراً "
             + "(point_at_text/point_sequence/highlight/underline/circle)، كتابة بلا تداخل (insert_text)، "
-            + "داخل السطور (write_lined/get_line_grid/set_paper_style)، قلم جميل متحرك (pen_write)، "
+            + "داخل السطور (write_lined/get_line_grid/set_paper_style)، قلم حي يرسم الحروف بالحبر أمام عمر (pen_write/live_write mode=pen)، مطبوع بإيقاع النطق (insert_text/write_lined/live_write mode=typed، seconds للمزامنة مع الصوت)، نافذة ذكية تبتعد عن موضع الشرح وتعود (set_window_auto)، "
             + "ترجمة تحت السطر (add_translation_under_line/annotate_lines)، جداول وأشكال وصور ومخططات، "
             + "تسجيل درس فيديو (record_lesson) وصوت بجانب السطر، تصدير PDF/صورة ومشاركة.")
         lines.append("execute_action {action, params}: باب واحد لأي طلب مفاجئ — أي أداة بالاسم، "

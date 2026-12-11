@@ -57,7 +57,22 @@ final class WordPointerState: ObservableObject {
     }
 
     func play(segments: [WordPointerSegment], documentID: UUID, pageIndex: Int,
-              startDelay: Double = 0) {
+              startDelay: Double = 0, pageSize: BoardPageSize? = nil) {
+        // النافذة تبتعد عن سطر الشرح وحدها وتعود بعده؛ عمر يتفرج فقط.
+        if let pageSize, let first = segments.first {
+            let rect: CGRect?
+            switch first {
+            case .words(let items, _, _): rect = items.first?.rect
+            case .line(let rects, _, _, _): rect = rects.first
+            }
+            if let rect {
+                let total = segments.reduce(0) { $0 + $1.seconds }
+                ClaudeWindowState.shared.avoidFocus(
+                    fractionX: Double(rect.midX / max(pageSize.width, 1)),
+                    fractionY: Double(rect.midY / max(pageSize.height, 1)),
+                    seconds: total + startDelay)
+            }
+        }
         task?.cancel()
         ClaudePointerState.shared.clear()
         self.documentID = documentID
@@ -516,7 +531,8 @@ extension MCPTools {
         let delay = max(doubleArg(args, "start_delay_ms") ?? 400, 0) / 1000
         WordPointerState.shared.play(
             segments: [.words(items: items, label: label, rtl: isArabicText(found.line.text))],
-            documentID: found.doc.id, pageIndex: found.index, startDelay: delay)
+            documentID: found.doc.id, pageIndex: found.index, startDelay: delay,
+            pageSize: found.pageSize)
         let totalSeconds = items.reduce(0) { $0 + $1.dwell }
         return "المؤشر يمشي كلمة-كلمة على: «\(found.line.text)» في صفحة \(found.index + 1) "
             + "(\(items.count) كلمة، ~\(String(format: "%.1f", totalSeconds)) ثانية، "
@@ -538,6 +554,7 @@ extension MCPTools {
         var failures: [String] = []
         var docID: UUID?
         var pageIndex = 0
+        var seqPageSize: BoardPageSize?
         for raw in rawInput.prefix(30) {
             guard let stepArgs = raw as? [String: Any] else { continue }
             do {
@@ -561,6 +578,7 @@ extension MCPTools {
                     summaries.append("«\(found.line.text)» (\(items.count) كلمة)")
                     docID = found.doc.id
                     pageIndex = found.index
+                    seqPageSize = found.pageSize
                 } else {
                     let found = try await matchedTextRects(session: session, args: findArgs)
                     let seconds = min(max(doubleArg(stepArgs, "seconds")
@@ -572,6 +590,7 @@ extension MCPTools {
                     summaries.append("«\(found.matchedText)»")
                     docID = found.doc.id
                     pageIndex = found.index
+                    seqPageSize = found.doc.pages[found.index].pageSize
                 }
             } catch let error as MCPToolError {
                 failures.append(error.message.components(separatedBy: "\n").first ?? error.message)
@@ -581,7 +600,8 @@ extension MCPTools {
             throw MCPToolError(message: "لم تنجح أي خطوة. " + failures.joined(separator: " | "))
         }
         WordPointerState.shared.play(segments: segments, documentID: docID,
-                                     pageIndex: pageIndex, startDelay: startDelay)
+                                     pageIndex: pageIndex, startDelay: startDelay,
+                                     pageSize: seqPageSize)
         let total = segments.reduce(0) { $0 + $1.seconds }
         var out = "بدأ تتابع الشرح كلمة-كلمة: \(segments.count) خطوة، المدة الكلية ~\(Int(total.rounded())) ثانية. الخطوات: "
             + summaries.joined(separator: " ← ")

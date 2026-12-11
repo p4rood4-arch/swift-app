@@ -267,7 +267,15 @@ final class ClaudePointerState: ObservableObject {
     }
 
     func show(rects: [CGRect], label: String?, documentID: UUID, pageIndex: Int,
-              persistent: Bool, seconds: Double, rightToLeft: Bool = true) {
+              persistent: Bool, seconds: Double, rightToLeft: Bool = true,
+              pageSize: BoardPageSize? = nil) {
+        // النافذة تبتعد وحدها إن غطّت السطر المشروح ثم تعود.
+        if let pageSize, let first = rects.first, !persistent {
+            ClaudeWindowState.shared.avoidFocus(
+                fractionX: Double(first.midX / max(pageSize.width, 1)),
+                fractionY: Double(first.midY / max(pageSize.height, 1)),
+                seconds: seconds)
+        }
         let id = UUID()
         showID = id
         glideFrom = lastPoint
@@ -291,7 +299,13 @@ final class ClaudePointerState: ObservableObject {
 
     /// ينزلق بالمؤشر إلى نقطة حرّة في الصفحة (move_pointer).
     func move(to point: CGPoint, label: String?, documentID: UUID, pageIndex: Int,
-              persistent: Bool, seconds: Double) {
+              persistent: Bool, seconds: Double, pageSize: BoardPageSize? = nil) {
+        if let pageSize, !persistent {
+            ClaudeWindowState.shared.avoidFocus(
+                fractionX: Double(point.x / max(pageSize.width, 1)),
+                fractionY: Double(point.y / max(pageSize.height, 1)),
+                seconds: seconds)
+        }
         let id = UUID()
         showID = id
         glideFrom = lastPoint
@@ -838,7 +852,7 @@ enum MCPTools {
         ]
         let part2: [[String: Any]] = [
             ["name": "insert_text",
-             "description": "Write formatted text as its OWN positioned text box on the current page, never stacked over printed lines. Optional x,y,width,height are fractions 0-1 of the page (x=0 physical left, y=0 top) for exact placement anywhere; without x/y it auto-places in the first empty area (below existing content / bottom margin) detected via OCR line boxes + existing objects. Optional colorHex (#RRGGBB), fontSize, bold, italic, underline. Returns the new box id/index/position for move_text_box/delete_text_box/set_text_box_style.",
+             "description": "Write formatted text LIVE in front of Omar as its OWN positioned text box, never stacked over printed lines: characters form progressively at speaking pace with a caret (mode=pen for moving pen handwriting), never appearing ready-made. Optional seconds stretches typing to your speech, pace multiplies speed, animate=false for instant. Optional x,y,width,height fractions 0-1 (x=0 physical left); without x/y auto-places in first empty area via OCR. Window auto-moves aside while writing and returns. Returns box id/index/position.",
              "inputSchema": schema([
                 "text": prop("string", "Text to insert"),
                 "x": prop("number", "Optional left edge, fraction 0-1 of page width (physical left)"),
@@ -849,7 +863,11 @@ enum MCPTools {
                 "fontSize": prop("number", "Optional font size, default 12"),
                 "bold": prop("boolean", "Optional bold"),
                 "italic": prop("boolean", "Optional italic"),
-                "underline": prop("boolean", "Optional underline")
+                "underline": prop("boolean", "Optional underline"),
+                "mode": prop("string", "typed (default, speech pace) or pen (live handwriting)"),
+                "seconds": prop("number", "Stretch live writing to this many seconds (sync to speech)"),
+                "pace": prop("number", "Speed multiplier, default 1"),
+                "animate": prop("boolean", "Live writing, default true")
              ], required: ["text"])],
             ["name": "set_text_style",
              "description": "Apply style (colorHex, fontSize, bold, italic, underline) to text matching 'find' on current page, or whole body if find omitted.",
@@ -1193,23 +1211,28 @@ enum MCPTools {
              "description": "Ruling grid of current page: spacing, line count, writable rect. line_index for write_lined starts at 0.",
              "inputSchema": schema([:])],
             ["name": "write_lined",
-             "description": "Write typed text snapped INTO the ruling lines (baseline on the line, never floating above), Times 12/1.5 default. Give line_index (0-based) or y fraction; optional fontSize/colorHex.",
+             "description": "Write typed text LIVE at speaking pace (characters form progressively with caret, synced via seconds) snapped INTO the ruling lines, Times 12/1.5 default. Give line_index (0-based) or y fraction; optional fontSize/colorHex/pace/animate.",
              "inputSchema": schema([
                 "text": prop("string", "Text to write on the line"),
                 "line_index": prop("integer", "Ruling line index, 0-based"),
                 "y": prop("number", "Or top fraction 0-1, snapped to nearest ruling"),
                 "fontSize": prop("number", "default 12"),
-                "colorHex": prop("string", "hex color")
+                "colorHex": prop("string", "hex color"),
+                "seconds": prop("number", "Stretch typing to speech seconds"),
+                "pace": prop("number", "Speed multiplier, default 1"),
+                "animate": prop("boolean", "Live typing, default true")
              ], required: ["text"])],
             ["name": "pen_write",
-             "description": "Write with Muse's pen in beautiful handwriting (Arabic Geeza Pro / Latin Noteworthy), snapped into ruling lines, revealed letter by letter like live writing. line_index or y; optional fontSize (15), colorHex, animate (default true).",
+             "description": "Write with Muse's REAL moving pen in beautiful handwriting (Arabic Geeza Pro / Latin Noteworthy), snapped into ruling lines: Omar watches the pen travel and each letter form in ink stroke-by-stroke, never ready-made. line_index or y; optional fontSize (15), colorHex, seconds (sync to speech), pace, animate (default true). Window moves aside while writing and returns.",
              "inputSchema": schema([
                 "text": prop("string", "Text to handwrite"),
                 "line_index": prop("integer", "Ruling line index, 0-based"),
                 "y": prop("number", "Or top fraction 0-1, snapped"),
                 "fontSize": prop("number", "default 15"),
                 "colorHex": prop("string", "default deep blue"),
-                "animate": prop("boolean", "letter-by-letter reveal, default true")
+                "seconds": prop("number", "Stretch pen writing to speech seconds"),
+                "pace": prop("number", "Speed multiplier, default 1"),
+                "animate": prop("boolean", "live pen writing, default true")
              ], required: ["text"])],
             ["name": "add_translation_under_line",
              "description": "Place small-font translation/explanation in the empty space directly under an original line. Single: text + line_index or y. Or lines: array of {line_index|y, text}. fontSize default 9, colorHex default green. Never overlaps original text.",
@@ -1301,7 +1324,28 @@ enum MCPTools {
                            "additionalProperties": true]
              ], required: ["action"])]
         ]
-        return part1 + part2 + part3 + part4 + part5 + part6 + part7 + part8 + part9 + part10 + part11 + part12 + part13 + part14 + part15
+        let part16: [[String: Any]] = [
+            ["name": "live_write",
+             "description": "LIVE WRITING anywhere on the page: mode=pen (default) Omar watches Muse's pen move and letters form in ink stroke-by-stroke; mode=typed characters appear at speaking pace with caret. Give line_index or x/y fractions; seconds syncs to speech, pace multiplies speed. Window auto-avoids the writing spot and returns. Use for summaries/explanations written while talking.",
+             "inputSchema": schema([
+                "text": prop("string", "Text to write live"),
+                "mode": prop("string", "pen or typed"),
+                "line_index": prop("integer", "Ruling line index, 0-based"),
+                "x": prop("number", "Left fraction 0-1 physical"),
+                "y": prop("number", "Top fraction 0-1, snapped to ruling"),
+                "fontSize": prop("number", "pen 15 / typed 12 default"),
+                "colorHex": prop("string", "hex ink color"),
+                "seconds": prop("number", "Total seconds synced to speech"),
+                "pace": prop("number", "Speed multiplier, default 1"),
+                "animate": prop("boolean", "default true")
+             ], required: ["text"])],
+            ["name": "set_window_auto",
+             "description": "Smart Muse window on/off (default on): window glides aside by itself whenever writing/pointing would be covered, shrinks a little, stays visible, then returns to its place; Omar only watches. enabled=false pins it manual.",
+             "inputSchema": schema([
+                "enabled": prop("boolean", "true = auto-avoid + return")
+             ], required: ["enabled"])]
+        ]
+        return part1 + part2 + part3 + part4 + part5 + part6 + part7 + part8 + part9 + part10 + part11 + part12 + part13 + part14 + part15 + part16
     }
 
     // MARK: Tool implementations
@@ -1893,6 +1937,7 @@ enum MCPTools {
         struct Step {
             let rects: [CGRect]; let label: String?; let seconds: Double
             let documentID: UUID; let pageIndex: Int; let matched: String; let rtl: Bool
+            let pageSize: BoardPageSize
         }
         var steps: [Step] = []
         var failures: [String] = []
@@ -1907,7 +1952,8 @@ enum MCPTools {
                                   label: stringArg(stepArgs, "label"),
                                   seconds: min(max(doubleArg(stepArgs, "seconds") ?? speechSeconds(text: spoken, pace: pace), 2.5), 120),
                                   documentID: found.doc.id, pageIndex: found.index,
-                                  matched: found.matchedText, rtl: isArabic(found.matchedText)))
+                                  matched: found.matchedText, rtl: isArabic(found.matchedText),
+                                  pageSize: found.doc.pages[found.index].pageSize))
             } catch let error as MCPToolError {
                 failures.append(error.message.components(separatedBy: "\n").first ?? error.message)
             }
@@ -1927,7 +1973,7 @@ enum MCPTools {
                 ClaudePointerState.shared.show(rects: step.rects, label: step.label,
                                                documentID: step.documentID, pageIndex: step.pageIndex,
                                                persistent: false, seconds: step.seconds + 0.4,
-                                               rightToLeft: step.rtl)
+                                               rightToLeft: step.rtl, pageSize: step.pageSize)
                 cumulative += step.seconds
                 let wait = sequenceStart.addingTimeInterval(cumulative)
                     .timeIntervalSinceNow
@@ -1957,7 +2003,7 @@ enum MCPTools {
         ClaudePointerState.shared.move(to: point, label: stringArg(args, "label"),
                                        documentID: doc.id, pageIndex: index,
                                        persistent: boolArg(args, "persistent") ?? false,
-                                       seconds: seconds)
+                                       seconds: seconds, pageSize: pageSize)
         return "انزلق المؤشر إلى (\(String(format: "%.2f", nx))، \(String(format: "%.2f", ny))) في صفحة \(index + 1)."
     }
 
@@ -1970,7 +2016,8 @@ enum MCPTools {
                                        label: stringArg(args, "label"),
                                        documentID: found.doc.id, pageIndex: found.index,
                                        persistent: persistent, seconds: seconds,
-                                       rightToLeft: isArabic(found.matchedText))
+                                       rightToLeft: isArabic(found.matchedText),
+                                       pageSize: found.doc.pages[found.index].pageSize)
         return persistent
             ? "ظلّلت وأشرت بالماوس إلى: «\(found.matchedText)» في صفحة \(found.index + 1) (يبقى حتى clear_pointer)."
             : "أشرت بالماوس إلى: «\(found.matchedText)» في صفحة \(found.index + 1) لمدة \(Int(seconds)) ثوانٍ."
@@ -2107,7 +2154,10 @@ enum MCPTools {
                 ? await ocrOccupiedRects(session: session, document: doc, pageIndex: index)
                 : []
             let occupied = occupiedRects(page: page, ocrRects: ocrRects)
-            let box = makePlacedTextBox(page: page, text: text, args: args, occupied: occupied)
+            var box = makePlacedTextBox(page: page, text: text, args: args, occupied: occupied)
+            // الكتابة حية بإيقاع النطق: لا نص جاهز يظهر دفعة واحدة.
+            let animate = boolArg(args, "animate") ?? true
+            if animate { box.text = "" }
             var newIndex = page.extras.texts.count
             session.performPageEdit(documentID: doc.id, pageIndex: index,
                                     actionName: name == "write_note" ? "ملاحظة Muse" : "إدراج نص MCP") { page in
@@ -2115,6 +2165,18 @@ enum MCPTools {
                 newIndex = page.extras.texts.count - 1
             }
             session.save()
+            if animate {
+                let mode: LiveWriteMode = (stringArg(args, "mode") ?? "typed")
+                    .lowercased() == "pen" ? .pen : .typed
+                await liveWriteBox(session: session, documentID: doc.id,
+                                   pageIndex: index, box: box, fullText: text,
+                                   mode: mode,
+                                   seconds: doubleArg(args, "seconds"),
+                                   pace: doubleArg(args, "pace") ?? 1,
+                                   lineSpacing: page.lineSpacing,
+                                   pageSize: page.pageSize)
+            }
+            box.text = text
             let updated = session.document(doc.id)?.pages[index] ?? page
             return placedBoxResult(page: updated, box: box, index: newIndex,
                                    pageNumber: index + 1, docName: doc.name)
@@ -2250,6 +2312,7 @@ enum MCPTools {
             sequenceTask?.cancel()
             ClaudePointerState.shared.clear()
             WordPointerState.shared.clear()
+            LiveWriteState.shared.clear()
             return "أُخفي مؤشر Muse والتظليل."
 
         case "point_words", "explain_line":
@@ -2499,6 +2562,9 @@ enum MCPTools {
                 return text
             }
             if let text = try await extraTool5(name: name, args: args, session: session) {
+                return text
+            }
+            if let text = try await extraTool8(name: name, args: args, session: session) {
                 return text
             }
             throw MCPToolError(message: "أداة غير معروفة: \(name)")

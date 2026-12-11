@@ -520,6 +520,9 @@ struct BoardPageEditor: View {
             // مؤشر كلمة-كلمة متزامن مع النطق (point_words/explain_line)
             WordPointerOverlay(documentID: documentID, pageIndex: pageIndex, pageSize: page.pageSize)
                 .zIndex(1101)
+            // كتابة Muse الحية: قلم يتحرك والحروف تتشكل بالحبر أمام عمر
+            LiveWriteOverlay(documentID: documentID, pageIndex: pageIndex, pageSize: page.pageSize)
+                .zIndex(1102)
         }
         .frame(width: page.pageSize.width, height: page.pageSize.height)
         .coordinateSpace(name: BoardPageSpace.name)
