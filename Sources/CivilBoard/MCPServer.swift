@@ -2423,25 +2423,12 @@ enum MCPTools {
             let rows = max(intArg(args, "rows") ?? (cells.isEmpty ? 4 : cells.count), 1)
             let columns = max(intArg(args, "columns") ?? (cells.map(\.count).max() ?? 4), 1)
             let style = min(max(intArg(args, "style") ?? 0, 0), 3)
-            session.performPageEdit(documentID: doc.id, pageIndex: index, actionName: "إضافة جدول MCP") { page in
-                let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
-                let offset = CGFloat(page.extras.tables.count % 4) * 16
-                let rect = CGRect(x: writable.minX + offset, y: writable.minY + 30 + offset,
-                                  width: writable.width,
-                                  height: max(CGFloat(rows) * PageMetrics.fontSize * PageMetrics.lineSpacingMultiplier * 1.6, 70))
-                var table = BoardTableObject(rect: rect, rows: rows, columns: columns, style: style)
-                if !cells.isEmpty {
-                    for r in 0..<min(rows, cells.count) {
-                        for c in 0..<min(columns, cells[r].count) {
-                            table.cells[r][c] = cells[r][c]
-                        }
-                    }
-                }
-                if let fontSize = doubleArg(args, "fontSize") { table.fontSize = CGFloat(fontSize) }
-                if let spacing = doubleArg(args, "lineSpacing") { table.lineSpacing = CGFloat(spacing) }
-                table.textColorHex = stringArg(args, "textColorHex")
-                page.extras.tables.append(table)
-            }
+            // نفس مسار إدراج عمر: عرض الهوامش وأول فراغ لا يغطي المحتوى.
+            session.addTable(rows: rows, columns: columns, style: style,
+                             documentID: doc.id, pageIndex: index, cells: cells,
+                             fontSize: doubleArg(args, "fontSize").map { CGFloat($0) },
+                             lineSpacing: doubleArg(args, "lineSpacing").map { CGFloat($0) },
+                             textColorHex: stringArg(args, "textColorHex"))
             session.save()
             return "أُضيف جدول \(rows)×\(columns) إلى صفحة \(index + 1)."
 

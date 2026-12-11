@@ -99,8 +99,20 @@ struct BoardPageEditor: View {
         .ignoresSafeArea(.container, edges: .top)
         .overlay(alignment: .bottom) {
             if editingCellTableID != nil {
-                GlobalKeyboardView(text: $cellDraft, title: "خلية الجدول", usesBindingOnly: true, showsFormatBar: false) {
-                    finishCellEditing()
+                VStack(spacing: 0) {
+                    HStack(spacing: 12) {
+                        Button { moveCellEditing(by: -1) } label: { Label("الخلية السابقة", systemImage: "chevron.up") }
+                        Button { moveCellEditing(by: 1) } label: { Label("الخلية التالية", systemImage: "chevron.down") }
+                        Spacer()
+                        Text("صف \(editingCellRow + 1) · عمود \(editingCellCol + 1)")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Button("تم") { finishCellEditing() }.font(.body.bold())
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(Color(uiColor: .secondarySystemBackground))
+                    GlobalKeyboardView(text: $cellDraft, title: "خلية الجدول", usesBindingOnly: true, showsFormatBar: false) {
+                        finishCellEditing()
+                    }
                 }
                 .transition(.move(edge: .bottom))
             }
@@ -164,6 +176,26 @@ struct BoardPageEditor: View {
         editingCellTableID = nil
         cellEditBeforeExtras = nil
         cellDraft = ""
+    }
+
+    /// التنقل بين خلايا الجدول أثناء الكتابة (التالي يلف لبداية الصف التالي).
+    private func moveCellEditing(by delta: Int) {
+        guard let tableID = editingCellTableID,
+              let document = session.document(documentID),
+              document.pages.indices.contains(pageIndex),
+              let table = document.pages[pageIndex].extras.tables.first(where: { $0.id == tableID }) else { return }
+        let cols = max(table.columnCount, 1)
+        let total = max(table.rowCount * cols, 1)
+        let current = editingCellRow * cols + editingCellCol
+        let next = min(max(current + delta, 0), total - 1)
+        guard next != current else { return }
+        // حفظ مسودة الخلية الحالية قبل الانتقال (الكتابة الحية حدّثتها أصلاً).
+        session.updateTableCellLive(tableID: tableID, row: editingCellRow, col: editingCellCol,
+                                    text: cellDraft, documentID: documentID, pageIndex: pageIndex)
+        editingCellRow = next / cols
+        editingCellCol = next % cols
+        let r = editingCellRow, c = editingCellCol
+        cellDraft = (r < table.cells.count && c < table.cells[r].count) ? table.cells[r][c] : ""
     }
 
     /// زر X أحمر صغير لحذف شكل/جدول مباشرة (قابل للتراجع).
@@ -918,7 +950,10 @@ struct BoardTableView: View {
                             .foregroundStyle(textColor)
                             .lineSpacing(table.fontSize * (table.lineSpacing - 1))
                             .multilineTextAlignment(.center)
+                            .minimumScaleFactor(0.45)
+                            .padding(.horizontal, 4)
                             .frame(width: max(colX[col + 1] - colX[col], 1), height: max(rowY[row + 1] - rowY[row], 1))
+                            .clipped()
                             .background(isEditing ? Color.accentColor.opacity(0.14) : cellBackground(row: row, col: col))
                             .overlay(Rectangle().stroke(isEditing ? Color.accentColor : Color.gray.opacity(0.65), lineWidth: isEditing ? 2 : 0.8))
                             .contentShape(Rectangle())
@@ -929,9 +964,12 @@ struct BoardTableView: View {
                 if onCommitFractions != nil {
                     // مقابض حدود الأعمدة على الحافة العلوية، والصفوف على الحافة الجانبية.
                     ForEach(0..<max(cols - 1, 0), id: \.self) { col in
+                        // المقبض مرئي على الحافة لكن منطقة لمسه داخل الجدول
+                        // (اللمس خارج إطار الجدول لا يصل في SwiftUI).
                         Capsule().fill(Color.accentColor).frame(width: 6, height: 26)
+                            .offset(y: -10)
                             .frame(width: 30, height: 40).contentShape(Rectangle())
-                            .position(x: colX[col + 1], y: 0)
+                            .position(x: colX[col + 1], y: 10)
                             .highPriorityGesture(DragGesture(minimumDistance: 1)
                                 .onChanged { value in
                                     let sign: CGFloat = layoutDirection == .rightToLeft ? -1 : 1
@@ -945,8 +983,9 @@ struct BoardTableView: View {
                     }
                     ForEach(0..<max(rows - 1, 0), id: \.self) { row in
                         Capsule().fill(Color.accentColor).frame(width: 26, height: 6)
+                            .offset(x: 10)
                             .frame(width: 40, height: 30).contentShape(Rectangle())
-                            .position(x: geo.size.width, y: rowY[row + 1])
+                            .position(x: geo.size.width - 10, y: rowY[row + 1])
                             .highPriorityGesture(DragGesture(minimumDistance: 1)
                                 .onChanged { value in
                                     previewRows = adjusted(table.resolvedRowFractions, at: row,
@@ -1219,7 +1258,11 @@ struct BoardTableEditorView: View {
     }
     private func removeRow() {
         table.rowFractions = nil
-        if table.cells.count > 1 { table.cells.removeLast() }
+        if table.cells.count > 1 {
+            // الارتفاع ينقص بنفس نسبة الصف المحذوف حتى لا تتمدد بقية الصفوف.
+            table.h = max(table.h * CGFloat(table.cells.count - 1) / CGFloat(table.cells.count), 50)
+            table.cells.removeLast()
+        }
     }
     private func addColumn() {
         table.columnFractions = nil

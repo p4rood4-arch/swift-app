@@ -1153,17 +1153,54 @@ extension EditorSession {
         }
     }
 
-    func addTable(rows: Int, columns: Int, style: Int, documentID: UUID, pageIndex: Int) {
+    func addTable(rows: Int, columns: Int, style: Int, documentID: UUID, pageIndex: Int,
+                  cells: [[String]] = [], fontSize: CGFloat? = nil,
+                  lineSpacing: CGFloat? = nil, textColorHex: String? = nil) {
         performPageEdit(documentID: documentID, pageIndex: pageIndex, actionName: "إضافة جدول") { page in
-            // الجدول بعرض الهوامش بالضبط: يبدأ من الهامش الأيسر وينتهي عند الأيمن.
+            // الجدول بعرض الهوامش بالضبط، ويُدرج في أول فراغ عمودي لا يغطي
+            // نصاً أو صورة أو شكلاً أو جدولاً موجوداً (لا يطمس محتوى عمر).
             let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
-            let height = min(max(CGFloat(rows) * PageMetrics.fontSize * PageMetrics.lineSpacingMultiplier * 1.6, 70), writable.height)
-            var y = writable.minY
-            if let last = page.extras.tables.max(by: { $0.rect.maxY < $1.rect.maxY }) {
-                y = min(last.rect.maxY + 12, max(writable.maxY - height, writable.minY))
+            let wanted = min(max(CGFloat(rows) * PageMetrics.fontSize * PageMetrics.lineSpacingMultiplier * 1.6, 70), writable.height)
+            var obstacles: [CGRect] = []
+            obstacles += page.extras.texts.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.map(\.rect)
+            obstacles += page.extras.images.map(\.rect)
+            obstacles += page.extras.shapes.map(\.rect)
+            obstacles += page.extras.tables.map(\.rect)
+            // مرشحات البداية: أعلى الهامش، ثم أسفل كل عنصر موجود.
+            var candidates: [CGFloat] = [writable.minY]
+            for obstacle in obstacles { candidates.append(obstacle.maxY + 12) }
+            candidates = Array(Set(candidates.filter { $0 >= writable.minY && $0 < writable.maxY })).sorted()
+            func freeHeight(from y: CGFloat) -> CGFloat {
+                var limit = writable.maxY
+                for obstacle in obstacles where obstacle.maxY > y && obstacle.minY < limit {
+                    if obstacle.minY >= y { limit = min(limit, obstacle.minY - 8) }
+                    else { return 0 }
+                }
+                return max(limit - y, 0)
             }
-            let rect = CGRect(x: writable.minX, y: y, width: writable.width, height: height)
-            page.extras.tables.append(BoardTableObject(rect: rect, rows: rows, columns: columns, style: style))
+            var chosenY = writable.minY
+            var chosenHeight = wanted
+            if let fit = candidates.first(where: { freeHeight(from: $0) >= wanted }) {
+                chosenY = fit
+            } else if let best = candidates.max(by: { freeHeight(from: $0) < freeHeight(from: $1) }),
+                      freeHeight(from: best) >= 50 {
+                // لا فراغ يكفي للارتفاع الكامل: أكبر فراغ متاح مع تقليص الارتفاع له.
+                chosenY = best
+                chosenHeight = min(wanted, freeHeight(from: best))
+            } else {
+                // الصفحة ممتلئة: أسفل آخر عنصر ضمن الهوامش (الأقل طمساً).
+                let lowest = obstacles.map(\.maxY).max() ?? writable.minY
+                chosenY = min(max(lowest + 12, writable.minY), max(writable.maxY - wanted, writable.minY))
+            }
+            let rect = CGRect(x: writable.minX, y: chosenY, width: writable.width, height: chosenHeight)
+            var table = BoardTableObject(rect: rect, rows: rows, columns: columns, style: style)
+            for r in 0..<min(rows, cells.count) {
+                for c in 0..<min(columns, cells[r].count) { table.cells[r][c] = cells[r][c] }
+            }
+            if let fontSize { table.fontSize = fontSize }
+            if let lineSpacing { table.lineSpacing = lineSpacing }
+            table.textColorHex = textColorHex
+            page.extras.tables.append(table)
         }
     }
 
