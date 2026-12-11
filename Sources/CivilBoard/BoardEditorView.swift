@@ -43,6 +43,8 @@ struct BoardEditorView: View {
     @State private var showShapeGallery = false
     @State private var showTableGallery = false
     @State private var showMCPPanel = false
+    @State private var showMiniCallCard = false
+    @StateObject private var claudeCall = ClaudeCallState.shared
     @State private var musePanelFraction: CGFloat = 0.5
     @State private var musePanelDragStart: CGFloat? = nil
     @StateObject private var mcpServer = MCPServerManager.shared
@@ -107,7 +109,7 @@ struct BoardEditorView: View {
                 GeometryReader { geometry in
                     // تقسيم شاشة حقيقي: Muse في النصف العلوي تماماً (50%) والملف تحتها،
                     // ومقبض الفاصل أسفل اللوحة للسحب وتغيير النسبة.
-                    MuseChatPanelView(onClose: { withAnimation { showMCPPanel = false } }, onDragHeight: { delta in
+                    MuseChatPanelView(onClose: { withAnimation { showMCPPanel = false; showMiniCallCard = true } }, onDragHeight: { delta in
                         if musePanelDragStart == nil { musePanelDragStart = musePanelFraction }
                         let start = musePanelDragStart ?? musePanelFraction
                         musePanelFraction = min(max(start + delta / max(geometry.size.height, 1), 0.25), 0.9)
@@ -121,20 +123,37 @@ struct BoardEditorView: View {
             }
         }
         .overlay {
-            // فقاعة Muse العائمة: عند تصغير اللوحة تبقى صورة Muse الصغيرة ظاهرة
-            // للتواصل أثناء الشرح؛ نقرها يوسّعها إلى تقسيم الشاشة.
-            if !showMCPPanel {
+            // نافذة اتصال Muse المصغّرة: عند تصغير اللوحة تبقى واجهة الاتصال
+            // بصورة Muse المتحركة ظاهرة للتواصل أثناء الشرح؛ نقر الصورة يوسّعها
+            // إلى تقسيم الشاشة، وزر الإنهاء الأحمر يخفيها.
+            if !showMCPPanel && showMiniCallCard {
                 GeometryReader { geometry in
                     ClaudeMiniBubbleView(containerSize: geometry.size, onExpand: {
                         commitPageText()
                         mcpServer.start()
                         musePanelDragStart = nil
                         musePanelFraction = 0.5
-                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { showMCPPanel = true }
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                            showMiniCallCard = false
+                            showMCPPanel = true
+                        }
                     }, onLongPress: {
                         mcpServer.start()
                         mcpServer.copyConnectionInfo()
                         message = "نُسخت معلومات الربط التلقائي كاملة. الصقها عند Muse في أول ربط فقط."
+                    }, onHangup: {
+                        withAnimation { showMiniCallCard = false }
+                    }, onMic: {
+                        // الميكروفون: يفتح تبويب المحادثة السريعة في اللوحة.
+                        UserDefaults.standard.set(1, forKey: "CivilBoard.Claude.PanelTab")
+                        commitPageText()
+                        mcpServer.start()
+                        musePanelDragStart = nil
+                        musePanelFraction = 0.5
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                            showMiniCallCard = false
+                            showMCPPanel = true
+                        }
                     })
                 }
             }
@@ -195,6 +214,12 @@ struct BoardEditorView: View {
         }
         .alert("Board", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) { Button("حسناً", role: .cancel) {} } message: { Text(message ?? "") }
         .alert("Board", isPresented: Binding(get: { recorder.errorMessage != nil }, set: { if !$0 { recorder.errorMessage = nil } })) { Button("حسناً", role: .cancel) {} } message: { Text(recorder.errorMessage ?? "") }
+        .onChange(of: claudeCall.isSpeaking) { _, speaking in
+            // عندما يبدأ Muse التكلم (رسالة/إشارة/أمر speaking) تظهر نافذة الاتصال.
+            if speaking && !showMCPPanel {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { showMiniCallCard = true }
+            }
+        }
         .onChange(of: session.documents) { library.syncDocuments(session.documents) }
         .onChange(of: showPageList) { _, newValue in if newValue { showDeletedPages = false } }
         .onAppear {
@@ -288,7 +313,11 @@ struct BoardEditorView: View {
                 mcpServer.start()
                 musePanelDragStart = nil
                 if !showMCPPanel { musePanelFraction = 0.5 }
-                withAnimation { showMCPPanel.toggle() }
+                withAnimation {
+                    showMCPPanel.toggle()
+                    // إغلاق اللوحة من الأيقونة يصغّرها إلى نافذة الاتصال، وفتحها يخفيها.
+                    showMiniCallCard = !showMCPPanel
+                }
             }, longPress: {
                 mcpServer.start()
                 mcpServer.copyConnectionInfo()

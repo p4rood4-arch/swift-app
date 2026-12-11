@@ -15,7 +15,10 @@ let package = Package(
     targets: [
         .target(
             name: "CivilBoard",
-            path: "Sources/CivilBoard"
+            path: "Sources/CivilBoard",
+            resources: [
+                .process("Resources")
+            ]
         )
     ]
 )

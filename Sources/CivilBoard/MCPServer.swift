@@ -284,6 +284,7 @@ final class MCPServerManager: ObservableObject {
         Event topic (app -> Muse): \(relay.eventTopic)
         Publish commands: POST https://ntfy.envs.net/\(relay.commandTopic) body JSON {"kind":"tool","id":"1","name":"get_current_page","arguments":{}}
         Chat to Omar: {"kind":"chat","from":"muse","text":"..."}
+        Speaking animation (mini call card): {"kind":"speaking","on":true} / {"kind":"speaking","on":false}
         Listen results/chat: GET https://ntfy.envs.net/\(relay.eventTopic)/json
         Local MCP URL: \(localAddress)
         Authorization: Bearer \(token)
@@ -1739,6 +1740,10 @@ final class MuseRelayManager: ObservableObject {
             Task { @MainActor in
                 do {
                     let text = try await MCPTools.callTool(name: name, args: arguments)
+                    // أثناء الإشارة/التظليل يتحرك Muse في نافذة الاتصال كأنه يشرح بصوته.
+                    if ["point_at_text", "highlight_text", "point_sequence", "move_pointer"].contains(name) {
+                        ClaudeCallState.shared.speakBriefly()
+                    }
                     await self.publish(["kind": "result", "id": callID, "name": name,
                                         "ok": true, "text": text])
                 } catch let error as MCPToolError {
@@ -1753,6 +1758,11 @@ final class MuseRelayManager: ObservableObject {
             let from = payload["from"] as? String ?? "muse"
             guard from == "muse", let text = payload["text"] as? String, !text.isEmpty else { return }
             MuseChatStore.shared.append(from: "muse", text: text)
+            ClaudeCallState.shared.speakBriefly()
+        case "speaking":
+            // {"kind":"speaking","on":true/false}: حركة التكلم في نافذة الاتصال المصغّرة.
+            let on = (payload["on"] as? Bool) ?? ((payload["on"] as? NSNumber)?.boolValue ?? false)
+            ClaudeCallState.shared.setSpeaking(on)
         case "ping":
             let callID = Self.idString(payload["id"])
             Task { @MainActor in
@@ -2182,30 +2192,98 @@ struct MuseChatPanelView: View {
 }
 
 
-// MARK: - Mini Muse bubble (فقاعة Muse العائمة عند تصغير النافذة)
+// MARK: - Muse call state (حالة التكلم/الاستماع لنافذة الاتصال)
 
-/// فقاعة Muse عائمة صغيرة تبقى ظاهرة أثناء الشرح عند تصغير اللوحة:
-/// صورة/أفاتار متدرج بنبض وموجات صوتية عند اتصال الترحيل، قابلة للسحب،
-/// نقرها يوسّع اللوحة إلى تقسيم الشاشة، والضغط المطوّل ينسخ معلومات الربط.
+/// حالة نافذة اتصال Muse المصغّرة: هل يتكلم الآن (حركة الفم والموجات)
+/// وهل يستمع. تُشغَّل من الترحيل {"kind":"speaking","on":true/false}
+/// وتلقائياً 6 ثوانٍ عند وصول رسالة من Muse أو تنفيذ إشارة/تظليل.
+@MainActor
+final class ClaudeCallState: ObservableObject {
+    static let shared = ClaudeCallState()
+
+    @Published private(set) var isSpeaking = false
+    @Published var isListening = false
+
+    private var autoStopTask: Task<Void, Never>?
+
+    private init() {}
+
+    func setSpeaking(_ on: Bool) {
+        autoStopTask?.cancel()
+        autoStopTask = nil
+        isSpeaking = on
+    }
+
+    /// حركة تكلم مؤقتة (افتراضياً 6 ثوانٍ) ثم تتوقف وحدها.
+    func speakBriefly(seconds: Double = 6) {
+        autoStopTask?.cancel()
+        isSpeaking = true
+        autoStopTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            if Task.isCancelled { return }
+            self?.isSpeaking = false
+        }
+    }
+
+    func stopAll() {
+        autoStopTask?.cancel()
+        autoStopTask = nil
+        isSpeaking = false
+        isListening = false
+    }
+}
+
+// MARK: - Mini Muse call card (نافذة اتصال Muse المصغّرة أثناء الشرح)
+
+/// نافذة Muse المصغّرة بشكل واجهة الاتصال نفسها: بطاقة مدوّرة فيها صورة
+/// Muse بالسماعات أمام اللابتوب تتحرك وتتنفس، وفمها يتوهج وينبض مع موجات
+/// الصوت عند التكلم، وأسفلها شريط أزرار (إنهاء أحمر، ميكروفون، سماعة).
+/// قابلة للسحب وتغيير الحجم من الزاوية أو بالقرص، ونقر الصورة يوسّعها
+/// إلى تقسيم الشاشة، والضغط المطوّل ينسخ معلومات الربط.
 struct ClaudeMiniBubbleView: View {
     let containerSize: CGSize
     let onExpand: () -> Void
     let onLongPress: () -> Void
+    var onHangup: () -> Void = {}
+    var onMic: () -> Void = {}
 
     @ObservedObject private var relay = MuseRelayManager.shared
+    @ObservedObject private var call = ClaudeCallState.shared
     @AppStorage("CivilBoard.Claude.BubbleX2") private var storedX: Double = -1
     @AppStorage("CivilBoard.Claude.BubbleY2") private var storedY: Double = -1
+    @AppStorage("CivilBoard.Claude.CallCardWidth") private var storedWidth: Double = 220
     @State private var dragOffset: CGSize = .zero
-    @State private var pulse = false
-    @State private var wavePhase = false
+    @State private var liveWidth: CGFloat? = nil
+    @State private var pinchStartWidth: CGFloat? = nil
 
-    private let diameter: CGFloat = 72
+    private var cardWidth: CGFloat {
+        let base = liveWidth ?? CGFloat(storedWidth)
+        let maxWidth = containerSize.width > 0 ? min(containerSize.width - 16, 420) : 420
+        return min(max(base, 150), max(maxWidth, 150))
+    }
+    private var cardHeight: CGFloat { cardWidth * 300 / 220 }
+    private var imageHeight: CGFloat { cardHeight - 64 }
+
+    /// صورة Muse من موارد الحزمة، مع بديل أيقونة إن غابت.
+    /// الصورة محفوظة Base64 نصياً (claude-avatar.b64) لأن أداة الرفع لا تقبل
+    /// الملفات الثنائية؛ تُفكّ هنا إلى UIImage. وإن وُجد jpg مباشرة يُستخدم.
+    private static let avatarImage: UIImage? = {
+        if let url = Bundle.module.url(forResource: "claude-avatar", withExtension: "jpg"),
+           let image = UIImage(contentsOfFile: url.path) {
+            return image
+        }
+        guard let url = Bundle.module.url(forResource: "claude-avatar", withExtension: "b64"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let cleaned = text.components(separatedBy: .whitespacesAndNewlines).joined()
+        guard let data = Data(base64Encoded: cleaned) else { return nil }
+        return UIImage(data: data)
+    }()
 
     private var baseCenter: CGPoint {
         // الافتراضي أعلى اليسار تحت الشريط العلوي، قرب سهم التصغير ويسار منطقة الكيبورد،
         // حتى يرى عمر Muse أثناء الشرح بعد تصغير النافذة.
-        let fallback = CGPoint(x: diameter / 2 + 18,
-                               y: diameter / 2 + 92)
+        let fallback = CGPoint(x: cardWidth / 2 + 14,
+                               y: cardHeight / 2 + 92)
         guard storedX >= 0, storedY >= 0, containerSize.width > 0, containerSize.height > 0 else {
             return fallback
         }
@@ -2214,76 +2292,214 @@ struct ClaudeMiniBubbleView: View {
     }
 
     private func clamped(_ point: CGPoint) -> CGPoint {
-        CGPoint(x: min(max(point.x, diameter / 2 + 6), max(containerSize.width - diameter / 2 - 6, diameter / 2 + 6)),
-                y: min(max(point.y, diameter / 2 + 6), max(containerSize.height - diameter / 2 - 6, diameter / 2 + 6)))
+        CGPoint(x: min(max(point.x, cardWidth / 2 + 6), max(containerSize.width - cardWidth / 2 - 6, cardWidth / 2 + 6)),
+                y: min(max(point.y, cardHeight / 2 + 6), max(containerSize.height - cardHeight / 2 - 6, cardHeight / 2 + 6)))
     }
 
     var body: some View {
         let center = clamped(CGPoint(x: baseCenter.x + dragOffset.width,
                                      y: baseCenter.y + dragOffset.height))
-        ZStack {
-            // حلقات نبض حول الأفاتار
-            ForEach(0..<2, id: \.self) { ring in
-                Circle()
-                    .stroke(Color.accentColor.opacity(pulse ? 0 : 0.45), lineWidth: 2)
-                    .frame(width: diameter, height: diameter)
-                    .scaleEffect(pulse ? 1.55 : 1.0)
-                    .animation(.easeOut(duration: 1.6).repeatForever(autoreverses: false)
-                        .delay(Double(ring) * 0.8), value: pulse)
-            }
-            Circle()
-                .fill(LinearGradient(colors: [Color.accentColor, Color.purple],
-                                     startPoint: .topLeading, endPoint: .bottomTrailing))
-                .frame(width: diameter, height: diameter)
-                .overlay(Circle().stroke(Color.white, lineWidth: 2.5))
-                .shadow(color: .black.opacity(0.3), radius: 8, y: 3)
-            VStack(spacing: 3) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 27, weight: .semibold))
-                    .foregroundStyle(.white)
-                // موجات صوتية متحركة عند اتصال الترحيل (كأن Muse يتكلم معك)
-                HStack(spacing: 2.5) {
-                    ForEach(0..<5, id: \.self) { bar in
-                        Capsule()
-                            .fill(Color.white.opacity(relay.isConnected ? 0.95 : 0.35))
-                            .frame(width: 3, height: relay.isConnected
-                                   ? (wavePhase ? [7, 13, 17, 12, 8][bar] : [13, 8, 15, 17, 7][bar])
-                                   : 5)
-                            .animation(.easeInOut(duration: 0.45).repeatForever(autoreverses: true)
-                                .delay(Double(bar) * 0.09), value: wavePhase)
-                    }
-                }
-            }
-            // نقطة حالة الاتصال
-            Circle()
-                .fill(relay.isConnected ? Color.green : Color.gray)
-                .frame(width: 13, height: 13)
-                .overlay(Circle().stroke(Color.white, lineWidth: 2))
-                .offset(x: diameter / 2 - 7, y: -diameter / 2 + 7)
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+            let t = timeline.date.timeIntervalSinceReferenceDate
+            card(time: t)
         }
-        .frame(width: diameter, height: diameter)
-        .contentShape(Circle())
+        .frame(width: cardWidth, height: cardHeight)
         .position(center)
-        .onTapGesture { onExpand() }
-        .onLongPressGesture(minimumDuration: 0.6) { onLongPress() }
         .gesture(
-            DragGesture(minimumDistance: 12)
-                .onChanged { value in dragOffset = value.translation }
-                .onEnded { value in
-                    let target = clamped(CGPoint(x: baseCenter.x + value.translation.width,
-                                                 y: baseCenter.y + value.translation.height))
-                    if containerSize.width > 0, containerSize.height > 0 {
-                        storedX = Double(target.x / containerSize.width)
-                        storedY = Double(target.y / containerSize.height)
-                    }
-                    dragOffset = .zero
+            MagnificationGesture()
+                .onChanged { value in
+                    if pinchStartWidth == nil { pinchStartWidth = cardWidth }
+                    liveWidth = (pinchStartWidth ?? cardWidth) * value
+                }
+                .onEnded { _ in
+                    storedWidth = Double(cardWidth)
+                    liveWidth = nil
+                    pinchStartWidth = nil
                 }
         )
-        .onAppear {
-            pulse = true
-            wavePhase = true
-        }
-        .accessibilityLabel("Muse: انقر للتوسيع إلى تقسيم الشاشة، اسحب للتحريك، اضغط مطوّلاً لنسخ معلومات الربط")
+        .accessibilityLabel("نافذة اتصال Muse: انقر الصورة للتوسيع، اسحب للتحريك، اقرص أو اسحب الزاوية لتغيير الحجم")
         .transition(.scale.combined(with: .opacity))
+        .environment(\.layoutDirection, .leftToRight)
+    }
+
+    private func card(time t: TimeInterval) -> some View {
+        // حركة حية: تنفس/تمايل خفيف دائماً، وأسرع وأوضح عند التكلم.
+        let speed = call.isSpeaking ? 7.0 : 1.6
+        let bob = CGFloat(sin(t * speed) * (call.isSpeaking ? 3.0 : 1.6))
+        let breathe = CGFloat(1.0 + sin(t * (call.isSpeaking ? 3.5 : 1.2)) * (call.isSpeaking ? 0.012 : 0.006))
+        // نبض الفم/الحلق متزامن مع موجة الصوت.
+        let mouthPulse = call.isSpeaking ? (0.5 + 0.5 * sin(t * 11.0)) : 0.0
+        let ringPulse = call.isSpeaking ? (0.5 + 0.5 * sin(t * 4.0)) : 0.0
+
+        return ZStack {
+            // حلقة نبض حول البطاقة عند التكلم
+            if call.isSpeaking {
+                RoundedRectangle(cornerRadius: 30)
+                    .stroke(Color.accentColor.opacity(0.55 - ringPulse * 0.4), lineWidth: 3)
+                    .scaleEffect(CGFloat(1.0 + ringPulse * 0.035))
+            }
+
+            VStack(spacing: 0) {
+                // منطقة الصورة: Muse بالسماعات أمام اللابتوب
+                ZStack {
+                    Color.white
+                    if let image = Self.avatarImage {
+                        Image(uiImage: image)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: cardWidth, height: cardWidth * 468 / 287)
+                            .scaleEffect(breathe)
+                            .offset(y: bob - (cardWidth * 468 / 287 - imageHeight) / 2)
+                    } else {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 64, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .scaleEffect(breathe)
+                            .offset(y: bob)
+                    }
+                    // توهج نابض عند موضع الفم/الحلق في الصورة أثناء التكلم
+                    if call.isSpeaking {
+                        Ellipse()
+                            .fill(Color.orange.opacity(0.16 + mouthPulse * 0.30))
+                            .frame(width: cardWidth * CGFloat(0.16 + mouthPulse * 0.05),
+                                   height: cardWidth * CGFloat(0.10 + mouthPulse * 0.04))
+                            .blur(radius: 6)
+                            .position(x: cardWidth * 0.50, y: imageHeight * 0.58 + bob)
+                    }
+                    // موجات صوت فوق أسفل الصورة
+                    VStack {
+                        Spacer()
+                        waveform(time: t)
+                            .padding(.bottom, 8)
+                    }
+                    // نقطة حالة الاتصال
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Circle()
+                                .fill(relay.isConnected ? Color.green : Color.gray)
+                                .frame(width: 13, height: 13)
+                                .overlay(Circle().stroke(Color.white, lineWidth: 2))
+                                .padding(10)
+                        }
+                        Spacer()
+                    }
+                }
+                .frame(width: cardWidth, height: imageHeight)
+                .clipped()
+                .contentShape(Rectangle())
+                .onTapGesture { onExpand() }
+                .onLongPressGesture(minimumDuration: 0.6) { onLongPress() }
+                .gesture(
+                    DragGesture(minimumDistance: 12)
+                        .onChanged { value in dragOffset = value.translation }
+                        .onEnded { value in
+                            let target = clamped(CGPoint(x: baseCenter.x + value.translation.width,
+                                                         y: baseCenter.y + value.translation.height))
+                            if containerSize.width > 0, containerSize.height > 0 {
+                                storedX = Double(target.x / containerSize.width)
+                                storedY = Double(target.y / containerSize.height)
+                            }
+                            dragOffset = .zero
+                        }
+                )
+
+                // شريط أزرار الاتصال: إنهاء أحمر، ميكروفون، سماعة
+                HStack(spacing: cardWidth * 0.14) {
+                    Button {
+                        call.stopAll()
+                        onHangup()
+                    } label: {
+                        Image(systemName: "phone.down.fill")
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundStyle(.red)
+                            .frame(width: 48, height: 48)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("إنهاء وإخفاء نافذة Muse")
+
+                    Button {
+                        call.isListening.toggle()
+                        onMic()
+                    } label: {
+                        Image(systemName: call.isListening ? "mic.fill" : "mic.slash.fill")
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundStyle(call.isListening ? Color.green : Color.primary)
+                            .frame(width: 48, height: 48)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("الميكروفون والمحادثة السريعة")
+
+                    Button {
+                        call.setSpeaking(!call.isSpeaking)
+                    } label: {
+                        Image(systemName: call.isSpeaking ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundStyle(call.isSpeaking ? Color.accentColor : Color.primary)
+                            .frame(width: 48, height: 48)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("حركة التكلم")
+                }
+                .frame(width: cardWidth - 24, height: 52)
+                .background(Color.white)
+                .clipShape(Capsule())
+                .shadow(color: .black.opacity(0.14), radius: 6, y: 2)
+                .padding(.vertical, 6)
+            }
+            .frame(width: cardWidth, height: cardHeight)
+            .background(Color.white)
+            .clipShape(RoundedRectangle(cornerRadius: 28))
+            .overlay(RoundedRectangle(cornerRadius: 28).stroke(Color.black.opacity(0.08), lineWidth: 1))
+            .shadow(color: .black.opacity(0.30), radius: 12, y: 5)
+
+            // مقبض تغيير الحجم من الزاوية السفلية
+            VStack {
+                Spacer()
+                HStack {
+                    Spacer()
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(Color.accentColor.opacity(0.85))
+                        .clipShape(Circle())
+                        .padding(6)
+                        .gesture(
+                            DragGesture(minimumDistance: 2)
+                                .onChanged { value in
+                                    if pinchStartWidth == nil { pinchStartWidth = cardWidth }
+                                    liveWidth = (pinchStartWidth ?? cardWidth) + value.translation.width
+                                }
+                                .onEnded { _ in
+                                    storedWidth = Double(cardWidth)
+                                    liveWidth = nil
+                                    pinchStartWidth = nil
+                                }
+                        )
+                        .accessibilityLabel("اسحب لتغيير حجم نافذة Muse")
+                }
+            }
+            .frame(width: cardWidth, height: cardHeight)
+        }
+        .frame(width: cardWidth, height: cardHeight)
+    }
+
+    private func waveform(time t: TimeInterval) -> some View {
+        HStack(spacing: 3) {
+            ForEach(0..<9, id: \.self) { bar in
+                let active = call.isSpeaking || call.isListening
+                let level = active
+                    ? 0.35 + 0.65 * abs(sin(t * 6.0 + Double(bar) * 0.85))
+                    : 0.18
+                Capsule()
+                    .fill((call.isSpeaking ? Color.accentColor : Color.green).opacity(active ? 0.95 : 0.35))
+                    .frame(width: 4, height: CGFloat(6 + level * 20))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(Color.black.opacity(0.08))
+        .clipShape(Capsule())
     }
 }
