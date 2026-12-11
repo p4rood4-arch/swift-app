@@ -133,7 +133,7 @@ extension ClaudeWindowState {
 
 extension MCPTools {
 
-    static let extraToolNames8: [String] = ["live_write", "set_window_auto"] + studyToolNames + focusToolNames + mapToolNames + planToolNames + recallToolNames + hubToolNames
+    static let extraToolNames8: [String] = ["live_write", "set_window_auto"] + studyToolNames + focusToolNames + mapToolNames + planToolNames + recallToolNames + hubToolNames + civilToolNames
 
     /// يبني حروف النص بمساراتها الحقيقية في إحداثيات الصفحة،
     /// بترتيب الكتابة الفعلي (العربية من اليمين) وبنفس خط الصندوق ومحاذاته.
@@ -240,9 +240,14 @@ extension MCPTools {
             } else {
                 duration = 0.085 / speed
             }
-            glyphs[i].duration = duration
+            // إيقاع يد بشرية: تفاوت خفيف حتمي بين الحروف، ورفعة أطول
+            // بين الكلمات منها داخل الكلمة، فلا تبدو الكتابة آلية.
+            let human = mode == .pen && !g.isSpace
+                ? 1 + 0.08 * sin(Double(i) * 2.39) : 1
+            glyphs[i].duration = duration * human
             glyphs[i].start = total
-            total += duration + (mode == .pen && !g.isSpace ? 0.028 / speed : 0)
+            let lift = mode == .pen ? (g.isSpace ? 0.055 : 0.022) / speed : 0
+            total += glyphs[i].duration + lift
         }
         let target: Double?
         if let seconds, seconds > 0.3 {
@@ -347,6 +352,7 @@ extension MCPTools {
         if let plan = try planTool(name: name, args: args) { return plan }
         if let recall = try recallTool(name: name, args: args, session: session) { return recall }
         if let hub = hubTool(name: name) { return hub }
+        if let civil = civilTool(name: name, args: args) { return civil }
         if name == "set_window_auto" {
             let enabled = boolArg(args, "enabled") ?? true
             ClaudeWindowState.shared.autoAvoidEnabled = enabled
@@ -469,17 +475,30 @@ struct LiveWriteOverlay: View {
         for glyph in state.glyphs {
             if glyph.isSpace { continue }
             if elapsed >= glyph.start + glyph.duration {
-                // حبر رطب يلمع لحظة ثم يجف بلون النص النهائي
-                let wet = elapsed < glyph.start + glyph.duration + 0.45
-                context.fill(glyph.path,
-                             with: .color(wet ? color.opacity(0.82) : color))
+                // حبر رطب يجف تدريجياً: شفافية وهالة تتلاشى بسلاسة
+                // خلال 0.6 ثانية، بلا قفزة مفاجئة للون النهائي.
+                let age = elapsed - glyph.start - glyph.duration
+                if age < 0.6 {
+                    let dry = age / 0.6
+                    context.stroke(glyph.path,
+                                   with: .color(color.opacity(0.16 * (1 - dry))),
+                                   lineWidth: 2.2)
+                    context.fill(glyph.path,
+                                 with: .color(color.opacity(0.78 + 0.22 * dry)))
+                } else {
+                    context.fill(glyph.path, with: .color(color))
+                }
             } else if elapsed > glyph.start {
                 let fraction = CGFloat((elapsed - glyph.start)
                     / max(glyph.duration, 0.001))
                 if state.mode == .pen {
-                    // الحرف يتشكّل بالحبر باتجاه الكتابة تحت سن القلم
+                    // فيزياء يد حقيقية: تسارع ثم تباطؤ داخل الحرف
+                    // (smoothstep)، والحبر يغمق ويثخن حيث يبطئ القلم
+                    // عند الأطراف ويخف حيث يسرع في الوسط.
+                    let eased = Self.inkProgress(fraction)
+                    let velocity = Double(6 * fraction * (1 - fraction)) / 1.5
                     var clipped = context
-                    let w = glyph.bbox.width * fraction
+                    let w = glyph.bbox.width * eased
                     let clipRect = glyph.rtl
                         ? CGRect(x: glyph.bbox.maxX - w, y: glyph.bbox.minY - 2,
                                  width: w, height: glyph.bbox.height + 4)
@@ -487,9 +506,9 @@ struct LiveWriteOverlay: View {
                                  width: w, height: glyph.bbox.height + 4)
                     clipped.clip(to: Path(clipRect))
                     clipped.fill(glyph.path, with: .color(color))
-                    context.stroke(glyph.path.trimmedPath(from: 0, to: fraction),
-                                   with: .color(color.opacity(0.5)),
-                                   lineWidth: 1.1)
+                    context.stroke(glyph.path.trimmedPath(from: 0, to: eased),
+                                   with: .color(color.opacity(0.85 - 0.35 * velocity)),
+                                   lineWidth: CGFloat(1.7 - 0.8 * velocity))
                 } else {
                     context.fill(glyph.path,
                                  with: .color(color.opacity(Double(fraction))))
@@ -500,10 +519,17 @@ struct LiveWriteOverlay: View {
 
     /// موضع سن القلم الآن: على حافة الحبر داخل الحرف الحالي،
     /// وينزلق بين الحروف كيد حقيقية ترفع القلم قليلاً.
-    private func penTip(elapsed: Double) -> CGPoint? {
+    /// تقدّم الحبر داخل الحرف: تسارع وتباطؤ كيد حقيقية.
+    /// يستخدمه رسم الحبر وسن القلم معاً حتى يبقيا متزامنين تماماً.
+    static func inkProgress(_ fraction: CGFloat) -> CGFloat {
+        let f = min(max(fraction, 0), 1)
+        return f * f * (3 - 2 * f)
+    }
+
+    private func penTip(elapsed: Double) -> (point: CGPoint, lift: CGFloat)? {
         let glyphs = state.glyphs
         guard let first = glyphs.first else { return nil }
-        if elapsed <= 0 { return first.penStart }
+        if elapsed <= 0 { return (first.penStart, 0) }
         for i in glyphs.indices {
             let g = glyphs[i]
             if elapsed < g.start {
@@ -511,41 +537,56 @@ struct LiveWriteOverlay: View {
                 let gap = max(g.start - (prev.start + prev.duration), 0.001)
                 let t = CGFloat(min(max((elapsed - prev.start - prev.duration) / gap, 0), 1))
                 let eased = t * t * (3 - 2 * t)
-                let lift = sin(Double(t) * .pi) * 5
-                return CGPoint(
+                let lift = CGFloat(sin(Double(t) * .pi) * 5)
+                let point = CGPoint(
                     x: prev.penEnd.x + (g.penStart.x - prev.penEnd.x) * eased,
                     y: prev.penEnd.y + (g.penStart.y - prev.penEnd.y) * eased
-                        - CGFloat(lift))
+                        - lift)
+                return (point, lift)
             }
             if elapsed <= g.start + g.duration {
                 let fraction = CGFloat((elapsed - g.start) / max(g.duration, 0.001))
                 if g.isSpace {
-                    return CGPoint(
+                    let lift = CGFloat(sin(Double(fraction) * .pi) * 4)
+                    let point = CGPoint(
                         x: g.penStart.x + (g.penEnd.x - g.penStart.x) * fraction,
-                        y: g.penEnd.y - sin(Double(fraction) * .pi) * 4)
+                        y: g.penEnd.y - lift)
+                    return (point, lift)
                 }
+                // سن القلم على حافة الحبر نفسها (نفس التقدّم المُيسَّر)
+                let eased = Self.inkProgress(fraction)
                 let edgeX = g.rtl
-                    ? g.bbox.maxX - g.bbox.width * fraction
-                    : g.bbox.minX + g.bbox.width * fraction
-                let bob = sin(Double(fraction) * .pi * 2) * Double(g.bbox.height) * 0.16
-                return CGPoint(x: edgeX, y: g.bbox.midY + CGFloat(bob))
+                    ? g.bbox.maxX - g.bbox.width * eased
+                    : g.bbox.minX + g.bbox.width * eased
+                let bob = sin(Double(eased) * .pi * 2) * Double(g.bbox.height) * 0.12
+                return (CGPoint(x: edgeX, y: g.bbox.midY + CGFloat(bob)), 0)
             }
         }
-        return glyphs.last?.penEnd
+        guard let last = glyphs.last else { return nil }
+        return (last.penEnd, 0)
     }
 
     @ViewBuilder
     private func penOrCaret(elapsed: Double) -> some View {
-        if let tip = penTip(elapsed: elapsed) {
+        if let pen = penTip(elapsed: elapsed) {
+            let tip = pen.point
             if state.mode == .pen {
+                // عند رفع القلم بين الحروف/الكلمات: نقطة التلامس
+                // تصغر وتختفي، والظل ينفصل عن الورقة ويبهت.
+                let contact = max(1 - pen.lift / 5, 0)
                 ZStack {
+                    Ellipse()
+                        .fill(Color.black.opacity(0.16 * Double(contact) + 0.04))
+                        .frame(width: 18 + pen.lift * 1.6, height: 5)
+                        .blur(radius: 2.5)
+                        .offset(y: 3 + pen.lift * 1.4)
                     Circle()
-                        .fill(inkColor.opacity(0.25))
+                        .fill(inkColor.opacity(0.25 * Double(contact)))
                         .frame(width: 16, height: 16)
                         .blur(radius: 4)
                     Circle()
-                        .fill(inkColor)
-                        .frame(width: 4.5, height: 4.5)
+                        .fill(inkColor.opacity(Double(contact)))
+                        .frame(width: 4.5 * contact, height: 4.5 * contact)
                     Image(systemName: "pencil")
                         .font(.system(size: 34, weight: .semibold))
                         .foregroundStyle(
@@ -553,8 +594,8 @@ struct LiveWriteOverlay: View {
                                            startPoint: .topLeading,
                                            endPoint: .bottomTrailing))
                         .shadow(color: .black.opacity(0.3), radius: 3, x: 2, y: 3)
-                        .rotationEffect(.degrees(8))
-                        .offset(x: 15, y: -15)
+                        .rotationEffect(.degrees(8 - Double(pen.lift) * 1.2))
+                        .offset(x: 15, y: -15 - pen.lift * 1.6)
                 }
                 .position(x: tip.x, y: tip.y)
             } else {

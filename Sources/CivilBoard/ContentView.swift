@@ -16,6 +16,7 @@ struct ContentView: View {
     @ObservedObject private var dailyPlan = DailyPlanStore.shared
     @ObservedObject private var instantRecall = InstantRecallStore.shared
     @ObservedObject private var studyHub = StudyHubStore.shared
+    @ObservedObject private var civilLab = CivilLabStore.shared
     @Environment(\.scenePhase) private var scenePhase
     
     var body: some View {
@@ -34,6 +35,7 @@ struct ContentView: View {
         .sheet(isPresented: $dailyPlan.isPresented) { DailyPlanView() }
         .sheet(isPresented: $instantRecall.isPresented) { InstantRecallView() }
         .sheet(isPresented: $studyHub.isPresented) { StudyHubView() }
+        .sheet(isPresented: $civilLab.isPresented) { CivilLabView() }
         .onAppear {
             MCPBridge.shared.session = session
             MCPBridge.shared.library = library

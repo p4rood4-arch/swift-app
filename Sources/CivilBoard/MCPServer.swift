@@ -1190,7 +1190,6 @@ enum MCPTools {
                 "parent_id": prop("string", "parent folder UUID"),
                 "url": prop("string", "image URL for add_image_from_url"), "base64": prop("string", "small image base64 for insert_image_base64 (ntfy payload limits; prefer URL)"),
                 "id": prop("string", "image UUID for delete_image"),
-                "title": prop("string", "diagram title for add_diagram"),
                 "kind": prop("string", "diagram kind beam/triangle/circle/axes/rectangle"),
                 "labels": prop("string", "diagram labels, comma-separated")
              ])]
@@ -1451,6 +1450,17 @@ enum MCPTools {
             ["name": "open_study_hub",
              "description": "Open the Study Hub in front of Omar: ONE beautiful screen with today's greeting/day-score hero and live cards for Daily Plan, Living Memory, Exam Coach, Focus Engine, Knowledge Map and Instant Recall, each showing its real state and opening on tap. Use when Omar asks what to study or wants his study tools.",
              "inputSchema": schema([:])],
+            ["name": "open_civil_lab",
+             "description": "Open مختبر المهندس (Civil Lab) in front of Omar: live civil-engineering calculators (beams, deflection, stress, rebar weight, concrete mix quantities, Manning channel flow, earthwork, slope, unit conversions), each showing formula + step-by-step solution. Optional kind preselects a calculator. You are his civil-engineering professor: use this whenever a lesson needs numbers.",
+             "inputSchema": schema([
+                "kind": prop("string", "Optional calculator id: beam_udl, beam_point, cantilever, deflection_udl, stress, rebar, concrete_mix, manning, earthwork, slope, units")
+             ])],
+            ["name": "civil_calc",
+             "description": "Compute a civil-engineering problem EXACTLY and return the full worked solution (givens, formula, substitution, result, checks). kind: beam_udl(w,L), beam_point(P,L,a), cantilever(P,L), deflection_udl(w,L,E GPa,I x10^6mm4), stress(P kN,A mm2,E GPa), rebar(d mm,length m,count), concrete_mix(volume m3,cement,sand,agg ratios), manning(n,b,y,S), earthwork(A1,A2,L), slope(rise,run), units(value). Pass numbers flat or in params. ALWAYS use this instead of mental arithmetic, then write the solution on his page with the live pen and explain step by step. open=true also shows the lab.",
+             "inputSchema": schema([
+                "kind": prop("string", "Calculator id, see description"),
+                "open": prop("boolean", "Also open the lab screen, default false")
+             ], required: ["kind"])],
             ["name": "build_map_from_cards",
              "description": "Auto-build the knowledge map from Omar's Living Memory flashcards (topic -> cards, mastered ones marked learned) and open it unless open=false.",
              "inputSchema": schema([

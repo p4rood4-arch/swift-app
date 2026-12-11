@@ -53,7 +53,7 @@ final class BackgroundView: UIView {
             tiled.tileSize = CGSize(width: 512, height: 512)
             tiled.levelsOfDetail = 5
             tiled.levelsOfDetailBias = 3
-            tiled.fadeDuration = 0
+            CATiledLayer.fadeDuration = 0
         }
         contentScaleFactor = UIScreen.main.scale * 6
         layer.contentsScale = contentScaleFactor

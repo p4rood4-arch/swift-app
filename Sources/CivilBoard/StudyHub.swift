@@ -63,6 +63,11 @@ struct StudyHubView: View {
                                 : "\(map.learnedCount) من \(map.nodes.count) مفهوماً أتقنته") {
                             KnowledgeMapStore.shared.isPresented = true
                         }
+                        card(symbol: "building.2.fill", color: .teal,
+                             title: "مختبر المهندس",
+                             detail: "حاسبات إنشاءات وخرسانة وهيدروليك ومساحة بحلول مفصلة") {
+                            CivilLabStore.shared.isPresented = true
+                        }
                         card(symbol: "bolt.fill", color: .cyan,
                              title: "الاستدعاء الفوري",
                              detail: "ابحث في صفحاتك وبطاقاتك وخريطتك معاً") {
