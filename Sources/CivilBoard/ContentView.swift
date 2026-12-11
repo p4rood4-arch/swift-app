@@ -8,6 +8,7 @@ struct ContentView: View {
     @AppStorage("CivilBoard.LastScreen") private var lastScreen: String = "library"
     @AppStorage("CivilBoard.LastDocumentID") private var lastDocumentID: String = ""
     @AppStorage("CivilBoard.YT.Open") private var showYouTube = false
+    @AppStorage("CivilBoard.LastPageIndex") private var lastPageIndex: Int = 0
     @State private var screen: AppScreen = .library
     @Environment(\.scenePhase) private var scenePhase
     
@@ -23,13 +24,24 @@ struct ContentView: View {
         .onAppear {
             MCPBridge.shared.session = session
             MCPBridge.shared.openDocumentHandler = { id in openDocument(id) }
+            // ربط تلقائي: إن فعّل عمر خادم MCP من قبل يعمل فور فتح التطبيق بنفس الرمز الثابت.
+            MCPServerManager.shared.startIfPreviouslyEnabled()
             library.syncDocuments(session.documents); restoreLastState()
         }
-        .onChange(of: scenePhase) { _, newPhase in if newPhase != .active { session.save(); library.save() } }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active { MCPServerManager.shared.startIfPreviouslyEnabled() }
+            else { session.save(); library.save() }
+        }
+        .onChange(of: session.activePageIndex) { _, newIndex in lastPageIndex = newIndex }
     }
     
     private func openDocument(_ documentID: UUID) { guard session.document(documentID) != nil else { return }; session.openDocument(documentID); screen = .editor; lastScreen = "editor"; lastDocumentID = documentID.uuidString }
     private func returnToLibrary() { library.syncDocuments(session.documents); session.save(); library.save(); screen = .library; lastScreen = "library"; lastDocumentID = "" }
-    private func restoreLastState() { guard lastScreen == "editor", let uuid = UUID(uuidString: lastDocumentID), session.document(uuid) != nil else { return }; session.openDocument(uuid); screen = .editor }
+    private func restoreLastState() {
+        guard lastScreen == "editor", let uuid = UUID(uuidString: lastDocumentID), let document = session.document(uuid) else { return }
+        session.openDocument(uuid)
+        session.activePageIndex = min(max(lastPageIndex, 0), max(document.pages.count - 1, 0))
+        screen = .editor
+    }
 }
 private enum AppScreen { case library, editor }

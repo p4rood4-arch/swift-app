@@ -33,6 +33,7 @@ final class MCPServerManager: ObservableObject {
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "CivilBoard.MCPServer")
     private static let tokenKey = "CivilBoard.MCP.Token"
+    private static let enabledKey = "CivilBoard.MCP.Enabled"
 
     private init() {
         if let saved = UserDefaults.standard.string(forKey: Self.tokenKey), !saved.isEmpty {
@@ -56,7 +57,30 @@ final class MCPServerManager: ObservableObject {
         "http://\(Self.localIPAddress() ?? "localhost"):\(Self.port)/mcp"
     }
 
+    /// نص واحد جاهز للصق عند Muse في أول ربط: العنوان + الرمز + طريقة المصادقة.
+    var connectionInfo: String {
+        """
+        CivilBoard MCP
+        URL: \(localAddress)
+        Token: \(token)
+        Authorization: Bearer \(token)
+        Port: \(Self.port)
+        ملاحظة: هذا العنوان محلي؛ للوصول من الإنترنت اعرض المنفذ \(Self.port) عبر نفق (Cloudflare Tunnel أو ngrok) وأرسل رابط النفق المنتهي بـ /mcp مع نفس الرمز. أبقِ التطبيق مفتوحاً في المقدمة.
+        """
+    }
+
+    func copyConnectionInfo() {
+        UIPasteboard.general.string = connectionInfo
+    }
+
+    /// تشغيل تلقائي عند فتح التطبيق إن كان عمر قد فعّل الخادم من قبل.
+    /// الرمز ثابت محفوظ ولا يتغير إلا بزر «إنشاء رمز جديد».
+    func startIfPreviouslyEnabled() {
+        if UserDefaults.standard.bool(forKey: Self.enabledKey) { start() }
+    }
+
     func start() {
+        UserDefaults.standard.set(true, forKey: Self.enabledKey)
         guard listener == nil else { return }
         do {
             let parameters = NWParameters.tcp
@@ -92,6 +116,7 @@ final class MCPServerManager: ObservableObject {
     }
 
     func stop() {
+        UserDefaults.standard.set(false, forKey: Self.enabledKey)
         listener?.cancel()
         listener = nil
         isRunning = false
@@ -669,6 +694,16 @@ struct MCPSettingsView: View {
                 } label: {
                     Label("نسخ العنوان المحلي", systemImage: "doc.on.doc")
                 }
+                Button {
+                    server.start()
+                    server.copyConnectionInfo()
+                    copied = true
+                } label: {
+                    Label("نسخ معلومات الربط كاملة (العنوان + الرمز)", systemImage: "sparkles")
+                }
+                Text("بعد أول تفعيل، يعمل الخادم تلقائياً كلما فتحت التطبيق، ويبقى الرمز ثابتاً حتى تنشئ رمزاً جديداً بنفسك. الضغط المطوّل على أيقونة Muse في شريط الأدوات ينسخ معلومات الربط كاملة بضغطة واحدة.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
             Section("رمز الوصول (Token)") {
                 Text(server.token)

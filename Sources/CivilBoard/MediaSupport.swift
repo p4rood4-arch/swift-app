@@ -92,6 +92,8 @@ final class YouTubeSession: NSObject, WKScriptMessageHandler {
     })();
     """#
     lazy var webView: WKWebView = {
+        // مخزن بيانات افتراضي دائم ومشترك: كوكيز تسجيل دخول يوتيوب تبقى بعد إغلاق التطبيق،
+        // ولا يوجد في التطبيق أي مسح للكوكيز/البيانات. نفس الـ WebView الوحيد يُعاد استخدامه دائماً.
         let config = WKWebViewConfiguration(); config.websiteDataStore = .default(); config.allowsInlineMediaPlayback = true; config.mediaTypesRequiringUserActionForPlayback = []; config.allowsPictureInPictureMediaPlayback = true; config.preferences.isElementFullscreenEnabled = false; config.applicationNameForUserAgent = "Version/17.4 Mobile/15E148 Safari/604.1"
         let ucc = config.userContentController; ucc.add(WeakScriptHandler(self), name: "ytstate")
         ucc.addUserScript(WKUserScript(source: YouTubeContainerView.inWindowFullscreenJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))

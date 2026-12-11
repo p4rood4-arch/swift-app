@@ -2,10 +2,10 @@ import SwiftUI
 import UIKit
 
 enum ToolbarItemID: String, CaseIterable, Identifiable {
-    case pages, split, record, audioRecord, camera, shapes, tables, select, pen, highlighter, pointer, prev, next, settings, search
+    case pages, split, record, audioRecord, camera, shapes, tables, select, pen, highlighter, pointer, prev, next, settings, search, muse
     var id: String { rawValue }
-    var systemImage: String { switch self { case .pages: return "square.grid.2x2"; case .split: return "rectangle.split.1x2"; case .record: return "record.circle"; case .audioRecord: return AudioAnchorIcon.systemName; case .camera: return "camera"; case .shapes: return "square.on.circle"; case .tables: return "tablecells"; case .search: return "magnifyingglass"; case .select: return "cursorarrow.rays"; case .pen: return "pencil.tip"; case .highlighter: return "highlighter"; case .pointer: return "cursorarrow"; case .prev: return "chevron.backward"; case .next: return "chevron.forward"; case .settings: return "slider.horizontal.3" } }
-    var displayName: String { switch self { case .pages: return "قائمة الصفحات"; case .split: return "تقسيم الشاشة"; case .record: return "تسجيل فيديو وصوت"; case .audioRecord: return "تسجيل صوتي"; case .camera: return "الكاميرا"; case .shapes: return "الأشكال"; case .tables: return "الجداول"; case .search: return "بحث"; case .select: return "التحديد/الكتابة"; case .pen: return "القلم"; case .highlighter: return "الهايلايتر"; case .pointer: return "الماوس"; case .prev: return "السابق"; case .next: return "التالي"; case .settings: return "إعدادات الصفحة" } }
+    var systemImage: String { switch self { case .pages: return "square.grid.2x2"; case .split: return "rectangle.split.1x2"; case .record: return "record.circle"; case .audioRecord: return AudioAnchorIcon.systemName; case .camera: return "camera"; case .shapes: return "square.on.circle"; case .tables: return "tablecells"; case .search: return "magnifyingglass"; case .select: return "cursorarrow.rays"; case .pen: return "pencil.tip"; case .highlighter: return "highlighter"; case .pointer: return "cursorarrow"; case .prev: return "chevron.backward"; case .next: return "chevron.forward"; case .settings: return "slider.horizontal.3"; case .muse: return "sparkles" } }
+    var displayName: String { switch self { case .pages: return "قائمة الصفحات"; case .split: return "تقسيم الشاشة"; case .record: return "تسجيل فيديو وصوت"; case .audioRecord: return "تسجيل صوتي"; case .camera: return "الكاميرا"; case .shapes: return "الأشكال"; case .tables: return "الجداول"; case .search: return "بحث"; case .select: return "التحديد/الكتابة"; case .pen: return "القلم"; case .highlighter: return "الهايلايتر"; case .pointer: return "الماوس"; case .prev: return "السابق"; case .next: return "التالي"; case .settings: return "إعدادات الصفحة"; case .muse: return "Muse (MCP)" } }
 }
 
 struct BoardEditorView: View {
@@ -42,6 +42,8 @@ struct BoardEditorView: View {
     @State private var showSearch = false
     @State private var showShapeGallery = false
     @State private var showTableGallery = false
+    @State private var showMCPPanel = false
+    @StateObject private var mcpServer = MCPServerManager.shared
     @StateObject private var audioRecorder = AudioAnchorRecorder.shared
     @AppStorage("CivilBoard.ToolbarOrder") private var toolbarOrderString: String = "pages,split,record,audioRecord,camera,select,pen,highlighter,pointer,search,settings"
     @State private var deleteSelectionRequest = 0
@@ -60,7 +62,7 @@ struct BoardEditorView: View {
         // ترتيب ثابت: تسجيل فيديو وصوت، ثم التسجيل الصوتي يمينه، ثم الكاميرا يمين الصوتي.
         // أسهم الصفحات والتراجع/الإعادة في مجموعة عمودية منفصلة أسفل الشريط.
         _ = toolbarOrderString
-        return [.pages, .split, .record, .audioRecord, .camera, .shapes, .tables, .select, .pen, .highlighter, .pointer, .search, .settings]
+        return [.pages, .split, .record, .audioRecord, .camera, .shapes, .tables, .select, .pen, .highlighter, .pointer, .search, .muse, .settings]
     }
     
     private var firstDocumentID: UUID? { session.activeDocumentID ?? session.documents.first?.id }
@@ -131,6 +133,12 @@ struct BoardEditorView: View {
             BoardTableGalleryView { rows, cols, style in
                 commitPageText()
                 if let documentID = activeDocumentForPane { session.addTable(rows: rows, columns: cols, style: style, documentID: documentID, pageIndex: activeIndex) }
+            }
+        }
+        .sheet(isPresented: $showMCPPanel) {
+            NavigationStack {
+                MCPSettingsView()
+                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("إغلاق") { showMCPPanel = false } } }
             }
         }
         .sheet(isPresented: $showSearch) {
@@ -235,6 +243,20 @@ struct BoardEditorView: View {
         case .pointer: pointerToolbarButton
         case .prev: NavigationButtonView(icon: "chevron.up", tap: { previousPage() })
         case .next: NavigationButtonView(icon: "chevron.down", tap: { nextPageOrCreate() })
+        case .muse:
+            // أيقونة Muse: نقر يفتح لوحة MCP، وضغط مطوّل ينسخ معلومات الربط كاملة.
+            editorToolbarButton(selected: mcpServer.isRunning, icon: "sparkles", action: { showMCPPanel = true }, longPress: {
+                mcpServer.start()
+                mcpServer.copyConnectionInfo()
+                message = "نُسخت معلومات ربط MCP كاملة (العنوان + الرمز). الصقها عند Muse في أول ربط فقط؛ بعدها يعمل الخادم تلقائياً عند فتح التطبيق."
+            })
+            .overlay(alignment: .topTrailing) {
+                Circle().fill(mcpServer.isRunning ? Color.green : Color.gray.opacity(0.6))
+                    .frame(width: 9, height: 9)
+                    .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                    .offset(x: 2, y: -2)
+            }
+            .accessibilityLabel("Muse MCP")
         case .settings: editorToolbarButton(selected: false, icon: "slider.horizontal.3", action: { showPageSettings = true }, longPress: nil)
         }
     }
