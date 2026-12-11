@@ -30,9 +30,14 @@ struct ContentView: View {
             // ربط تلقائي: إن فعّل عمر خادم MCP من قبل يعمل فور فتح التطبيق بنفس الرمز الثابت.
             MCPServerManager.shared.startIfPreviouslyEnabled()
             library.syncDocuments(session.documents); restoreLastState()
+            // فهرس معرفة المكتبة: OCR كل الصفحات في الخلفية حتى يعرف Muse كل المحتوى.
+            LibraryIndexer.shared.schedule(session: session)
         }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active { MCPServerManager.shared.startIfPreviouslyEnabled() }
+            if newPhase == .active {
+                MCPServerManager.shared.startIfPreviouslyEnabled()
+                LibraryIndexer.shared.schedule(session: session)
+            }
             else { session.save(); library.save() }
         }
         .onChange(of: session.activePageIndex) { _, newIndex in lastPageIndex = newIndex }

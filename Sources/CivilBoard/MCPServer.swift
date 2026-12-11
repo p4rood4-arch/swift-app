@@ -1207,7 +1207,31 @@ enum MCPTools {
                 "colorHex": prop("string", "hex color")
              ], required: ["lines"])]
         ]
-        return part1 + part2 + part3 + part4 + part5 + part6 + part7 + part8 + part9 + part10 + part11 + part12
+        let part13: [[String: Any]] = [
+            ["name": "find_topic",
+             "description": "Find any topic across the WHOLE library (every file/page, printed PDF/image text, handwriting and typed text via the persistent OCR index, Arabic-normalized fuzzy search). Returns ranked document/page/snippet results and by default immediately opens the exact page and points at the match line. Use whenever Omar asks where a topic is.",
+             "inputSchema": schema([
+                "query": prop("string", "Topic words to find, Arabic or English"),
+                "open": prop("boolean", "Open best result page + point at line, default true"),
+                "limit": prop("integer", "Max results, default 10")
+             ], required: ["query"])],
+            ["name": "search_library",
+             "description": "Alias of find_topic: full-library Arabic-normalized search over the persistent OCR index of all files/pages; opens the exact page by default.",
+             "inputSchema": schema([
+                "query": prop("string", "Search words"),
+                "open": prop("boolean", "Open best result, default true"),
+                "limit": prop("integer", "Max results, default 10")
+             ], required: ["query"])],
+            ["name": "get_library_index_status",
+             "description": "Status of the full-library OCR knowledge index (pages indexed/total, indexing progress).",
+             "inputSchema": schema([:])],
+            ["name": "reindex_library",
+             "description": "Force re-OCR of every page of every document into the persistent library index. Optional wait=true to finish before returning.",
+             "inputSchema": schema([
+                "wait": prop("boolean", "Wait for completion")
+             ])]
+        ]
+        return part1 + part2 + part3 + part4 + part5 + part6 + part7 + part8 + part9 + part10 + part11 + part12 + part13
     }
 
     // MARK: Tool implementations
@@ -2358,6 +2382,9 @@ enum MCPTools {
                 + " ظهر تنبيه الاكتمال مع زر مشاركة على جهاز عمر."
 
         default:
+            if let text = try await extraTool6(name: name, args: args, session: session) {
+                return text
+            }
             if let text = try extraTool(name: name, args: args, session: session) {
                 return text
             }

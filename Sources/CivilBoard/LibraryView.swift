@@ -461,38 +461,47 @@ struct LibrarySearchView: View {
     @ObservedObject var session: EditorSession
     let onOpen: (UUID, Int) -> Void
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var indexer = LibraryIndexer.shared
     @State private var query = ""
-    @State private var hits: [EditorSession.SearchHit] = []
-    @State private var isScanningHandwriting = false
+    @State private var hits: [LibraryIndexHit] = []
+    @State private var isSearching = false
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("ابحث في النصوص وخط اليد والمكتبة…", text: $query)
+                    TextField("ابحث عن أي موضوع في كل الملفات والصفحات…", text: $query)
                         .textFieldStyle(.plain)
                         .autocorrectionDisabled()
-                    if isScanningHandwriting { ProgressView() }
+                    if isSearching || indexer.isIndexing { ProgressView() }
                 }
                 .padding(12)
                 .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
                 .padding(12)
 
+                Text(indexer.statusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+
                 if hits.isEmpty {
                     Spacer()
-                    Text(query.isEmpty ? "اكتب كلمة للبحث في كل الملفات والصفحات." : "لا نتائج بعد.")
+                    Text(query.isEmpty ? "اكتب موضوعاً وسأفتح لك صفحته بالضبط." : "لا نتائج بعد.")
                         .foregroundStyle(.secondary)
                     Spacer()
                 } else {
                     List(hits) { hit in
-                        Button { onOpen(hit.documentID, hit.pageIndex) } label: {
+                        Button { open(hit) } label: {
                             VStack(alignment: .trailing, spacing: 4) {
                                 HStack {
-                                    Text(hit.kind).font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor)
+                                    Text("درجة \(Int(hit.score))")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
                                     Spacer()
                                     Text("\(hit.documentName) · صفحة \(hit.pageIndex + 1)")
-                                        .font(.subheadline.weight(.medium)).foregroundStyle(Color.primary)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(Color.primary)
                                 }
                                 Text(hit.snippet).font(.footnote).foregroundStyle(.secondary)
                                     .multilineTextAlignment(.trailing)
@@ -504,47 +513,34 @@ struct LibrarySearchView: View {
                     .listStyle(.plain)
                 }
             }
-            .navigationTitle("بحث")
+            .navigationTitle("بحث في المكتبة كاملة")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("إغلاق") { dismiss() } } }
         }
         .environment(\.layoutDirection, .rightToLeft)
+        .onAppear { indexer.schedule(session: session) }
         .onChange(of: query) { _, _ in runSearch() }
     }
 
-    private func runSearch() {
-        hits = session.searchLibrary(query: query)
-        scanHandwritingIfNeeded()
+    private func open(_ hit: LibraryIndexHit) {
+        onOpen(hit.documentID, hit.pageIndex)
+        MCPTools.openHit(hit, query: query, session: session)
     }
 
-    /// يتعرّف على خط اليد في الصفحات غير المفهرسة (أو المتغيرة) ثم يعيد البحث.
-    private func scanHandwritingIfNeeded() {
-        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !isScanningHandwriting else { return }
-        var pending: [(UUID, Int, BoardPageData)] = []
-        for document in session.documents {
-            for (index, page) in document.pages.enumerated() where !page.drawing.strokes.isEmpty {
-                if page.recognizedHandwritingStamp != EditorSession.handwritingStamp(for: page) {
-                    pending.append((document.id, index, page))
-                }
-            }
+    private func runSearch() {
+        let current = query
+        guard !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            hits = []
+            return
         }
-        guard !pending.isEmpty else { return }
-        isScanningHandwriting = true
+        hits = indexer.search(session: session, query: current, limit: 30)
+        isSearching = true
         Task { @MainActor in
-            for (documentID, pageIndex, page) in pending {
-                let stamp = EditorSession.handwritingStamp(for: page)
-                var recognized = ""
-                if let result = try? await HandwritingRecognizer().recogniseStrokes(page.drawing.strokes, language: "en-US") {
-                    recognized = result.text
-                }
-                if recognized.isEmpty,
-                   let arabic = try? await HandwritingRecognizer().recogniseStrokes(page.drawing.strokes, language: "ar-SA") {
-                    recognized = arabic.text
-                }
-                session.setRecognizedHandwriting(documentID: documentID, pageIndex: pageIndex, text: recognized, stamp: stamp)
+            await indexer.ensureIndexed(session: session)
+            if query == current {
+                hits = indexer.search(session: session, query: current, limit: 30)
             }
-            isScanningHandwriting = false
-            hits = session.searchLibrary(query: query)
+            isSearching = false
         }
     }
 }
