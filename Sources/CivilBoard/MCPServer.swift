@@ -1135,7 +1135,69 @@ enum MCPTools {
                 "labels": prop("string", "diagram labels, comma-separated")
              ])]
         }
-        return part1 + part2 + part3 + part4 + part5 + part6 + part7 + part8 + part9 + part10 + part11
+        let part12: [[String: Any]] = [
+            ["name": "get_app_map",
+             "description": "Full map of CivilBoard: every screen/feature/tool with locations plus live state (document, page, paper, margins, zoom, window frame, page contents, all tool names). Call first to own the whole app.",
+             "inputSchema": schema([:])],
+            ["name": "set_paper_style",
+             "description": "Set paper style: lined (default for explanation pages), plain, grid, dotted, blank. Optional all_pages, lineSpacing, force to replace imported background. Lined ruling = 12pt x lineSpacing (18pt default).",
+             "inputSchema": schema([
+                "style": prop("string", "lined/plain/grid/dotted/blank"),
+                "all_pages": prop("boolean", "apply to all pages"),
+                "lineSpacing": prop("number", "default 1.5"),
+                "force": prop("boolean", "replace imported PDF/image background")
+             ])],
+            ["name": "get_line_grid",
+             "description": "Ruling grid of current page: spacing, line count, writable rect. line_index for write_lined starts at 0.",
+             "inputSchema": schema([:])],
+            ["name": "write_lined",
+             "description": "Write typed text snapped INTO the ruling lines (baseline on the line, never floating above), Times 12/1.5 default. Give line_index (0-based) or y fraction; optional fontSize/colorHex.",
+             "inputSchema": schema([
+                "text": prop("string", "Text to write on the line"),
+                "line_index": prop("integer", "Ruling line index, 0-based"),
+                "y": prop("number", "Or top fraction 0-1, snapped to nearest ruling"),
+                "fontSize": prop("number", "default 12"),
+                "colorHex": prop("string", "hex color")
+             ], required: ["text"])],
+            ["name": "pen_write",
+             "description": "Write with Muse's pen in beautiful handwriting (Arabic Geeza Pro / Latin Noteworthy), snapped into ruling lines, revealed letter by letter like live writing. line_index or y; optional fontSize (15), colorHex, animate (default true).",
+             "inputSchema": schema([
+                "text": prop("string", "Text to handwrite"),
+                "line_index": prop("integer", "Ruling line index, 0-based"),
+                "y": prop("number", "Or top fraction 0-1, snapped"),
+                "fontSize": prop("number", "default 15"),
+                "colorHex": prop("string", "default deep blue"),
+                "animate": prop("boolean", "letter-by-letter reveal, default true")
+             ], required: ["text"])],
+            ["name": "add_translation_under_line",
+             "description": "Place small-font translation/explanation in the empty space directly under an original line. Single: text + line_index or y. Or lines: array of {line_index|y, text}. fontSize default 9, colorHex default green. Never overlaps original text.",
+             "inputSchema": schema([
+                "text": prop("string", "Single translation text"),
+                "line_index": prop("integer", "Original line index, 0-based"),
+                "y": prop("number", "Original line top fraction 0-1"),
+                "lines": ["type": "array", "description": "Array of {line_index|y, text}",
+                          "items": ["type": "object", "properties": [
+                              "line_index": prop("integer", "0-based"),
+                              "y": prop("number", "0-1"),
+                              "text": prop("string", "translation")
+                          ], "required": ["text"]]],
+                "fontSize": prop("number", "default 9"),
+                "colorHex": prop("string", "default green")
+             ])],
+            ["name": "annotate_lines",
+             "description": "Alias of add_translation_under_line for many lines at once: lines array of {line_index|y, text} small annotations under each line.",
+             "inputSchema": schema([
+                "lines": ["type": "array", "description": "Array of {line_index|y, text}",
+                          "items": ["type": "object", "properties": [
+                              "line_index": prop("integer", "0-based"),
+                              "y": prop("number", "0-1"),
+                              "text": prop("string", "annotation")
+                          ], "required": ["text"]]],
+                "fontSize": prop("number", "default 9"),
+                "colorHex": prop("string", "hex color")
+             ], required: ["lines"])]
+        ]
+        return part1 + part2 + part3 + part4 + part5 + part6 + part7 + part8 + part9 + part10 + part11 + part12
     }
 
     // MARK: Tool implementations
@@ -1342,7 +1404,12 @@ enum MCPTools {
         let isArabic = text.unicodeScalars.contains {
             (0x0600...0x06FF).contains($0.value) || (0x0750...0x077F).contains($0.value)
         }
-        var box = BoardText(text: text, rect: rect,
+        // على الورق المسطر تجلس الكتابة داخل السطر لا فوقه.
+        var placedRect = rect
+        if page.showsWritingGuides || page.template == .lined {
+            placedRect.origin.y = snappedLineY(page: page, y: rect.minY)
+        }
+        var box = BoardText(text: text, rect: placedRect,
                             languageCode: isArabic ? "ar" : "en",
                             fontSize: fontSize,
                             isBold: boolArg(args, "bold") ?? false,
@@ -2037,10 +2104,13 @@ enum MCPTools {
         case "add_page":
             let doc = try currentDocument(session)
             let index = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
-            let newIndex = session.addPage(to: doc.id, after: index)
+            var newPage = BoardPageData()
+            newPage.template = .lined
+            newPage.showsWritingGuides = true
+            let newIndex = session.addPage(to: doc.id, after: index, page: newPage)
             session.activePageIndex = newIndex
             session.save()
-            return "أُضيفت صفحة جديدة رقم \(newIndex + 1)."
+            return "أُضيفت صفحة شرح مسطرة جديدة رقم \(newIndex + 1)."
 
         case "point_at_text":
             return try await pointAtText(session: session, args: args, persistent: false)
@@ -2279,6 +2349,9 @@ enum MCPTools {
                 return text
             }
             if let text = try await extraTool4(name: name, args: args, session: session) {
+                return text
+            }
+            if let text = try await extraTool5(name: name, args: args, session: session) {
                 return text
             }
             throw MCPToolError(message: "أداة غير معروفة: \(name)")

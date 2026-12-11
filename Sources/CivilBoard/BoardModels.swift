@@ -308,10 +308,11 @@ struct BoardText: Identifiable, Codable, Equatable {
     var alignment: BoardTextAlignment
     var forceRightToLeft: Bool?
     var styleRuns: [TextStyleRun] = []
+    var fontName: String? = nil
 
     init(id: UUID = UUID(), text: String, rect: CGRect, languageCode: String, fontSize: CGFloat = PageMetrics.fontSize,
          isBold: Bool = false, isItalic: Bool = false, isUnderlined: Bool = false, isStrikethrough: Bool = false,
-         alignment: BoardTextAlignment = .natural, forceRightToLeft: Bool? = nil, styleRuns: [TextStyleRun] = []) {
+         alignment: BoardTextAlignment = .natural, forceRightToLeft: Bool? = nil, styleRuns: [TextStyleRun] = [], fontName: String? = nil) {
         let s = rect.standardized
         self.id = id
         self.text = text
@@ -328,6 +329,7 @@ struct BoardText: Identifiable, Codable, Equatable {
         self.alignment = alignment
         self.forceRightToLeft = forceRightToLeft
         self.styleRuns = styleRuns
+        self.fontName = fontName
     }
     
     var rect: CGRect { CGRect(x: x, y: y, width: w, height: h).standardized }
@@ -352,6 +354,7 @@ struct BoardText: Identifiable, Codable, Equatable {
     var baseWritingDirection: NSWritingDirection { isArabic ? .rightToLeft : .leftToRight }
     
     var font: UIFont {
+        if let fontName, let named = UIFont(name: fontName, size: fontSize) { return named }
         let name: String
         switch (isBold, isItalic) {
         case (true, true): name = "TimesNewRomanPS-BoldItalicMT"
@@ -410,7 +413,7 @@ struct BoardText: Identifiable, Codable, Equatable {
     }
     
     private enum CodingKeys: String, CodingKey {
-        case id, text, x, y, w, h, languageCode, fontSize, isBold, isItalic, isUnderlined, isStrikethrough, alignment, forceRightToLeft, styleRuns
+        case id, text, x, y, w, h, languageCode, fontSize, isBold, isItalic, isUnderlined, isStrikethrough, alignment, forceRightToLeft, styleRuns, fontName
     }
     
     init(from decoder: Decoder) throws {
@@ -430,6 +433,7 @@ struct BoardText: Identifiable, Codable, Equatable {
         alignment = try c.decodeIfPresent(BoardTextAlignment.self, forKey: .alignment) ?? .natural
         forceRightToLeft = try c.decodeIfPresent(Bool.self, forKey: .forceRightToLeft)
         styleRuns = try c.decodeIfPresent([TextStyleRun].self, forKey: .styleRuns) ?? []
+        fontName = try c.decodeIfPresent(String.self, forKey: .fontName)
     }
     
     func encode(to encoder: Encoder) throws {
@@ -449,6 +453,7 @@ struct BoardText: Identifiable, Codable, Equatable {
         try c.encode(alignment, forKey: .alignment)
         try c.encodeIfPresent(forceRightToLeft, forKey: .forceRightToLeft)
         if !styleRuns.isEmpty { try c.encode(styleRuns, forKey: .styleRuns) }
+        try c.encodeIfPresent(fontName, forKey: .fontName)
     }
 }
 

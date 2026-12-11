@@ -296,7 +296,7 @@ struct LibraryView: View {
     
     private func thumbnailImage(for item: LibraryItem) -> UIImage? {
         if item.kind == .document, let docID = item.documentID, let doc = session.document(docID), let firstPage = doc.pages.first {
-            let thumbFormat = UIGraphicsImageRendererFormat(); thumbFormat.scale = 3; thumbFormat.opaque = true; let renderer = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 400), format: thumbFormat)
+            let thumbFormat = UIGraphicsImageRendererFormat(); thumbFormat.scale = 4; thumbFormat.opaque = true; let renderer = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 400), format: thumbFormat)
             return renderer.image { ctx in
                 UIColor.white.setFill(); ctx.fill(CGRect(x: 0, y: 0, width: 300, height: 400))
                 let scale = min(300.0 / firstPage.pageSize.width, 400.0 / firstPage.pageSize.height)
@@ -316,7 +316,7 @@ struct LibraryView: View {
             }
         }
         if item.isPDF, let url = library.fileURL(for: item), let pdfDoc = PDFDocument(url: url), let firstPage = pdfDoc.page(at: 0) {
-            let thumbFormat = UIGraphicsImageRendererFormat(); thumbFormat.scale = 3; thumbFormat.opaque = true; let renderer = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 400), format: thumbFormat)
+            let thumbFormat = UIGraphicsImageRendererFormat(); thumbFormat.scale = 4; thumbFormat.opaque = true; let renderer = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 400), format: thumbFormat)
             return renderer.image { ctx in
                 UIColor.white.setFill(); ctx.fill(CGRect(x: 0, y: 0, width: 300, height: 400))
                 let bounds = firstPage.bounds(for: .mediaBox)

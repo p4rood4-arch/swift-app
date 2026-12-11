@@ -41,13 +41,20 @@ final class BackgroundView: UIView {
         isUserInteractionEnabled = false
         contentMode = .redraw
         // رسم متجهي بدقة الشاشة الكاملة (لا صورة منخفضة مكبّرة).
-        contentScaleFactor = UIScreen.main.scale * 2
+        contentScaleFactor = UIScreen.main.scale * 3
         layer.contentsScale = contentScaleFactor
+        layer.magnificationFilter = .linear
+        layer.minificationFilter = .trilinear
     }
     
     override func draw(_ rect: CGRect) {
         super.draw(rect)
         guard let context = UIGraphicsGetCurrentContext() else { return }
+        context.interpolationQuality = .high
+        context.setAllowsAntialiasing(true)
+        context.setShouldAntialias(true)
+        context.setAllowsFontSmoothing(true)
+        context.setShouldSmoothFonts(true)
         
         context.saveGState()
         if showsWritingGuides, pageBackgroundKind == .plain { drawWritingGuides(in: context) }
@@ -466,7 +473,7 @@ final class BoardCanvasHostView: UIView {
         importedImageView.isUserInteractionEnabled = false
         importedImageView.layer.minificationFilter = .trilinear
         importedImageView.layer.magnificationFilter = .linear
-        importedImageView.layer.contentsScale = UIScreen.main.scale * 2
+        importedImageView.layer.contentsScale = UIScreen.main.scale * 3
         
         backgroundView.frame = currentPageSize.rect
         
@@ -547,13 +554,19 @@ final class BoardCanvasHostView: UIView {
         // الصفحة تُعرض مكبّرة بـ scaleEffect، لذا نرسم الخلفية والحبر
         // بدقة = دقة الشاشة × تكبير العرض حتى لا تظهر بكسلات.
         let screenScale = window?.windowScene?.screen.scale ?? UIScreen.main.scale
-        let target = min(max(screenScale * max(displayScale, 1), screenScale * 2), 6)
+        // حد أدنى 3× الشاشة وسقف 8: حاد حتى عند تكبير 3×، بلا إعادة رسم عند كل تحديث بسيط.
+        let target = min(max(screenScale * max(displayScale, 1), screenScale * 3), 8)
+        guard abs(backgroundView.contentScaleFactor - target) > 0.05 else { return }
         for view in [backgroundView, canvasView, importedImageView, shapeHandles] as [UIView] {
-            if abs(view.contentScaleFactor - target) > 0.01 { view.contentScaleFactor = target }
+            view.contentScaleFactor = target
             view.layer.contentsScale = target
             view.layer.rasterizationScale = target
+            view.layer.shouldRasterize = false
+            view.layer.magnificationFilter = .linear
+            view.layer.minificationFilter = .trilinear
         }
         layer.contentsScale = target
+        layer.shouldRasterize = false
         backgroundView.setNeedsDisplay()
     }
     

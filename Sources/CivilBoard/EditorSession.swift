@@ -539,7 +539,7 @@ final class EditorSession: ObservableObject {
             guard let pdfPage = pdfDocument.page(at: pageIndex) else { continue }
             let pdfBounds = pdfPage.bounds(for: .mediaBox)
             let logicalSize = normalizedPageSize(from: pdfBounds.size)
-            let renderScale: CGFloat = 5.0
+            let renderScale: CGFloat = 6.0
             let targetSize = CGSize(width: logicalSize.width * renderScale, height: logicalSize.height * renderScale)
             let image = renderPDFPage(pdfPage, targetSize: targetSize)
             
@@ -655,7 +655,7 @@ final class EditorSession: ObservableObject {
     }
 
     private func inkScale(for pageSize: BoardPageSize) -> CGFloat {
-        max(pageSize.width, pageSize.height) > 1000 ? 4 : 6
+        max(pageSize.width, pageSize.height) > 1000 ? 5 : 8
     }
     
     private func drawPage(_ page: BoardPageData, in context: CGContext, inkScale customScale: CGFloat? = nil, visibleRect: CGRect? = nil) {
@@ -682,12 +682,12 @@ final class EditorSession: ObservableObject {
     private func drawShapesAndTables(_ page: BoardPageData, in context: CGContext) {
         for shape in page.extras.shapes {
             let renderer = ImageRenderer(content: BoardShapeView(shape: shape).frame(width: shape.w, height: shape.h))
-            renderer.scale = 3
+            renderer.scale = 4
             if let image = renderer.uiImage { image.draw(in: shape.rect) }
         }
         for table in page.extras.tables {
             let renderer = ImageRenderer(content: BoardTableView(table: table).frame(width: table.w, height: table.h))
-            renderer.scale = 3
+            renderer.scale = 4
             if let image = renderer.uiImage { image.draw(in: table.rect) }
         }
     }
