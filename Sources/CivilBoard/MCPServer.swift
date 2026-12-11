@@ -2029,6 +2029,12 @@ struct MuseChatPanelView: View {
     var onDragHeight: ((CGFloat) -> Void)? = nil
     var onDragEnded: (() -> Void)? = nil
     var onSnapToHalf: (() -> Void)? = nil
+    var onMove: ((CGSize) -> Void)? = nil
+    var onMoveEnded: (() -> Void)? = nil
+    var onResize: ((CGSize, Bool) -> Void)? = nil
+    var onResizeEnded: (() -> Void)? = nil
+    var isMinimized: Bool = false
+    var onToggleMinimize: (() -> Void)? = nil
 
     @ObservedObject private var relay = MuseRelayManager.shared
     @ObservedObject private var server = MCPServerManager.shared
@@ -2062,6 +2068,9 @@ struct MuseChatPanelView: View {
             applyWebDraftDiff(from: oldValue, to: newValue)
         }
         .background(Color(uiColor: .systemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .overlay(alignment: .bottomTrailing) { resizeHandle(leading: false) }
+        .overlay(alignment: .bottomLeading) { resizeHandle(leading: true) }
         .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
         .environment(\.layoutDirection, .rightToLeft)
         .sheet(isPresented: $showSettings) {
@@ -2111,6 +2120,19 @@ struct MuseChatPanelView: View {
         }
     }
 
+    private func resizeHandle(leading: Bool) -> some View {
+        Circle().fill(Color.accentColor.opacity(0.85))
+            .frame(width: 22, height: 22)
+            .overlay(Image(systemName: leading ? "arrow.down.left" : "arrow.down.right")
+                .font(.system(size: 10, weight: .bold)).foregroundStyle(.white))
+            .padding(6)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 1)
+                .onChanged { onResize?($0.translation, leading) }
+                .onEnded { _ in onResizeEnded?() })
+            .accessibilityLabel("تغيير حجم نافذة Muse بحرية")
+    }
+
     /// مقبض فاصل تقسيم الشاشة: اسحبه لتغيير النسبة، وانقره نقراً مزدوجاً للعودة إلى النصف تماماً.
     private var splitDivider: some View {
         ZStack {
@@ -2140,7 +2162,13 @@ struct MuseChatPanelView: View {
                     .foregroundStyle(Color.accentColor)
                     .frame(width: 40, height: 40)
             }
-            .accessibilityLabel("تصغير نافذة Muse")
+            .accessibilityLabel("إغلاق نافذة Muse")
+            Button { onToggleMinimize?() } label: {
+                Image(systemName: isMinimized ? "arrow.up.left.and.arrow.down.right.circle.fill" : "minus.circle.fill")
+                    .font(.system(size: 24)).foregroundStyle(Color.orange)
+                    .frame(width: 38, height: 40)
+            }
+            .accessibilityLabel(isMinimized ? "استعادة حجم نافذة Muse" : "تصغير نافذة Muse إلى نافذة عائمة صغيرة")
             Image(systemName: "sparkles").foregroundStyle(Color.accentColor)
             VStack(alignment: .leading, spacing: 1) {
                 Text("Muse").font(.headline)
@@ -2186,9 +2214,10 @@ struct MuseChatPanelView: View {
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 8)
-                .onChanged { value in onDragHeight?(value.translation.height) }
-                .onEnded { _ in onDragEnded?() }
+                .onChanged { value in onMove?(value.translation) }
+                .onEnded { _ in onMoveEnded?() }
         )
+        .onTapGesture(count: 2) { onSnapToHalf?() }
     }
 
     private var messagesList: some View {

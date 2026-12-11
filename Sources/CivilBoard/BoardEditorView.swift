@@ -44,8 +44,13 @@ struct BoardEditorView: View {
     @State private var showTableGallery = false
     @State private var showMCPPanel = false
     @StateObject private var lessonRecorder = LessonVideoRecorder.shared
-    @State private var musePanelFraction: CGFloat = 0.5
-    @State private var musePanelDragStart: CGFloat? = nil
+    @AppStorage("CivilBoard.Claude.FrameX") private var museFX: Double = 0
+    @AppStorage("CivilBoard.Claude.FrameY") private var museFY: Double = 0
+    @AppStorage("CivilBoard.Claude.FrameW") private var museFW: Double = 1
+    @AppStorage("CivilBoard.Claude.FrameH") private var museFH: Double = 0.5
+    @AppStorage("CivilBoard.Claude.Minimized") private var museMinimized: Bool = false
+    @AppStorage("CivilBoard.Claude.PrevFrame") private var musePrevFrame: String = ""
+    @State private var museDragStart: [Double]? = nil
     @StateObject private var mcpServer = MCPServerManager.shared
     @StateObject private var museRelay = MuseRelayManager.shared
     @StateObject private var audioRecorder = AudioAnchorRecorder.shared
@@ -103,25 +108,56 @@ struct BoardEditorView: View {
             if activeTextId == nil { bottomToolbar }
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
-        .overlay(alignment: .top) {
+        .overlay {
             if showMCPPanel {
                 GeometryReader { geometry in
-                    // تقسيم شاشة حقيقي: Muse في النصف العلوي تماماً (50%) والملف تحتها،
-                    // ومقبض الفاصل أسفل اللوحة للسحب وتغيير النسبة.
-                    MuseChatPanelView(onClose: { withAnimation { showMCPPanel = false } }, onDragHeight: { delta in
-                        if musePanelDragStart == nil { musePanelDragStart = musePanelFraction }
-                        let start = musePanelDragStart ?? musePanelFraction
-                        musePanelFraction = min(max(start + delta / max(geometry.size.height, 1), 0.25), 0.9)
-                    }, onDragEnded: { musePanelDragStart = nil }, onSnapToHalf: {
-                        musePanelDragStart = nil
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { musePanelFraction = 0.5 }
-                    })
-                    .frame(height: geometry.size.height * musePanelFraction)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    let W = geometry.size.width, H = geometry.size.height
+                    MuseChatPanelView(onClose: { withAnimation { showMCPPanel = false } },
+                        onDragHeight: { delta in
+                            if museDragStart == nil { museDragStart = [museFX, museFY, museFW, museFH] }
+                            let st = museDragStart ?? [museFX, museFY, museFW, museFH]
+                            museFH = min(max(st[3] + Double(delta / max(H, 1)), 0.18), 1)
+                        }, onDragEnded: { museDragStart = nil }, onSnapToHalf: {
+                            museDragStart = nil; museMinimized = false
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                                museFX = 0; museFY = 0; museFW = 1; museFH = 0.5
+                            }
+                        }, onMove: { t in
+                            if museDragStart == nil { museDragStart = [museFX, museFY, museFW, museFH] }
+                            let st = museDragStart ?? [museFX, museFY, museFW, museFH]
+                            museFX = min(max(st[0] + Double(t.width / max(W, 1)), 0), max(1 - museFW, 0))
+                            museFY = min(max(st[1] + Double(t.height / max(H, 1)), 0), max(1 - museFH, 0))
+                        }, onMoveEnded: { museDragStart = nil },
+                        onResize: { t, leading in
+                            if museDragStart == nil { museDragStart = [museFX, museFY, museFW, museFH] }
+                            let st = museDragStart ?? [museFX, museFY, museFW, museFH]
+                            let dw = Double(t.width / max(W, 1)) * (leading ? -1 : 1)
+                            museFW = min(max(st[2] + dw, 0.24), 1 - (leading ? 0 : st[0]))
+                            if leading { museFX = min(max(st[0] + st[2] - museFW, 0), 1 - museFW) }
+                            museFH = min(max(st[3] + Double(t.height / max(H, 1)), 0.18), 1 - st[1])
+                        }, onResizeEnded: { museDragStart = nil },
+                        isMinimized: museMinimized,
+                        onToggleMinimize: {
+                            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                                if museMinimized {
+                                    let v = musePrevFrame.split(separator: ",").compactMap { Double($0) }
+                                    if v.count == 4 { museFX = v[0]; museFY = v[1]; museFW = v[2]; museFH = v[3] }
+                                    museMinimized = false
+                                } else {
+                                    musePrevFrame = "\(museFX),\(museFY),\(museFW),\(museFH)"
+                                    museFX = 0.02; museFY = 0.06; museFW = 0.34; museFH = 0.32
+                                    museMinimized = true
+                                }
+                            }
+                        })
+                    .frame(width: W * CGFloat(museFW), height: H * CGFloat(museFH))
+                    .position(x: W * CGFloat(museFX + museFW / 2), y: H * CGFloat(museFY + museFH / 2))
+                    .transition(.opacity)
                 }
             }
         }
-        .preferredColorScheme(.light)
+        .preferredColorScheme
+(.light)
         .environment(\.layoutDirection, .rightToLeft)
         .sheet(isPresented: $showPenSettings) { PenSettingsView(penColor: $penColor, fingerDrawing: $fingerDrawing, shapeRecognitionEnabled: $shapeRecognitionEnabled, handwritingEnabled: $handwritingEnabled, recognitionLanguage: $recognitionLanguage, highlighterWidthReadOnly: highlighterWidth, toolbarOrderString: $toolbarOrderString) }
         .sheet(isPresented: $showHighlighterSettings) { HighlighterSettingsView(highlighterColor: $highlighterColor, highlighterWidth: $highlighterWidth, eraseHighlighterWithEraser: $eraseHighlighterWithEraser) }
@@ -289,8 +325,6 @@ struct BoardEditorView: View {
             editorToolbarButton(selected: showMCPPanel, icon: "sparkles", action: {
                 commitPageText()
                 mcpServer.start()
-                musePanelDragStart = nil
-                if !showMCPPanel { musePanelFraction = 0.5 }
                 withAnimation { showMCPPanel.toggle() }
             }, longPress: {
                 mcpServer.start()
