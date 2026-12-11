@@ -8,6 +8,10 @@ let package = Package(
         .iOS("17.0")
     ],
     products: [
+        .library(
+            name: "AppModule",
+            targets: ["AppModule"]
+        ),
         .iOSApplication(
             name: "CivilBoard",
             targets: ["AppModule"],
@@ -34,7 +38,7 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "AppModule",
-            path: "App"
+            path: "Sources/AppModule"
         )
     ]
 )

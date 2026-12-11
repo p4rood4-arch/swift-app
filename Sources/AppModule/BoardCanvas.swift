@@ -1,0 +1,1419 @@
+import SwiftUI
+import UIKit
+import PencilKit
+
+// MARK: - Clipped Canvas View
+final class ClippedCanvasView: PKCanvasView {
+    var clipRect: CGRect = .zero
+    
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        if clipRect == .zero { return super.point(inside: point, with: event) }
+        return super.point(inside: point, with: event) && clipRect.contains(point)
+    }
+}
+
+// MARK: - Page background
+final class BackgroundView: UIView {
+    var extras = PageExtras() { didSet { if oldValue != extras { setNeedsDisplay() } } }
+    var pageNumber = 1 { didSet { if oldValue != pageNumber { setNeedsDisplay() } } }
+    var pageSize = BoardPageSize.a4 { didSet { if oldValue != pageSize { frame = pageSize.rect; setNeedsDisplay() } } }
+    var pageBackgroundKind: BoardPageBackgroundKind = .plain { didSet { if oldValue != pageBackgroundKind { setNeedsDisplay() } } }
+    var showsWritingGuides = true { didSet { if oldValue != showsWritingGuides { setNeedsDisplay() } } }
+    var margins = PageMargins.default { didSet { if oldValue != margins { setNeedsDisplay() } } }
+    var guides = PageGuides.default { didSet { if oldValue != guides { setNeedsDisplay() } } }
+    var lineSpacing: CGFloat = 1.5 { didSet { if oldValue != lineSpacing { setNeedsDisplay() } } }
+    var showsMarginGuides = false { didSet { if oldValue != showsMarginGuides { setNeedsDisplay() } } }
+    var template: PageTemplate? { didSet { if oldValue != template { setNeedsDisplay() } } }
+    
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        configure()
+    }
+    
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configure()
+    }
+    
+    private func configure() {
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+        contentMode = .redraw
+    }
+    
+    override func draw(_ rect: CGRect) {
+        super.draw(rect)
+        guard let context = UIGraphicsGetCurrentContext() else { return }
+        
+        context.saveGState()
+        if showsWritingGuides, pageBackgroundKind == .plain { drawWritingGuides(in: context) }
+        
+        if showsMarginGuides {
+            drawMarginBoundaries(in: context)
+        }
+        
+        if let template, pageBackgroundKind == .plain { drawTemplate(template, in: context) }
+        drawHighlights(in: context)
+        drawTypedTexts(in: context)
+        drawPageNumber(in: context)
+        context.restoreGState()
+    }
+    
+    private func drawMarginBoundaries(in context: CGContext) {
+        let writable = PageMetrics.writableRect(for: pageSize, margins: margins)
+        context.saveGState()
+        context.setStrokeColor(UIColor.systemOrange.withAlphaComponent(0.6).cgColor)
+        context.setLineDash(phase: 0, lengths: [6, 4])
+        context.setLineWidth(1.5)
+        
+        context.stroke(writable)
+        
+        context.setFillColor(UIColor.systemOrange.withAlphaComponent(0.05).cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: pageSize.width, height: writable.minY))
+        context.fill(CGRect(x: 0, y: writable.maxY, width: pageSize.width, height: pageSize.height - writable.maxY))
+        context.fill(CGRect(x: 0, y: writable.minY, width: writable.minX, height: writable.height))
+        context.fill(CGRect(x: writable.maxX, y: writable.minY, width: pageSize.width - writable.maxX, height: writable.height))
+        
+        context.restoreGState()
+    }
+    
+    private func drawWritingGuides(in context: CGContext) {
+        let writable = PageMetrics.writableRect(for: pageSize, margins: margins)
+        context.saveGState()
+        context.setStrokeColor(UIColor.systemBlue.withAlphaComponent(0.10).cgColor)
+        context.setLineWidth(0.55)
+        
+        let rowHeight: CGFloat = PageMetrics.fontSize * lineSpacing
+        let rowCount: Int = max(Int(writable.height / rowHeight), 1)
+        for index in 0...rowCount {
+            let y: CGFloat = writable.minY + CGFloat(index) * rowHeight
+            context.move(to: CGPoint(x: writable.minX, y: y))
+            context.addLine(to: CGPoint(x: writable.maxX, y: y))
+        }
+        context.strokePath()
+        
+        context.restoreGState()
+    }
+    
+    private func drawTemplate(_ template: PageTemplate, in context: CGContext) {
+        let writable = PageMetrics.writableRect(for: pageSize, margins: margins)
+        context.saveGState()
+        context.clip(to: writable)
+        context.setStrokeColor(UIColor.systemBlue.withAlphaComponent(0.14).cgColor)
+        context.setLineWidth(0.6)
+        let step: CGFloat = PageMetrics.fontSize * lineSpacing
+        switch template {
+        case .grid:
+            var x = writable.minX
+            while x <= writable.maxX { context.move(to: CGPoint(x: x, y: writable.minY)); context.addLine(to: CGPoint(x: x, y: writable.maxY)); x += step }
+            var y = writable.minY
+            while y <= writable.maxY { context.move(to: CGPoint(x: writable.minX, y: y)); context.addLine(to: CGPoint(x: writable.maxX, y: y)); y += step }
+            context.strokePath()
+        case .dotted:
+            context.setFillColor(UIColor.systemBlue.withAlphaComponent(0.25).cgColor)
+            var y = writable.minY
+            while y <= writable.maxY {
+                var x = writable.minX
+                while x <= writable.maxX { context.fillEllipse(in: CGRect(x: x - 1, y: y - 1, width: 2, height: 2)); x += step }
+                y += step
+            }
+        case .cornell:
+            let dividerX = writable.minX + writable.width * 0.3
+            context.move(to: CGPoint(x: dividerX, y: writable.minY)); context.addLine(to: CGPoint(x: dividerX, y: writable.maxY - step * 4))
+            context.move(to: CGPoint(x: writable.minX, y: writable.maxY - step * 4)); context.addLine(to: CGPoint(x: writable.maxX, y: writable.maxY - step * 4))
+            context.strokePath()
+        case .planner:
+            context.move(to: CGPoint(x: writable.midX, y: writable.minY)); context.addLine(to: CGPoint(x: writable.midX, y: writable.maxY))
+            context.strokePath()
+        case .todo:
+            var y = writable.minY + step
+            while y <= writable.maxY {
+                context.stroke(CGRect(x: writable.maxX - step * 0.7, y: y - step * 0.75, width: step * 0.55, height: step * 0.55))
+                y += step
+            }
+        case .blank, .lined, .lecture, .meeting, .diary:
+            break
+        }
+        context.restoreGState()
+    }
+
+    private func drawHighlights(in context: CGContext) {
+        let pageRect = pageSize.rect
+        context.saveGState()
+        context.clip(to: pageRect)
+        
+        for highlight in extras.highlights {
+            let clipped = highlight.rect.standardized.intersection(pageRect)
+            guard !clipped.isNull, !clipped.isEmpty else { continue }
+            highlight.color.withAlphaComponent(0.34).setFill()
+            context.fill(clipped)
+        }
+        context.restoreGState()
+    }
+    
+    private func drawTypedTexts(in context: CGContext) {
+        context.saveGState()
+        context.clip(to: pageSize.rect)
+        
+        for text in extras.texts {
+            text.draw(lineSpacing: lineSpacing)
+        }
+        context.restoreGState()
+    }
+    
+    private func drawPageNumber(in context: CGContext) {
+        let numberRect = PageMetrics.pageNumberRect(for: pageSize, margins: margins)
+        guard numberRect.minY < pageSize.height else { return }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        let font = UIFont(name: "TimesNewRomanPSMT", size: PageMetrics.fontSize) ?? UIFont.systemFont(ofSize: PageMetrics.fontSize)
+        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor.darkGray, .paragraphStyle: paragraph]
+        NSString(string: "\(max(pageNumber, 1))").draw(in: numberRect, withAttributes: attributes)
+    }
+}
+
+// MARK: - Immediate stroke gesture
+final class ImmediateStrokeGestureRecognizer: UIGestureRecognizer {
+    private var tracked: UITouch?
+    private(set) var startPoint: CGPoint = .zero
+    private(set) var currentPoint: CGPoint = .zero
+    var fingerMovementThreshold: CGFloat = 3
+    
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        if tracked != nil { return }
+        guard touches.count == 1, let touch = touches.first else { state = .failed; return }
+        tracked = touch
+        startPoint = touch.location(in: view)
+        currentPoint = startPoint
+        if touch.type == .pencil { state = .began }
+    }
+    
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let touch = tracked, touches.contains(touch) else { return }
+        currentPoint = touch.location(in: view)
+        switch state {
+        case .possible:
+            if hypot(currentPoint.x - startPoint.x, currentPoint.y - startPoint.y) >= fingerMovementThreshold { state = .began }
+        case .began, .changed:
+            state = .changed
+        default:
+            break
+        }
+    }
+    
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let touch = tracked, touches.contains(touch) else { return }
+        currentPoint = touch.location(in: view)
+        state = (state == .possible) ? .failed : .ended
+    }
+    
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let touch = tracked, touches.contains(touch) else { return }
+        state = (state == .possible) ? .failed : .cancelled
+    }
+    
+    override func reset() { tracked = nil }
+}
+
+// MARK: - Stroke eraser
+enum StrokeEraser {
+    static func erase(in drawing: PKDrawing, along rects: [CGRect]) -> (PKDrawing, Bool) {
+        guard !drawing.strokes.isEmpty, !rects.isEmpty else { return (drawing, false) }
+        let union = rects.reduce(CGRect.null) { $0.union($1) }
+        var result: [PKStroke] = []
+        result.reserveCapacity(drawing.strokes.count)
+        var changed = false
+        
+        for stroke in drawing.strokes {
+            guard stroke.renderBounds.intersects(union) else {
+                result.append(stroke)
+                continue
+            }
+            if let pieces = split(stroke: stroke, rects: rects) {
+                result.append(contentsOf: pieces)
+                changed = true
+            } else {
+                result.append(stroke)
+            }
+        }
+        return changed ? (PKDrawing(strokes: result), true) : (drawing, false)
+    }
+    
+    private static func split(stroke: PKStroke, rects: [CGRect]) -> [PKStroke]? {
+        let transform = stroke.transform
+        let points = Array(stroke.path.interpolatedPoints(by: .distance(1.5)))
+        guard !points.isEmpty else { return nil }
+        
+        var touched = false
+        var runs: [[PKStrokePoint]] = []
+        var current: [PKStrokePoint] = []
+        
+        for point in points {
+            let world = point.location.applying(transform)
+            let reach = max(point.size.width, point.size.height) * 0.25
+            let hit = rects.contains { $0.insetBy(dx: -reach, dy: -reach).contains(world) }
+            if hit {
+                touched = true
+                if !current.isEmpty { runs.append(current); current = [] }
+            } else {
+                current.append(point)
+            }
+        }
+        if !current.isEmpty { runs.append(current) }
+        guard touched else { return nil }
+        
+        return runs.compactMap { run in
+            guard run.count >= 2 else { return nil }
+            let path = PKStrokePath(controlPoints: run, creationDate: stroke.path.creationDate)
+            return PKStroke(ink: stroke.ink, path: path, transform: transform, mask: stroke.mask)
+        }
+    }
+}
+
+// MARK: - Shape resize handles
+final class ShapeHandlesOverlay: UIView {
+    enum Handle: CaseIterable { case topLeft, top, topRight, right, bottomRight, bottom, bottomLeft, left }
+    
+    var onBegan: (() -> Void)?
+    var onMoved: ((Handle, CGPoint) -> Void)?
+    var onEnded: (() -> Void)?
+    var onMoveBegan: (() -> Void)?
+    var onMoveChanged: ((CGSize) -> Void)?
+    var onMoveEnded: (() -> Void)?
+    
+    private let outline = CAShapeLayer()
+    private var handleViews: [(Handle, UIView)] = []
+    private(set) var contentRect: CGRect = .null
+    private let visualSize: CGFloat = 14
+    private let touchSize: CGFloat = 40
+    
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isHidden = true
+        
+        outline.fillColor = UIColor.clear.cgColor
+        outline.strokeColor = UIColor.systemBlue.withAlphaComponent(0.85).cgColor
+        outline.lineWidth = 1
+        outline.lineDashPattern = [5, 4]
+        layer.addSublayer(outline)
+        
+        let bodyPan = UIPanGestureRecognizer(target: self, action: #selector(handleBodyPan(_:)))
+        bodyPan.maximumNumberOfTouches = 1
+        bodyPan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue), NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        addGestureRecognizer(bodyPan)
+        
+        for handle in Handle.allCases {
+            let container = UIView(frame: CGRect(x: 0, y: 0, width: touchSize, height: touchSize))
+            container.backgroundColor = .clear
+            let dot = UIView(frame: CGRect(x: (touchSize - visualSize) / 2, y: (touchSize - visualSize) / 2, width: visualSize, height: visualSize))
+            dot.backgroundColor = .white
+            dot.layer.cornerRadius = visualSize / 2
+            dot.layer.borderWidth = 2
+            dot.layer.borderColor = UIColor.systemBlue.cgColor
+            dot.isUserInteractionEnabled = false
+            container.addSubview(dot)
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            pan.maximumNumberOfTouches = 1
+            container.addGestureRecognizer(pan)
+            addSubview(container)
+            handleViews.append((handle, container))
+        }
+    }
+    
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    
+    func show(rect: CGRect) {
+        contentRect = rect
+        isHidden = false
+        layoutHandles()
+    }
+    
+    func hide() {
+        isHidden = true
+        contentRect = .null
+    }
+    
+    /// نقاط حدود الشكل نفسه (نسبةً إلى الإطار) لتمكين سحب الشكل بالقلم عند لمس خطه مباشرة.
+    private var normalizedOutline: [CGPoint] = []
+    
+    func setOutline(_ points: [CGPoint], in rect: CGRect) {
+        guard !rect.isNull else { normalizedOutline = []; return }
+        let w = max(rect.width, 1), h = max(rect.height, 1)
+        normalizedOutline = points.map { CGPoint(x: ($0.x - rect.minX) / w, y: ($0.y - rect.minY) / h) }
+    }
+    
+    func isNearOutline(_ point: CGPoint, tolerance: CGFloat = 18) -> Bool {
+        guard !isHidden, !contentRect.isNull else { return false }
+        let r = contentRect
+        if normalizedOutline.isEmpty {
+            let outer = r.insetBy(dx: -tolerance, dy: -tolerance)
+            let inner = r.insetBy(dx: tolerance, dy: tolerance)
+            return outer.contains(point) && !(inner.width > 0 && inner.height > 0 && inner.contains(point))
+        }
+        let w = max(r.width, 1), h = max(r.height, 1)
+        for n in normalizedOutline {
+            let p = CGPoint(x: r.minX + n.x * w, y: r.minY + n.y * h)
+            if hypot(p.x - point.x, p.y - point.y) <= tolerance { return true }
+        }
+        return false
+    }
+    
+    func isOverHandle(_ point: CGPoint) -> Bool {
+        guard !isHidden else { return false }
+        return handleViews.contains { $0.1.frame.contains(point) }
+    }
+    
+    /// هل النقطة داخل إطار الشكل المحدد (للتحريك بالسحب من أي موضع داخله)؟
+    func isOverBody(_ point: CGPoint) -> Bool {
+        guard !isHidden, !contentRect.isNull else { return false }
+        return contentRect.insetBy(dx: -12, dy: -12).contains(point)
+    }
+    
+    @objc private func handleBodyPan(_ gesture: UIPanGestureRecognizer) {
+        switch gesture.state {
+        case .began: onMoveBegan?()
+        case .changed:
+            let t = gesture.translation(in: self)
+            onMoveChanged?(CGSize(width: t.x, height: t.y))
+        case .ended, .cancelled, .failed: onMoveEnded?()
+        default: break
+        }
+    }
+    
+    private func layoutHandles() {
+        guard !contentRect.isNull else { return }
+        let r = contentRect
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        outline.path = UIBezierPath(rect: r).cgPath
+        CATransaction.commit()
+        
+        for (handle, view) in handleViews {
+            let point: CGPoint
+            switch handle {
+            case .topLeft: point = CGPoint(x: r.minX, y: r.minY)
+            case .top: point = CGPoint(x: r.midX, y: r.minY)
+            case .topRight: point = CGPoint(x: r.maxX, y: r.minY)
+            case .right: point = CGPoint(x: r.maxX, y: r.midY)
+            case .bottomRight: point = CGPoint(x: r.maxX, y: r.maxY)
+            case .bottom: point = CGPoint(x: r.midX, y: r.maxY)
+            case .bottomLeft: point = CGPoint(x: r.minX, y: r.maxY)
+            case .left: point = CGPoint(x: r.minX, y: r.midY)
+            }
+            view.center = point
+        }
+    }
+    
+    @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
+        guard let entry = handleViews.first(where: { $0.1 === gesture.view }) else { return }
+        switch gesture.state {
+        case .began:
+            onBegan?()
+            onMoved?(entry.0, gesture.location(in: self))
+        case .changed:
+            onMoved?(entry.0, gesture.location(in: self))
+        case .ended, .cancelled, .failed:
+            onEnded?()
+        default:
+            break
+        }
+    }
+    
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden else { return nil }
+        for (_, view) in handleViews where view.frame.contains(point) {
+            return view
+        }
+        if let touch = event?.allTouches?.first, touch.type == .pencil { return isNearOutline(point) ? self : nil }
+        return isOverBody(point) ? self : nil
+    }
+}
+
+// MARK: - Canvas host
+final class BoardCanvasHostView: UIView {
+    let importedImageView = UIImageView()
+    let backgroundView = BackgroundView()
+    let liveHighlightView = UIView()
+    let canvasView = ClippedCanvasView()
+    let shapeHandles = ShapeHandlesOverlay()
+    let eraserCursorView = UIView()
+    private(set) var currentPageSize = BoardPageSize.a4
+    private var appliedBackgroundData: Data?
+    
+    private let marginMaskLayer = CAShapeLayer()
+    
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        configure()
+    }
+    
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configure()
+    }
+    
+    private func configure() {
+        backgroundColor = .white
+        clipsToBounds = true
+        
+        importedImageView.frame = currentPageSize.rect
+        importedImageView.contentMode = .scaleToFill
+        importedImageView.isUserInteractionEnabled = false
+        
+        backgroundView.frame = currentPageSize.rect
+        
+        liveHighlightView.isHidden = true
+        liveHighlightView.isUserInteractionEnabled = false
+        
+        canvasView.frame = currentPageSize.rect
+        canvasView.backgroundColor = .clear
+        canvasView.isOpaque = false
+        canvasView.isScrollEnabled = false
+        canvasView.alwaysBounceHorizontal = false
+        canvasView.alwaysBounceVertical = false
+        canvasView.showsHorizontalScrollIndicator = false
+        canvasView.showsVerticalScrollIndicator = false
+        canvasView.minimumZoomScale = 1
+        canvasView.maximumZoomScale = 1
+        canvasView.bouncesZoom = false
+        canvasView.contentInset = .zero
+        canvasView.contentOffset = .zero
+        canvasView.contentSize = currentPageSize.cgSize
+        
+        marginMaskLayer.fillColor = UIColor.white.cgColor
+        canvasView.layer.mask = marginMaskLayer
+        
+        shapeHandles.frame = currentPageSize.rect
+        
+        eraserCursorView.isHidden = true
+        eraserCursorView.isUserInteractionEnabled = false
+        eraserCursorView.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.12)
+        eraserCursorView.layer.borderColor = UIColor.systemBlue.cgColor
+        eraserCursorView.layer.borderWidth = 1.5
+        
+        addSubview(importedImageView)
+        addSubview(backgroundView)
+        addSubview(liveHighlightView)
+        addSubview(canvasView)
+        addSubview(shapeHandles)
+        addSubview(eraserCursorView)
+    }
+    
+    func applyBackground(_ background: BoardPageBackground) {
+        backgroundView.pageBackgroundKind = background.kind
+        let data = background.kind == .plain ? nil : background.imageData
+        guard data != appliedBackgroundData else { return }
+        appliedBackgroundData = data
+        guard let data else {
+            importedImageView.image = nil
+            return
+        }
+        importedImageView.image = RenderCache.shared.image("bg-\(data.count)-\(data.hashValue)-\(data.suffix(512).hashValue)") { UIImage(data: data) }
+    }
+    
+    func applyPageSize(_ pageSize: BoardPageSize) {
+        guard currentPageSize != pageSize else { return }
+        currentPageSize = pageSize
+        backgroundView.pageSize = pageSize
+        
+        frame.size = pageSize.cgSize
+        importedImageView.frame = pageSize.rect
+        backgroundView.frame = pageSize.rect
+        canvasView.frame = pageSize.rect
+        canvasView.contentSize = pageSize.cgSize
+        canvasView.contentOffset = .zero
+        shapeHandles.frame = pageSize.rect
+        
+        setNeedsLayout()
+    }
+    
+    func applyMargins(_ margins: PageMargins) {
+        let rect = PageMetrics.writableRect(for: currentPageSize, margins: margins)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        marginMaskLayer.path = UIBezierPath(rect: rect).cgPath
+        CATransaction.commit()
+    }
+    
+    func applyRenderScale(_ displayScale: CGFloat) {
+        let screenScale = window?.windowScene?.screen.scale ?? 2
+        let target = min(max(screenScale * max(displayScale, 1), screenScale), 5)
+        if abs(backgroundView.contentScaleFactor - target) > 0.01 {
+            backgroundView.contentScaleFactor = target
+            backgroundView.setNeedsDisplay()
+        }
+        if abs(canvasView.contentScaleFactor - target) > 0.01 {
+            canvasView.contentScaleFactor = target
+        }
+    }
+    
+    func showEraser(at point: CGPoint, side: CGFloat) {
+        eraserCursorView.frame = CGRect(x: point.x - side / 2, y: point.y - side / 2, width: side, height: side)
+        eraserCursorView.isHidden = false
+    }
+    
+    func hideEraser() { eraserCursorView.isHidden = true }
+    
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        importedImageView.frame = currentPageSize.rect
+        backgroundView.frame = currentPageSize.rect
+        canvasView.frame = currentPageSize.rect
+        canvasView.contentSize = currentPageSize.cgSize
+        shapeHandles.frame = currentPageSize.rect
+    }
+}
+
+// MARK: - PencilKit bridge
+struct BoardCanvasRepresentable: UIViewRepresentable {
+    let drawingData: Data
+    let extras: PageExtras
+    let pageSize: BoardPageSize
+    let pageBackground: BoardPageBackground
+    let showsWritingGuides: Bool
+    let margins: PageMargins
+    let guides: PageGuides
+    let lineSpacing: CGFloat
+    let showsMarginGuides: Bool
+    let displayScale: CGFloat
+    var template: PageTemplate? = nil
+    
+    let tool: BoardTool
+    let inkColor: UIColor
+    let highlighterColor: UIColor
+    let highlighterWidth: CGFloat
+    let eraserSide: CGFloat
+    let eraseHighlighterWithEraser: Bool
+    
+    let fingerDrawing: Bool
+    let shapeRecognitionEnabled: Bool
+    let handwritingEnabled: Bool
+    let recognitionLanguage: String
+    
+    let onDrawingDataChange: (Data) -> Void
+    let onExtrasChange: (PageExtras) -> Void
+    let onRecognitionMessage: (String) -> Void
+    /// نص مُتعرَّف عليه من خط اليد + موضعه في الصفحة ليُدرج ضمن نص الصفحة.
+    var onRecognizedText: ((String, CGPoint) -> Void)? = nil
+    /// السماح بالكتابة بقلم Apple Pencil أثناء فتح الكيبورد (للتحويل إلى نص).
+    var inkWhileTyping: Bool = false
+    /// ضغطة مطوّلة بإصبع على الصفحة أثناء أداة التحديد (بإحداثيات الصفحة).
+    var onLongPress: ((CGPoint) -> Void)? = nil
+    /// سحب التحديد بالإصبع أو بقلم Apple Pencil أثناء أداة التحديد: (نقطة البداية، النقطة الحالية، انتهى؟) بإحداثيات الصفحة.
+    var onSelectionDrag: ((CGPoint, CGPoint, Bool) -> Void)? = nil
+    
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+    
+    func makeUIView(context: Context) -> BoardCanvasHostView {
+        let host = BoardCanvasHostView(frame: pageSize.rect)
+        host.applyPageSize(pageSize)
+        host.canvasView.delegate = context.coordinator
+        let initial = (try? PKDrawing(data: drawingData)) ?? PKDrawing()
+        host.canvasView.drawing = initial
+        context.coordinator.host = host
+        context.coordinator.lastSyncedData = drawingData
+        context.coordinator.lastProcessedStrokeCount = initial.strokes.count
+        context.coordinator.install(on: host)
+        configure(host, coordinator: context.coordinator)
+        return host
+    }
+    
+    func updateUIView(_ host: BoardCanvasHostView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.parent = self
+        host.applyPageSize(pageSize)
+        configure(host, coordinator: coordinator)
+        
+        if !coordinator.isApplyingChange, !coordinator.isInteracting, drawingData != coordinator.lastSyncedData {
+            let incoming = (try? PKDrawing(data: drawingData)) ?? PKDrawing()
+            coordinator.isApplyingChange = true
+            host.canvasView.drawing = incoming
+            coordinator.lastProcessedStrokeCount = incoming.strokes.count
+            coordinator.isApplyingChange = false
+            coordinator.lastSyncedData = drawingData
+            host.shapeHandles.hide()
+        }
+    }
+    
+    private func configure(_ host: BoardCanvasHostView, coordinator: Coordinator) {
+        var backgroundExtras = extras
+        backgroundExtras.images = []
+        
+        host.applyRenderScale(displayScale)
+        host.backgroundView.pageSize = pageSize
+        host.applyBackground(pageBackground)
+        host.backgroundView.showsWritingGuides = showsWritingGuides
+        host.backgroundView.margins = margins
+        host.backgroundView.guides = guides
+        host.backgroundView.lineSpacing = lineSpacing
+        host.backgroundView.showsMarginGuides = showsMarginGuides
+        host.backgroundView.template = template
+        host.backgroundView.extras = backgroundExtras
+        host.backgroundView.pageNumber = extras.pageNumber
+        
+        host.canvasView.clipRect = PageMetrics.writableRect(for: pageSize, margins: margins)
+        host.applyMargins(margins)
+        
+        let policy: PKCanvasViewDrawingPolicy = fingerDrawing ? .anyInput : .pencilOnly
+        if host.canvasView.drawingPolicy != policy { host.canvasView.drawingPolicy = policy }
+        
+        let effectiveTool: BoardTool = (inkWhileTyping && handwritingEnabled && (tool == .select || tool == .none)) ? .pen : tool
+        switch effectiveTool {
+        case .pen:
+            if !host.canvasView.isUserInteractionEnabled { host.canvasView.isUserInteractionEnabled = true }
+            let inkKey = inkColor.hexString
+            if coordinator.appliedInkKey != inkKey {
+                host.canvasView.tool = PKInkingTool(.pen, color: inkColor, width: 3)
+                coordinator.appliedInkKey = inkKey
+            }
+        case .highlighter, .select, .mouse, .none:
+            if host.canvasView.isUserInteractionEnabled { host.canvasView.isUserInteractionEnabled = false }
+        }
+        if effectiveTool != .pen { host.shapeHandles.hide() }
+        
+        coordinator.syncGestures(host: host, tool: effectiveTool, fingerDrawing: fingerDrawing)
+        coordinator.lastTool = effectiveTool
+    }
+    
+    final class Coordinator: NSObject, PKCanvasViewDelegate, UIGestureRecognizerDelegate {
+        var parent: BoardCanvasRepresentable
+        weak var host: BoardCanvasHostView?
+        
+        var lastTool: BoardTool = .none
+        var lastProcessedStrokeCount = 0
+        var lastSyncedData = Data()
+        var appliedInkKey: String?
+        var isApplyingChange = false
+        var pendingWork: DispatchWorkItem?
+        
+        private let eraserPress = UILongPressGestureRecognizer()
+        private let selectPress = UILongPressGestureRecognizer()
+        private let selectionPan = UIPanGestureRecognizer()
+        private let highlighterGesture = ImmediateStrokeGestureRecognizer()
+        
+        private var drawingAtToolBegin: PKDrawing?
+        private var eraserBefore: PKDrawing?
+        private var eraserExtrasBefore: PageExtras?
+        private var eraserExtrasChanged = false
+        private var eraserLast: CGPoint?
+        private var isErasing = false
+        private var isHighlighting = false
+        
+        private var shapeIndex: Int?
+        private var shapeOriginalStroke: PKStroke?
+        private var shapeOriginalBounds: CGRect = .zero
+        private var shapeDrawingBefore: PKDrawing?
+        
+        private var pendingHandwritingStrokes: [PKStroke] = []
+        private var handwritingWork: DispatchWorkItem?
+        private let handwritingIdleDelay: TimeInterval = 0.9
+        private var isRecognising = false
+        
+        private var saveOnlyWork: DispatchWorkItem?
+        private let saveOnlyDelay: TimeInterval = 0.25
+        
+        var isInteracting: Bool { isErasing || isHighlighting || shapeDrawingBefore != nil }
+        
+        init(parent: BoardCanvasRepresentable) {
+            self.parent = parent
+            super.init()
+        }
+        
+        func emit(_ drawing: PKDrawing) {
+            let data = drawing.dataRepresentation()
+            lastSyncedData = data
+            parent.onDrawingDataChange(data)
+        }
+        
+        func install(on host: BoardCanvasHostView) {
+            eraserPress.addTarget(self, action: #selector(handleEraser(_:)))
+            eraserPress.minimumPressDuration = 0.28
+            eraserPress.allowableMovement = 8
+            eraserPress.cancelsTouchesInView = true
+            eraserPress.delaysTouchesBegan = false
+            eraserPress.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            eraserPress.delegate = self
+            host.addGestureRecognizer(eraserPress)
+            
+            selectPress.addTarget(self, action: #selector(handleSelectPress(_:)))
+            selectPress.minimumPressDuration = 0.5
+            selectPress.allowableMovement = 10
+            selectPress.cancelsTouchesInView = false
+            selectPress.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            selectPress.delegate = self
+            selectPress.isEnabled = false
+            host.addGestureRecognizer(selectPress)
+            
+            selectionPan.addTarget(self, action: #selector(handleSelectionPan(_:)))
+            selectionPan.maximumNumberOfTouches = 1
+            selectionPan.minimumNumberOfTouches = 1
+            selectionPan.cancelsTouchesInView = false
+            selectionPan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue), NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+            selectionPan.delegate = self
+            selectionPan.isEnabled = false
+            host.addGestureRecognizer(selectionPan)
+            
+            highlighterGesture.addTarget(self, action: #selector(handleHighlighter(_:)))
+            highlighterGesture.cancelsTouchesInView = false
+            highlighterGesture.delegate = self
+            host.addGestureRecognizer(highlighterGesture)
+            
+            host.shapeHandles.onBegan = { [weak self] in self?.shapeResizeBegan() }
+            host.shapeHandles.onMoved = { [weak self] handle, point in self?.shapeResizeMoved(handle, to: point) }
+            host.shapeHandles.onEnded = { [weak self] in self?.shapeResizeEnded() }
+            host.shapeHandles.onMoveBegan = { [weak self] in self?.shapeResizeBegan() }
+            host.shapeHandles.onMoveChanged = { [weak self] delta in self?.shapeMoved(by: delta) }
+            host.shapeHandles.onMoveEnded = { [weak self] in self?.shapeResizeEnded() }
+        }
+        
+        func syncGestures(host: BoardCanvasHostView, tool: BoardTool, fingerDrawing: Bool) {
+            let drawingTool = (tool == .pen || tool == .highlighter)
+            eraserPress.isEnabled = drawingTool
+            // الضغط المطوّل لإدراج صورة أُلغي: الإدراج صار من زر الكاميرا (ضغطة مطوّلة).
+            selectPress.isEnabled = false
+            selectionPan.isEnabled = (tool == .select)
+            highlighterGesture.isEnabled = (tool == .highlighter)
+            
+            var types: [NSNumber] = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+            if fingerDrawing { types.append(NSNumber(value: UITouch.TouchType.direct.rawValue)) }
+            highlighterGesture.allowedTouchTypes = types
+        }
+        
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === selectPress || other === selectPress { return true }
+            guard let canvas = host?.canvasView else { return false }
+            return gestureRecognizer === eraserPress && other === canvas.drawingGestureRecognizer
+        }
+        
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard gestureRecognizer === eraserPress, let host else { return true }
+            let point = eraserPress.location(in: host)
+            return !host.shapeHandles.isOverHandle(point) && !host.shapeHandles.isOverBody(point)
+        }
+        
+        private func registerDrawingUndo(before: PKDrawing) {
+            guard let undo = host?.canvasView.undoManager else { return }
+            undo.registerUndo(withTarget: self) { target in target.restoreDrawing(before) }
+        }
+        
+        private func restoreDrawing(_ drawing: PKDrawing) {
+            guard let host else { return }
+            let current = host.canvasView.drawing
+            isApplyingChange = true
+            host.canvasView.drawing = drawing
+            lastProcessedStrokeCount = drawing.strokes.count
+            isApplyingChange = false
+            host.shapeHandles.hide()
+            emit(drawing)
+            host.canvasView.undoManager?.registerUndo(withTarget: self) { target in target.restoreDrawing(current) }
+        }
+        
+        private func registerExtrasUndo(before: PageExtras) {
+            guard let undo = host?.canvasView.undoManager else { return }
+            undo.registerUndo(withTarget: self) { target in target.restoreExtras(before) }
+        }
+        
+        private func restoreExtras(_ extras: PageExtras) {
+            let current = parent.extras
+            parent.onExtrasChange(extras)
+            host?.canvasView.undoManager?.registerUndo(withTarget: self) { target in target.restoreExtras(current) }
+        }
+        
+        @objc private func handleSelectionPan(_ gesture: UIPanGestureRecognizer) {
+            guard let host else { return }
+            let current = gesture.location(in: host)
+            let t = gesture.translation(in: host)
+            let start = CGPoint(x: current.x - t.x, y: current.y - t.y)
+            switch gesture.state {
+            case .began, .changed: parent.onSelectionDrag?(start, current, false)
+            case .ended, .cancelled, .failed: parent.onSelectionDrag?(start, current, true)
+            default: break
+            }
+        }
+        
+        @objc private func handleSelectPress(_ gesture: UILongPressGestureRecognizer) {
+            guard gesture.state == .began, let host else { return }
+            parent.onLongPress?(gesture.location(in: host))
+        }
+        
+        @objc private func handleEraser(_ gesture: UILongPressGestureRecognizer) {
+            guard let host else { return }
+            let point = gesture.location(in: host)
+            
+            switch gesture.state {
+            case .began:
+                pendingWork?.cancel()
+                saveOnlyWork?.cancel()
+                host.shapeHandles.hide()
+                
+                let canvasRecognizer = host.canvasView.drawingGestureRecognizer
+                canvasRecognizer.isEnabled = false
+                canvasRecognizer.isEnabled = true
+                if let base = drawingAtToolBegin {
+                    isApplyingChange = true
+                    host.canvasView.drawing = base
+                    lastProcessedStrokeCount = base.strokes.count
+                    isApplyingChange = false
+                }
+                drawingAtToolBegin = nil
+                
+                isErasing = true
+                eraserBefore = host.canvasView.drawing
+                eraserExtrasBefore = parent.extras
+                eraserExtrasChanged = false
+                eraserLast = point
+                host.showEraser(at: point, side: eraserSide)
+                sweepEraser(to: point, from: point)
+                
+            case .changed:
+                guard isErasing else { return }
+                let previous = eraserLast ?? point
+                eraserLast = point
+                host.showEraser(at: point, side: eraserSide)
+                sweepEraser(to: point, from: previous)
+                
+            case .ended, .cancelled, .failed:
+                guard isErasing else { return }
+                isErasing = false
+                host.hideEraser()
+                eraserLast = nil
+                let finished = host.canvasView.drawing
+                if let before = eraserBefore, before.dataRepresentation() != finished.dataRepresentation() {
+                    registerDrawingUndo(before: before)
+                    lastProcessedStrokeCount = finished.strokes.count
+                    emit(finished)
+                }
+                if eraserExtrasChanged, let before = eraserExtrasBefore {
+                    registerExtrasUndo(before: before)
+                }
+                eraserBefore = nil
+                eraserExtrasBefore = nil
+                eraserExtrasChanged = false
+                
+            default:
+                break
+            }
+        }
+        
+        private var eraserSide: CGFloat { max(parent.eraserSide, 18) }
+        
+        private func eraserRect(at point: CGPoint) -> CGRect {
+            let side = eraserSide
+            return CGRect(x: point.x - side / 2, y: point.y - side / 2, width: side, height: side)
+        }
+        
+        private func sweepEraser(to point: CGPoint, from previous: CGPoint) {
+            guard let host else { return }
+            let side = eraserSide
+            let dx = point.x - previous.x
+            let dy = point.y - previous.y
+            let distance = hypot(dx, dy)
+            let steps = max(1, Int((distance / max(side / 3, 1)).rounded(.up)))
+            var rects: [CGRect] = []
+            rects.reserveCapacity(steps)
+            for index in 1...steps {
+                let t = CGFloat(index) / CGFloat(steps)
+                rects.append(eraserRect(at: CGPoint(x: previous.x + dx * t, y: previous.y + dy * t)))
+            }
+            
+            let (updated, changed) = StrokeEraser.erase(in: host.canvasView.drawing, along: rects)
+            if changed {
+                isApplyingChange = true
+                host.canvasView.drawing = updated
+                isApplyingChange = false
+            }
+            if parent.eraseHighlighterWithEraser {
+                var extras = parent.extras
+                var newHighlights: [Highlight] = []
+                var changedHighlights = false
+                
+                for highlight in extras.highlights {
+                    let currentRect = highlight.rect
+                    var erasedParts: [CGRect] = []
+                    
+                    for eraserRect in rects {
+                        if currentRect.intersects(eraserRect) {
+                            let intersection = eraserRect.intersection(currentRect)
+                            if !intersection.isNull && !intersection.isEmpty {
+                                erasedParts.append(intersection)
+                            }
+                        }
+                    }
+                    
+                    if erasedParts.isEmpty {
+                        newHighlights.append(highlight)
+                    } else {
+                        changedHighlights = true
+                        let sortedParts = erasedParts.sorted { $0.minX < $1.minX }
+                        var currentX = currentRect.minX
+                        
+                        for part in sortedParts {
+                            let width = part.minX - currentX
+                            if width > 2 {
+                                var leftH = highlight
+                                leftH.setRect(CGRect(x: currentX, y: currentRect.minY, width: width, height: currentRect.height))
+                                newHighlights.append(leftH)
+                            }
+                            currentX = max(currentX, part.maxX)
+                        }
+                        
+                        let remainingWidth = currentRect.maxX - currentX
+                        if remainingWidth > 2 {
+                            var rightH = highlight
+                            rightH.setRect(CGRect(x: currentX, y: currentRect.minY, width: remainingWidth, height: currentRect.height))
+                            newHighlights.append(rightH)
+                        }
+                    }
+                }
+                
+                if changedHighlights {
+                    eraserExtrasChanged = true
+                    extras.highlights = newHighlights
+                    parent.onExtrasChange(extras)
+                }
+            }
+        }
+        
+        @objc private func handleHighlighter(_ gesture: ImmediateStrokeGestureRecognizer) {
+            guard let host else { return }
+            switch gesture.state {
+            case .began, .changed:
+                isHighlighting = true
+                let rect = highlightRect(start: gesture.startPoint, current: gesture.currentPoint)
+                host.liveHighlightView.backgroundColor = parent.highlighterColor.withAlphaComponent(0.34)
+                host.liveHighlightView.frame = rect
+                host.liveHighlightView.isHidden = false
+                
+            case .ended:
+                isHighlighting = false
+                let rect = highlightRect(start: gesture.startPoint, current: gesture.currentPoint)
+                host.liveHighlightView.isHidden = true
+                guard rect.width >= 2, rect.height >= 2 else { return }
+                let before = parent.extras
+                var newExtras = before
+                
+                let newHighlight = Highlight(rawRect: rect, color: parent.highlighterColor)
+                
+                var merged = false
+                for i in 0..<newExtras.highlights.count {
+                    var existing = newExtras.highlights[i]
+                    if existing.colorHex == newHighlight.colorHex && abs(existing.rect.midY - newHighlight.rect.midY) < existing.rect.height * 0.8 {
+                        let unionRect = existing.rect.union(newHighlight.rect)
+                        existing.setRect(unionRect)
+                        newExtras.highlights[i] = existing
+                        merged = true
+                        break
+                    }
+                }
+                
+                if !merged {
+                    newExtras.highlights.append(newHighlight)
+                }
+                
+                registerExtrasUndo(before: before)
+                parent.onExtrasChange(newExtras)
+                
+            case .cancelled, .failed:
+                isHighlighting = false
+                host.liveHighlightView.isHidden = true
+                
+            default:
+                break
+            }
+        }
+        
+        private func highlightRect(start: CGPoint, current: CGPoint) -> CGRect {
+            let pageSize = parent.pageSize
+            let lined = parent.pageBackground.kind == .plain && parent.showsWritingGuides
+            let area = lined ? PageMetrics.writableRect(for: pageSize, margins: parent.margins) : pageSize.rect
+            let height = max(lined ? min(parent.highlighterWidth, PageMetrics.lineHeight) : parent.highlighterWidth, 4)
+            
+            var y: CGFloat
+            if lined {
+                y = PageMetrics.nearestLineY(for: start.y, pageSize: pageSize, margins: parent.margins) - height * 0.72
+            } else {
+                y = start.y - height / 2
+            }
+            y = min(max(y, area.minY), max(area.maxY - height, area.minY))
+            
+            let startX = min(max(start.x, area.minX), area.maxX)
+            let endX = min(max(current.x, area.minX), area.maxX)
+            let width = max(abs(endX - startX), height)
+            var x = min(startX, endX)
+            if x + width > area.maxX { x = area.maxX - width }
+            x = max(x, area.minX)
+            return CGRect(x: x, y: y, width: min(width, area.width), height: height)
+        }
+        
+        private func showShapeHandles(forIndex index: Int, in drawing: PKDrawing) {
+            guard let host, drawing.strokes.indices.contains(index) else { return }
+            shapeIndex = index
+            let stroke = drawing.strokes[index]
+            let bounds = Self.locationBounds(of: stroke)
+            host.shapeHandles.setOutline(Self.outlinePoints(of: stroke), in: bounds)
+            host.shapeHandles.show(rect: bounds)
+        }
+        
+        private static func outlinePoints(of stroke: PKStroke) -> [CGPoint] {
+            var result: [CGPoint] = []
+            let path = stroke.path
+            var previous: CGPoint?
+            for i in 0..<path.count {
+                let p = path[i].location.applying(stroke.transform)
+                if let q = previous { result.append(CGPoint(x: (p.x + q.x) / 2, y: (p.y + q.y) / 2)) }
+                result.append(p)
+                previous = p
+            }
+            return result
+        }
+        
+        private static func locationBounds(of stroke: PKStroke) -> CGRect {
+            var rect = CGRect.null
+            let path = stroke.path
+            for i in 0..<path.count {
+                let p = path[i].location.applying(stroke.transform)
+                rect = rect.union(CGRect(x: p.x, y: p.y, width: 0, height: 0))
+            }
+            return rect.isNull ? .zero : rect
+        }
+        
+        private func shapeResizeBegan() {
+            guard let host, let index = shapeIndex, host.canvasView.drawing.strokes.indices.contains(index) else { return }
+            pendingWork?.cancel()
+            shapeDrawingBefore = host.canvasView.drawing
+            let stroke = host.canvasView.drawing.strokes[index]
+            shapeOriginalStroke = stroke
+            shapeOriginalBounds = Self.locationBounds(of: stroke)
+        }
+        
+        private func shapeResizeMoved(_ handle: ShapeHandlesOverlay.Handle, to p: CGPoint) {
+            guard let host, let index = shapeIndex, let original = shapeOriginalStroke else { return }
+            let o = shapeOriginalBounds
+            let minSide: CGFloat = 0.05
+            var sx: CGFloat = 1, sy: CGFloat = 1
+            var ax = o.midX, ay = o.midY
+            
+            func ratio(_ value: CGFloat, anchor: CGFloat, grab: CGFloat) -> CGFloat? {
+                let span = grab - anchor
+                guard abs(span) >= 1 else { return nil }
+                return (value - anchor) / span
+            }
+            
+            switch handle {
+            case .topLeft, .topRight, .bottomLeft, .bottomRight:
+                let grabX = (handle == .topLeft || handle == .bottomLeft) ? o.minX : o.maxX
+                let grabY = (handle == .topLeft || handle == .topRight) ? o.minY : o.maxY
+                ax = (grabX == o.minX) ? o.maxX : o.minX
+                ay = (grabY == o.minY) ? o.maxY : o.minY
+                let rx = ratio(p.x, anchor: ax, grab: grabX)
+                let ry = ratio(p.y, anchor: ay, grab: grabY)
+                let s = max(rx ?? 0, ry ?? 0)
+                let proportional = (rx == nil && ry == nil) ? 1 : s
+                sx = proportional; sy = proportional
+            case .top:
+                ay = o.maxY
+                if let r = ratio(p.y, anchor: ay, grab: o.minY) { sy = r }
+            case .bottom:
+                ay = o.minY
+                if let r = ratio(p.y, anchor: ay, grab: o.maxY) { sy = r }
+            case .left:
+                ax = o.maxX
+                if let r = ratio(p.x, anchor: ax, grab: o.minX) { sx = r }
+            case .right:
+                ax = o.minX
+                if let r = ratio(p.x, anchor: ax, grab: o.maxX) { sx = r }
+            }
+            sx = min(max(sx, minSide), 40)
+            sy = min(max(sy, minSide), 40)
+            
+            let path = original.path
+            var scaled: [CGPoint] = []
+            scaled.reserveCapacity(path.count)
+            for i in 0..<path.count {
+                let loc = path[i].location.applying(original.transform)
+                scaled.append(CGPoint(x: ax + (loc.x - ax) * sx, y: ay + (loc.y - ay) * sy))
+            }
+            let dense = Self.densify(scaled, maxSpacing: 4)
+            
+            var points: [PKStrokePoint] = []
+            points.reserveCapacity(dense.count)
+            let template = path[0]
+            for (i, location) in dense.enumerated() {
+                points.append(PKStrokePoint(location: location, timeOffset: TimeInterval(i) * 0.008, size: template.size, opacity: template.opacity, force: template.force, azimuth: template.azimuth, altitude: template.altitude))
+            }
+            guard points.count >= 2 else { return }
+            let newPath = PKStrokePath(controlPoints: points, creationDate: path.creationDate)
+            let newStroke = PKStroke(ink: original.ink, path: newPath)
+            
+            var drawing = host.canvasView.drawing
+            guard drawing.strokes.indices.contains(index) else { return }
+            drawing.strokes[index] = newStroke
+            isApplyingChange = true
+            host.canvasView.drawing = drawing
+            isApplyingChange = false
+            host.canvasView.setNeedsDisplay()
+            
+            let corners = [CGPoint(x: o.minX, y: o.minY), CGPoint(x: o.maxX, y: o.maxY)].map {
+                CGPoint(x: ax + ($0.x - ax) * sx, y: ay + ($0.y - ay) * sy)
+            }
+            host.shapeHandles.show(rect: CGRect(x: min(corners[0].x, corners[1].x), y: min(corners[0].y, corners[1].y), width: abs(corners[1].x - corners[0].x), height: abs(corners[1].y - corners[0].y)))
+        }
+        
+        /// تحريك الشكل المحدد كاملاً داخل حدود الكتابة (الهوامش).
+        private func shapeMoved(by delta: CGSize) {
+            guard let host, let index = shapeIndex, let original = shapeOriginalStroke else { return }
+            let o = shapeOriginalBounds
+            let area = PageMetrics.writableRect(for: parent.pageSize, margins: parent.margins)
+            let dx = min(max(delta.width, area.minX - o.minX), area.maxX - o.maxX)
+            let dy = min(max(delta.height, area.minY - o.minY), area.maxY - o.maxY)
+            // نبني نقاطاً منقولة فعلياً (لا transform فقط) ونفرض إعادة الرسم،
+            // حتى يتحرك الشكل نفسه مباشرة مع الإطار لا الإطار وحده.
+            let path = original.path
+            var points: [PKStrokePoint] = []
+            points.reserveCapacity(path.count)
+            for i in 0..<path.count {
+                let point = path[i]
+                let loc = point.location.applying(original.transform)
+                points.append(PKStrokePoint(location: CGPoint(x: loc.x + dx, y: loc.y + dy),
+                                            timeOffset: point.timeOffset, size: point.size,
+                                            opacity: point.opacity, force: point.force,
+                                            azimuth: point.azimuth, altitude: point.altitude))
+            }
+            guard points.count >= 2 else { return }
+            var drawing = host.canvasView.drawing
+            guard drawing.strokes.indices.contains(index) else { return }
+            drawing.strokes[index] = PKStroke(ink: original.ink, path: PKStrokePath(controlPoints: points, creationDate: path.creationDate))
+            isApplyingChange = true
+            host.canvasView.drawing = drawing
+            isApplyingChange = false
+            host.canvasView.setNeedsDisplay()
+            host.shapeHandles.show(rect: o.offsetBy(dx: dx, dy: dy))
+        }
+        
+        private func shapeResizeEnded() {
+            guard let host else { return }
+            let finished = host.canvasView.drawing
+            if let before = shapeDrawingBefore, before.dataRepresentation() != finished.dataRepresentation() {
+                registerDrawingUndo(before: before)
+                lastProcessedStrokeCount = finished.strokes.count
+                emit(finished)
+            }
+            shapeDrawingBefore = nil
+            shapeOriginalStroke = nil
+            if let index = shapeIndex, finished.strokes.indices.contains(index) {
+                host.shapeHandles.show(rect: Self.locationBounds(of: finished.strokes[index]))
+            }
+        }
+        
+        private static func densify(_ points: [CGPoint], maxSpacing: CGFloat) -> [CGPoint] {
+            guard points.count >= 2 else { return points }
+            var result: [CGPoint] = [points[0]]
+            for i in 1..<points.count {
+                let a = points[i - 1], b = points[i]
+                let d = hypot(b.x - a.x, b.y - a.y)
+                let steps = max(Int((d / maxSpacing).rounded(.up)), 1)
+                if steps > 1 {
+                    for k in 1..<steps {
+                        let t = CGFloat(k) / CGFloat(steps)
+                        result.append(CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t))
+                    }
+                }
+                result.append(b)
+            }
+            return result
+        }
+        
+        func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
+            drawingAtToolBegin = canvasView.drawing
+            host?.shapeHandles.hide()
+            shapeIndex = nil
+        }
+        
+        func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
+            drawingAtToolBegin = nil
+        }
+        
+        func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
+            guard !isApplyingChange, !isErasing else { return }
+            let currentCount = canvasView.drawing.strokes.count
+            
+            guard currentCount > lastProcessedStrokeCount else {
+                lastProcessedStrokeCount = currentCount
+                scheduleSaveOnly()
+                return
+            }
+            
+            saveOnlyWork?.cancel()
+            pendingWork?.cancel()
+            
+            let delay: TimeInterval
+            if parent.shapeRecognitionEnabled, !parent.handwritingEnabled { delay = ShapeDetector.holdDuration }
+            else { delay = 0.05 }
+            
+            let work = DispatchWorkItem { [weak self] in self?.finishLatestStroke() }
+            pendingWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+        
+        private func scheduleSaveOnly() {
+            saveOnlyWork?.cancel()
+            let work = DispatchWorkItem {
+                [weak self] in
+                guard let self, let host = self.host, !self.isApplyingChange, !self.isErasing else { return }
+                self.emit(host.canvasView.drawing)
+            }
+            saveOnlyWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + saveOnlyDelay, execute: work)
+        }
+        
+        private func finishLatestStroke() {
+            guard let host, !isErasing else { return }
+            var drawing = host.canvasView.drawing
+            lastProcessedStrokeCount = drawing.strokes.count
+            guard !drawing.strokes.isEmpty else { emit(drawing); return }
+            
+            let latest = drawing.strokes[drawing.strokes.count - 1]
+            
+            if parent.handwritingEnabled, lastTool == .pen {
+                pendingHandwritingStrokes.append(latest)
+                emit(drawing)
+                scheduleHandwritingConversion()
+                return
+            }
+            
+            if parent.shapeRecognitionEnabled,
+               let cleanStroke = ShapeDetector.stroke(for: ShapeDetector.detect(from: latest), ink: latest.ink, originalStroke: latest) {
+                let before = drawing
+                drawing.strokes.removeLast()
+                drawing.strokes.append(cleanStroke)
+                registerDrawingUndo(before: before)
+                apply(drawing: drawing)
+                showShapeHandles(forIndex: drawing.strokes.count - 1, in: drawing)
+                return
+            }
+            
+            emit(drawing)
+        }
+        
+        private func scheduleHandwritingConversion() {
+            handwritingWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in self?.convertPendingHandwriting() }
+            handwritingWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + handwritingIdleDelay, execute: work)
+        }
+        
+        private func convertPendingHandwriting() {
+            guard !isRecognising, !pendingHandwritingStrokes.isEmpty, let host else { return }
+            let strokes = pendingHandwritingStrokes
+            pendingHandwritingStrokes = []
+            isRecognising = true
+            
+            let language = "en-US"
+            let pageSize = parent.pageSize
+            let margins = parent.margins
+            let rowHeight = PageMetrics.fontSize * parent.lineSpacing
+            // مسافة فاصلة بين الكلمات = عرض مربع الممحاة
+            let gapLimit = max(parent.eraserSide, 18)
+            let onMessage = parent.onRecognitionMessage
+            let onText = parent.onRecognizedText
+            let rightToLeft = language.lowercased().hasPrefix("ar")
+            
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer {
+                    self.isRecognising = false
+                    if !self.pendingHandwritingStrokes.isEmpty { self.scheduleHandwritingConversion() }
+                }
+                
+                let writable = PageMetrics.writableRect(for: pageSize, margins: margins)
+                let rows = Self.wordGroups(strokes, writableMinY: writable.minY, rowHeight: rowHeight, gap: gapLimit, rightToLeft: rightToLeft)
+                var converted: [PKStroke] = []
+                var failure: String?
+                
+                for row in rows {
+                    var words: [(String, CGRect)] = []
+                    for word in row {
+                        do {
+                            let result = try await HandwritingRecognizer().recogniseStrokes(word, language: language)
+                            if result.confidence >= 0.1 || result.text.count <= 2 {
+                                let clean = result.text.replacingOccurrences(of: "\n", with: " ")
+                                words.append((clean, result.rect))
+                                converted.append(contentsOf: word)
+                            } else {
+                                failure = "لم يتم التعرف على الكتابة بثقة كافية، وبقيت كما هي."
+                            }
+                        } catch {
+                            failure = error.localizedDescription
+                        }
+                    }
+                    guard let first = words.first else { continue }
+                    let joined = words.map { $0.0 }.joined(separator: " ")
+                    onText?(joined, CGPoint(x: first.1.midX, y: first.1.midY))
+                }
+                
+                if !converted.isEmpty {
+                    var drawing = host.canvasView.drawing
+                    let convertedBounds = converted.map(\.renderBounds)
+                    drawing.strokes.removeAll { stroke in Self.bounds(stroke.renderBounds, matchesAnyOf: convertedBounds) }
+                    self.isApplyingChange = true
+                    host.canvasView.drawing = drawing
+                    self.lastProcessedStrokeCount = drawing.strokes.count
+                    self.isApplyingChange = false
+                    self.emit(drawing)
+                }
+                if let failure { onMessage(failure) }
+            }
+        }
+        
+        /// يقسم الضربات إلى أسطر ثم كلمات: الضربات المتقاربة (أقل من مسافة الممحاة) تُدمج في كلمة واحدة.
+        private static func wordGroups(_ strokes: [PKStroke], writableMinY: CGFloat, rowHeight: CGFloat, gap: CGFloat, rightToLeft: Bool) -> [[[PKStroke]]] {
+            var rows: [Int: [PKStroke]] = [:]
+            for stroke in strokes {
+                let row = Int(floor((stroke.renderBounds.midY - writableMinY) / max(rowHeight, 1)))
+                rows[row, default: []].append(stroke)
+            }
+            var result: [[[PKStroke]]] = []
+            for key in rows.keys.sorted() {
+                let sorted = (rows[key] ?? []).sorted { $0.renderBounds.minX < $1.renderBounds.minX }
+                var words: [[PKStroke]] = []
+                var current: [PKStroke] = []
+                var currentMaxX = -CGFloat.infinity
+                for stroke in sorted {
+                    let box = stroke.renderBounds
+                    if current.isEmpty || box.minX - currentMaxX <= gap {
+                        current.append(stroke)
+                        currentMaxX = max(currentMaxX, box.maxX)
+                    } else {
+                        words.append(current)
+                        current = [stroke]
+                        currentMaxX = box.maxX
+                    }
+                }
+                if !current.isEmpty { words.append(current) }
+                if rightToLeft { words.reverse() }
+                result.append(words)
+            }
+            return result
+        }
+        
+        private static func bounds(_ rect: CGRect, matchesAnyOf others: [CGRect], tolerance: CGFloat = 0.6) -> Bool {
+            others.contains { other in
+                abs(rect.minX - other.minX) <= tolerance
+                && abs(rect.minY - other.minY) <= tolerance
+                && abs(rect.width - other.width) <= tolerance
+                && abs(rect.height - other.height) <= tolerance
+            }
+        }
+        
+        private func apply(drawing: PKDrawing) {
+            guard let host else { return }
+            isApplyingChange = true
+            host.canvasView.drawing = drawing
+            lastProcessedStrokeCount = drawing.strokes.count
+            isApplyingChange = false
+            emit(drawing)
+        }
+    }
+}
