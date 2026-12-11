@@ -467,11 +467,14 @@ struct BoardPageBackground: Codable, Equatable {
     var kind: BoardPageBackgroundKind
     var imageData: Data?
     var sourceName: String?
+    /// أصل PDF المتجهي (صفحة واحدة) لإعادة الرسم بأي دقة؛ اختياري لتوافق الملفات القديمة.
+    var pdfData: Data?
     
-    init(kind: BoardPageBackgroundKind = .plain, imageData: Data? = nil, sourceName: String? = nil) {
+    init(kind: BoardPageBackgroundKind = .plain, imageData: Data? = nil, sourceName: String? = nil, pdfData: Data? = nil) {
         self.kind = kind
         self.imageData = imageData
         self.sourceName = sourceName
+        self.pdfData = pdfData
     }
     
     static let plain = BoardPageBackground()
@@ -480,8 +483,8 @@ struct BoardPageBackground: Codable, Equatable {
         BoardPageBackground(kind: .importedImage, imageData: data, sourceName: sourceName)
     }
     
-    static func importedPDFPage(data: Data, sourceName: String?) -> BoardPageBackground {
-        BoardPageBackground(kind: .importedPDFPage, imageData: data, sourceName: sourceName)
+    static func importedPDFPage(data: Data, sourceName: String?, pdfData: Data? = nil) -> BoardPageBackground {
+        BoardPageBackground(kind: .importedPDFPage, imageData: data, sourceName: sourceName, pdfData: pdfData)
     }
     
     var image: UIImage? {

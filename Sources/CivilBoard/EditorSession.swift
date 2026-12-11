@@ -539,12 +539,15 @@ final class EditorSession: ObservableObject {
             guard let pdfPage = pdfDocument.page(at: pageIndex) else { continue }
             let pdfBounds = pdfPage.bounds(for: .mediaBox)
             let logicalSize = normalizedPageSize(from: pdfBounds.size)
-            let renderScale: CGFloat = 6.0
+            let renderScale: CGFloat = 8.0
             let targetSize = CGSize(width: logicalSize.width * renderScale, height: logicalSize.height * renderScale)
             let image = renderPDFPage(pdfPage, targetSize: targetSize)
             
             guard let data = image.pngData() else { continue }
-            result.append(BoardPageData(pageSize: logicalSize, background: .importedPDFPage(data: data, sourceName: sourceName), showsWritingGuides: false))
+            // حفظ أصل PDF المتجهي لصفحة واحدة: الرسم لاحقاً بأي دقة بلا بكسلات.
+            let single = PDFDocument()
+            single.insert(pdfPage, at: 0)
+            result.append(BoardPageData(pageSize: logicalSize, background: .importedPDFPage(data: data, sourceName: sourceName, pdfData: single.dataRepresentation()), showsWritingGuides: false))
         }
         return result
     }
@@ -624,7 +627,7 @@ final class EditorSession: ObservableObject {
         guard !region.isNull, region.width >= 2, region.height >= 2 else { return nil }
         
         let longest = max(region.width, region.height)
-        let scale = min(max(8192 / longest, 1), 6)
+        let scale = min(max(12288 / longest, 1), 10)
         
         let format = UIGraphicsImageRendererFormat()
         format.scale = scale
@@ -655,7 +658,7 @@ final class EditorSession: ObservableObject {
     }
 
     private func inkScale(for pageSize: BoardPageSize) -> CGFloat {
-        max(pageSize.width, pageSize.height) > 1000 ? 5 : 8
+        max(pageSize.width, pageSize.height) > 1000 ? 8 : 12
     }
     
     private func drawPage(_ page: BoardPageData, in context: CGContext, inkScale customScale: CGFloat? = nil, visibleRect: CGRect? = nil) {
@@ -682,12 +685,12 @@ final class EditorSession: ObservableObject {
     private func drawShapesAndTables(_ page: BoardPageData, in context: CGContext) {
         for shape in page.extras.shapes {
             let renderer = ImageRenderer(content: BoardShapeView(shape: shape).frame(width: shape.w, height: shape.h))
-            renderer.scale = 4
+            renderer.scale = 6
             if let image = renderer.uiImage { image.draw(in: shape.rect) }
         }
         for table in page.extras.tables {
             let renderer = ImageRenderer(content: BoardTableView(table: table).frame(width: table.w, height: table.h))
-            renderer.scale = 4
+            renderer.scale = 6
             if let image = renderer.uiImage { image.draw(in: table.rect) }
         }
     }
@@ -706,6 +709,18 @@ final class EditorSession: ObservableObject {
     }
     
     private func drawBackground(_ background: BoardPageBackground, pageSize: BoardPageSize, in context: CGContext) {
+        if let pdfData = background.pdfData, let doc = PDFDocument(data: pdfData), let page = doc.page(at: 0) {
+            context.saveGState()
+            let b = page.bounds(for: .mediaBox)
+            let sc = min(pageSize.width / max(b.width, 1), pageSize.height / max(b.height, 1))
+            context.translateBy(x: (pageSize.width - b.width * sc) / 2, y: pageSize.height - (pageSize.height - b.height * sc) / 2)
+            context.scaleBy(x: sc, y: -sc)
+            context.translateBy(x: -b.minX, y: -b.minY)
+            context.interpolationQuality = .high
+            page.draw(with: .mediaBox, to: context)
+            context.restoreGState()
+            return
+        }
         guard background.kind != .plain, let data = background.imageData, let image = UIImage(data: data), let cgImage = image.cgImage else { return }
         context.saveGState()
         context.translateBy(x: 0, y: pageSize.height)

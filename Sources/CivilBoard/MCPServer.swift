@@ -253,6 +253,8 @@ final class ClaudePointerState: ObservableObject {
     /// من أين ينزلق المؤشر ومتى بدأت الحركة (لحساب الانزلاق في العرض).
     @Published private(set) var glideFrom: CGPoint?
     @Published private(set) var startedAt = Date()
+    /// مدة البقاء على هذا السطر (مزامنة مع الكلام): التتبّع يمتد عليها كاملة.
+    @Published private(set) var dwellSeconds: Double = 8
     private var showID = UUID()
     /// آخر موضع معروف للمؤشر حتى ينزلق منه إلى الهدف التالي بدل القفز.
     private var lastPoint: CGPoint?
@@ -276,6 +278,7 @@ final class ClaudePointerState: ObservableObject {
         self.pageIndex = pageIndex
         self.persistent = persistent
         self.rightToLeft = rightToLeft
+        dwellSeconds = max(seconds, 1)
         freePoint = nil
         lastPoint = startPoint(for: rects, rtl: rightToLeft)
         scheduleClear(id: id, persistent: persistent, seconds: seconds)
@@ -293,6 +296,7 @@ final class ClaudePointerState: ObservableObject {
         self.documentID = documentID
         self.pageIndex = pageIndex
         self.persistent = persistent
+        dwellSeconds = max(seconds, 1)
         freePoint = point
         lastPoint = point
         scheduleClear(id: id, persistent: persistent, seconds: seconds)
@@ -343,7 +347,7 @@ struct ClaudePointerOverlay: View {
             return nil
         }
         // مرحلة الانزلاق من الموضع السابق إلى بداية الهدف
-        let glideDuration = 0.8
+        let glideDuration = 1.1
         if elapsed < glideDuration, let from = state.glideFrom {
             let t = elapsed / glideDuration
             let eased = CGFloat(1 - pow(1 - t, 3)) // easeOutCubic
@@ -354,10 +358,10 @@ struct ClaudePointerOverlay: View {
         }
         // مرحلة التتبّع: يمشي على السطر بسرعة ثابتة ويرجع، كقلم المعلّم
         if let rect = traceRect, rect.width > 24 {
-            let speed: CGFloat = 150 // نقطة/ثانية بإحداثيات الصفحة
-            let travel = Double(rect.width) / Double(speed)
-            let phase = (elapsed - glideDuration).truncatingRemainder(dividingBy: travel * 2)
-            let progress = phase < travel ? phase / travel : 2 - phase / travel
+            // مرور واحد بطيء على السطر يمتد مدة الكلام كاملة، لا ذهاب وإياب سريع يسبق الصوت.
+            let travel = max(state.dwellSeconds - glideDuration, 1.5)
+            let raw = (elapsed - glideDuration) / travel
+            let progress = state.persistent ? (raw.truncatingRemainder(dividingBy: 2) < 1 ? raw.truncatingRemainder(dividingBy: 2) : 2 - raw.truncatingRemainder(dividingBy: 2)) : min(max(raw, 0), 1)
             // تنعيم عند طرفي السطر حتى لا ينعكس فجأة
             let smooth = CGFloat(0.5 - 0.5 * cos(progress * .pi))
             let x = state.rightToLeft
@@ -891,7 +895,7 @@ enum MCPTools {
         ]
         let part4: [[String: Any]] = [
             ["name": "point_sequence",
-             "description": "Explain line by line: pointer glides smoothly from step to step, tracing each line like a teacher's pen while its label shows. steps: array of {text, label?, seconds?} (seconds per step default 5). Returns total duration; steps run sequentially in the background.",
+             "description": "Explain line by line SYNCED TO SPEECH: pointer never runs ahead of voice. Each step dwell = max(2.5, spokenWords/2.2)/pace seconds (pace default 0.55 = slow teacher pace), cursor glides along the line over the whole dwell, highlight stays until next step. steps: {text, label?, speech?, seconds?}; optional pace, start_delay_ms (default 600).",
              "inputSchema": schema([
                 "steps": ["type": "array", "description": "Array of {text, label?, seconds?}",
                           "items": ["type": "object", "properties": [
@@ -899,7 +903,20 @@ enum MCPTools {
                               "label": prop("string", "Optional explanation label for this step"),
                               "seconds": prop("number", "Seconds on this step, default 5")
                           ], "required": ["text"]]]
+                "pace": prop("number", "Speech pace multiplier, default 0.55 (smaller = slower)"),
+                "start_delay_ms": prop("number", "Delay before first step ms, default 600")
              ], required: ["steps"])],
+            ["name": "explain_sync",
+             "description": "Speech-synced explanation: segments [{text (spoken words), point_text (line to point at)}], optional pace (default 0.55) and start_delay_ms. Pointer dwell per segment matches speaking time and traces the line over it.",
+             "inputSchema": schema([
+                "segments": ["type": "array", "description": "Array of {text, point_text}",
+                          "items": ["type": "object", "properties": [
+                              "text": prop("string", "Spoken explanation words for timing"),
+                              "point_text": prop("string", "Substring of line to point at")
+                          ], "required": ["text", "point_text"]]],
+                "pace": prop("number", "Default 0.55"),
+                "start_delay_ms": prop("number", "Default 600")
+             ], required: ["segments"])],
             ["name": "move_pointer",
              "description": "Glide Muse's mouse pointer to a free position on the current page (x,y normalized 0-1), with optional label. Auto-hides after seconds (default 6) unless persistent.",
              "inputSchema": schema([
@@ -1806,24 +1823,36 @@ enum MCPTools {
     /// مهمة تتابع الإشارة الجارية (تُلغى عند clear_pointer أو إشارة جديدة).
     private static var sequenceTask: Task<Void, Never>?
 
-    /// شرح سطراً سطراً: ينزلق المؤشر من خطوة إلى التالية ويتتبّع كل سطر مع عنوانه.
+    /// مدة البقاء على سطر بحسب كلمات الشرح المنطوقة: لا يسبق المؤشرُ الصوتَ أبداً.
+    private static func speechSeconds(text: String, pace: Double) -> Double {
+        let words = max(text.split(whereSeparator: { $0.isWhitespace }).count, 1)
+        return max(2.5, Double(words) / 2.2) / min(max(pace, 0.2), 2)
+    }
+
+    /// شرح سطراً سطراً متزامناً مع الكلام: كل خطوة تبقى مدة نطق شرحها.
     private static func pointSequence(session: EditorSession, args: [String: Any]) async throws -> String {
-        guard let rawSteps = args["steps"] as? [Any], !rawSteps.isEmpty else {
-            throw MCPToolError(message: "الوسيط steps مطلوب: مصفوفة {text, label?, seconds?}.")
+        let rawInput = (args["steps"] as? [Any]) ?? (args["segments"] as? [Any]) ?? []
+        guard !rawInput.isEmpty else {
+            throw MCPToolError(message: "الوسيط steps/segments مطلوب: مصفوفة {text, label?, seconds?} أو {text, point_text}.")
         }
+        let pace = doubleArg(args, "pace") ?? 0.55
+        let startDelay = max(doubleArg(args, "start_delay_ms") ?? 600, 0) / 1000
         struct Step {
             let rects: [CGRect]; let label: String?; let seconds: Double
             let documentID: UUID; let pageIndex: Int; let matched: String; let rtl: Bool
         }
         var steps: [Step] = []
         var failures: [String] = []
-        for raw in rawSteps.prefix(30) {
+        for raw in rawInput.prefix(30) {
             guard let stepArgs = raw as? [String: Any] else { continue }
             do {
-                let found = try await matchedTextRects(session: session, args: stepArgs)
+                var findArgs = stepArgs
+                if findArgs["text"] == nil, let pt = stringArg(stepArgs, "point_text") { findArgs["text"] = pt }
+                let found = try await matchedTextRects(session: session, args: findArgs)
+                let spoken = stringArg(stepArgs, "speech") ?? stringArg(stepArgs, "label") ?? stringArg(stepArgs, "text") ?? found.matchedText
                 steps.append(Step(rects: found.rects,
                                   label: stringArg(stepArgs, "label"),
-                                  seconds: min(max(doubleArg(stepArgs, "seconds") ?? 5, 1), 60),
+                                  seconds: min(max(doubleArg(stepArgs, "seconds") ?? speechSeconds(text: spoken, pace: pace), 2.5), 120),
                                   documentID: found.doc.id, pageIndex: found.index,
                                   matched: found.matchedText, rtl: isArabic(found.matchedText)))
             } catch let error as MCPToolError {
@@ -1836,6 +1865,7 @@ enum MCPTools {
         sequenceTask?.cancel()
         let total = steps.reduce(0) { $0 + $1.seconds }
         sequenceTask = Task { @MainActor in
+            if startDelay > 0 { try? await Task.sleep(nanoseconds: UInt64(startDelay * 1_000_000_000)) }
             for step in steps {
                 if Task.isCancelled { return }
                 ClaudePointerState.shared.show(rects: step.rects, label: step.label,
@@ -1861,7 +1891,7 @@ enum MCPTools {
         let pageSize = doc.pages[index].pageSize
         let point = CGPoint(x: min(max(CGFloat(nx), 0), 1) * pageSize.width,
                             y: min(max(CGFloat(ny), 0), 1) * pageSize.height)
-        let seconds = min(max(doubleArg(args, "seconds") ?? 6, 1), 60)
+        let seconds = min(max(doubleArg(args, "seconds") ?? speechSeconds(text: stringArg(args, "label") ?? "شرح", pace: doubleArg(args, "pace") ?? 0.55), 4), 120)
         sequenceTask?.cancel()
         ClaudePointerState.shared.move(to: point, label: stringArg(args, "label"),
                                        documentID: doc.id, pageIndex: index,
@@ -1873,7 +1903,7 @@ enum MCPTools {
     private static func pointAtText(session: EditorSession, args: [String: Any],
                                     persistent: Bool) async throws -> String {
         let found = try await matchedTextRects(session: session, args: args)
-        let seconds = min(max(doubleArg(args, "seconds") ?? 6, 1), 60)
+        let seconds = min(max(doubleArg(args, "seconds") ?? speechSeconds(text: stringArg(args, "label") ?? found.matchedText, pace: doubleArg(args, "pace") ?? 0.55), 4), 120)
         sequenceTask?.cancel()
         ClaudePointerState.shared.show(rects: found.rects,
                                        label: stringArg(args, "label"),
@@ -2157,7 +2187,7 @@ enum MCPTools {
             ClaudePointerState.shared.clear()
             return "أُخفي مؤشر Muse والتظليل."
 
-        case "point_sequence":
+        case "point_sequence", "explain_sync":
             return try await pointSequence(session: session, args: args)
 
         case "move_pointer":

@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import PencilKit
+import PDFKit
 
 // MARK: - Clipped Canvas View
 final class ClippedCanvasView: PKCanvasView {
@@ -24,6 +25,8 @@ final class BackgroundView: UIView {
     var lineSpacing: CGFloat = 1.5 { didSet { if oldValue != lineSpacing { setNeedsDisplay() } } }
     var showsMarginGuides = false { didSet { if oldValue != showsMarginGuides { setNeedsDisplay() } } }
     var template: PageTemplate? { didSet { if oldValue != template { setNeedsDisplay() } } }
+    /// صفحة PDF متجهية تُرسم مباشرة بدقة العرض الحالية (لا صورة مكبّرة).
+    var pdfPage: PDFPage? { didSet { setNeedsDisplay() } }
     
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -41,7 +44,7 @@ final class BackgroundView: UIView {
         isUserInteractionEnabled = false
         contentMode = .redraw
         // رسم متجهي بدقة الشاشة الكاملة (لا صورة منخفضة مكبّرة).
-        contentScaleFactor = UIScreen.main.scale * 3
+        contentScaleFactor = UIScreen.main.scale * 4
         layer.contentsScale = contentScaleFactor
         layer.magnificationFilter = .linear
         layer.minificationFilter = .trilinear
@@ -57,6 +60,16 @@ final class BackgroundView: UIView {
         context.setShouldSmoothFonts(true)
         
         context.saveGState()
+        if let pdfPage {
+            let b = pdfPage.bounds(for: .mediaBox)
+            let sc = min(pageSize.width / max(b.width, 1), pageSize.height / max(b.height, 1))
+            context.saveGState()
+            context.translateBy(x: (pageSize.width - b.width * sc) / 2, y: pageSize.height - (pageSize.height - b.height * sc) / 2)
+            context.scaleBy(x: sc, y: -sc)
+            context.translateBy(x: -b.minX, y: -b.minY)
+            pdfPage.draw(with: .mediaBox, to: context)
+            context.restoreGState()
+        }
         if showsWritingGuides, pageBackgroundKind == .plain { drawWritingGuides(in: context) }
         
         if showsMarginGuides {
@@ -451,6 +464,7 @@ final class BoardCanvasHostView: UIView {
     let eraserCursorView = UIView()
     private(set) var currentPageSize = BoardPageSize.a4
     private var appliedBackgroundData: Data?
+    private var appliedPDFData: Data?
     
     private let marginMaskLayer = CAShapeLayer()
     
@@ -473,7 +487,7 @@ final class BoardCanvasHostView: UIView {
         importedImageView.isUserInteractionEnabled = false
         importedImageView.layer.minificationFilter = .trilinear
         importedImageView.layer.magnificationFilter = .linear
-        importedImageView.layer.contentsScale = UIScreen.main.scale * 3
+        importedImageView.layer.contentsScale = UIScreen.main.scale * 4
         
         backgroundView.frame = currentPageSize.rect
         
@@ -516,6 +530,11 @@ final class BoardCanvasHostView: UIView {
     
     func applyBackground(_ background: BoardPageBackground) {
         backgroundView.pageBackgroundKind = background.kind
+        if background.pdfData != appliedPDFData {
+            appliedPDFData = background.pdfData
+            backgroundView.pdfPage = background.pdfData.flatMap { PDFDocument(data: $0)?.page(at: 0) }
+        }
+        importedImageView.isHidden = backgroundView.pdfPage != nil
         let data = background.kind == .plain ? nil : background.imageData
         guard data != appliedBackgroundData else { return }
         appliedBackgroundData = data
@@ -555,7 +574,7 @@ final class BoardCanvasHostView: UIView {
         // بدقة = دقة الشاشة × تكبير العرض حتى لا تظهر بكسلات.
         let screenScale = window?.windowScene?.screen.scale ?? UIScreen.main.scale
         // حد أدنى 3× الشاشة وسقف 8: حاد حتى عند تكبير 3×، بلا إعادة رسم عند كل تحديث بسيط.
-        let target = min(max(screenScale * max(displayScale, 1), screenScale * 3), 8)
+        let target = min(max(screenScale * max(displayScale, 1) * 1.5, screenScale * 4), 12)
         guard abs(backgroundView.contentScaleFactor - target) > 0.05 else { return }
         for view in [backgroundView, canvasView, importedImageView, shapeHandles] as [UIView] {
             view.contentScaleFactor = target
