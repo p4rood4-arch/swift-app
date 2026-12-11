@@ -20,7 +20,11 @@ struct ContentView: View {
         }
         .environment(\.layoutDirection, .rightToLeft)
         .overlay(FloatingYouTubeView(isPresented: $showYouTube))
-        .onAppear { library.syncDocuments(session.documents); restoreLastState() }
+        .onAppear {
+            MCPBridge.shared.session = session
+            MCPBridge.shared.openDocumentHandler = { id in openDocument(id) }
+            library.syncDocuments(session.documents); restoreLastState()
+        }
         .onChange(of: scenePhase) { _, newPhase in if newPhase != .active { session.save(); library.save() } }
     }
     

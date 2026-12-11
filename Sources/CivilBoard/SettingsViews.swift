@@ -63,6 +63,13 @@ struct PageSettingsView: View {
                             Text("حجم مخصص")
                         }
                     }
+                    Section("الربط مع Muse") {
+                        NavigationLink {
+                            MCPSettingsView()
+                        } label: {
+                            Label("خادم MCP", systemImage: "network")
+                        }
+                    }
                     Section("الهوامش (خاصة بهذا الملف)") {
                         margin("الأعلى", page.wrappedValue.margins.top) { $0.top = $1 }
                         margin("الأسفل", page.wrappedValue.margins.bottom) { $0.bottom = $1 }

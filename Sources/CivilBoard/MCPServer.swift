@@ -1,0 +1,705 @@
+import SwiftUI
+import UIKit
+import Network
+import PencilKit
+
+// MARK: - MCP bridge (ربط خادم MCP بحالة التطبيق الحية)
+
+/// جسر صغير تسجّل فيه الواجهة نفسها حتى تصل أدوات MCP إلى الجلسة الحالية.
+@MainActor
+final class MCPBridge {
+    static let shared = MCPBridge()
+    weak var session: EditorSession?
+    /// يفتح مستنداً في المحرر (يضبطه ContentView).
+    var openDocumentHandler: ((UUID) -> Void)?
+    private init() {}
+}
+
+struct MCPToolError: Error {
+    let message: String
+}
+
+// MARK: - MCP server manager (خادم HTTP داخل التطبيق)
+
+@MainActor
+final class MCPServerManager: ObservableObject {
+    static let shared = MCPServerManager()
+    static let port: UInt16 = 8765
+
+    @Published private(set) var isRunning = false
+    @Published private(set) var statusMessage = "الخادم متوقف"
+    @Published private(set) var token: String
+
+    private var listener: NWListener?
+    private let queue = DispatchQueue(label: "CivilBoard.MCPServer")
+    private static let tokenKey = "CivilBoard.MCP.Token"
+
+    private init() {
+        if let saved = UserDefaults.standard.string(forKey: Self.tokenKey), !saved.isEmpty {
+            token = saved
+        } else {
+            token = Self.makeToken()
+            UserDefaults.standard.set(token, forKey: Self.tokenKey)
+        }
+    }
+
+    private static func makeToken() -> String {
+        (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "").lowercased()
+    }
+
+    func regenerateToken() {
+        token = Self.makeToken()
+        UserDefaults.standard.set(token, forKey: Self.tokenKey)
+    }
+
+    var localAddress: String {
+        "http://\(Self.localIPAddress() ?? "localhost"):\(Self.port)/mcp"
+    }
+
+    func start() {
+        guard listener == nil else { return }
+        do {
+            let parameters = NWParameters.tcp
+            parameters.allowLocalEndpointReuse = true
+            let newListener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: Self.port)!)
+            newListener.stateUpdateHandler = { [weak self] state in
+                Task { @MainActor in
+                    guard let self else { return }
+                    switch state {
+                    case .ready:
+                        self.isRunning = true
+                        self.statusMessage = "الخادم يعمل على المنفذ \(Self.port)"
+                    case .failed(let error):
+                        self.isRunning = false
+                        self.statusMessage = "فشل تشغيل الخادم: \(error.localizedDescription)"
+                        self.listener = nil
+                    case .cancelled:
+                        self.isRunning = false
+                        self.statusMessage = "الخادم متوقف"
+                    default:
+                        break
+                    }
+                }
+            }
+            newListener.newConnectionHandler = { [weak self] connection in
+                self?.handle(connection)
+            }
+            listener = newListener
+            newListener.start(queue: queue)
+        } catch {
+            statusMessage = "فشل تشغيل الخادم: \(error.localizedDescription)"
+        }
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+        isRunning = false
+        statusMessage = "الخادم متوقف"
+    }
+
+    // MARK: HTTP handling
+
+    private nonisolated func handle(_ connection: NWConnection) {
+        connection.start(queue: queue)
+        receive(on: connection, buffer: Data())
+    }
+
+    private nonisolated func receive(on connection: NWConnection, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self else { connection.cancel(); return }
+            var buffer = buffer
+            if let data { buffer.append(data) }
+            if buffer.count > 2_000_000 {
+                self.respond(on: connection, status: 413, body: Data("{\"error\":\"too large\"}".utf8))
+                return
+            }
+            if let request = Self.parseRequest(buffer) {
+                self.process(request, on: connection)
+                return
+            }
+            if isComplete || error != nil {
+                connection.cancel()
+                return
+            }
+            self.receive(on: connection, buffer: buffer)
+        }
+    }
+
+    struct HTTPRequest {
+        var method: String
+        var path: String
+        var headers: [String: String]
+        var body: Data
+    }
+
+    /// يعيد nil إن لم يكتمل الطلب بعد (رأس أو جسم ناقص).
+    private nonisolated static func parseRequest(_ data: Data) -> HTTPRequest? {
+        let separator = Data("\r\n\r\n".utf8)
+        guard let headerRange = data.range(of: separator) else { return nil }
+        let headerData = data.subdata(in: data.startIndex..<headerRange.lowerBound)
+        guard let headerText = String(data: headerData, encoding: .utf8) else { return nil }
+        let lines = headerText.components(separatedBy: "\r\n")
+        guard let first = lines.first else { return nil }
+        let parts = first.split(separator: " ")
+        guard parts.count >= 2 else { return nil }
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = line[line.startIndex..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            headers[key] = value
+        }
+        let bodyStart = headerRange.upperBound
+        let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+        guard data.count - bodyStart >= contentLength else { return nil }
+        let body = contentLength > 0 ? data.subdata(in: bodyStart..<(bodyStart + contentLength)) : Data()
+        return HTTPRequest(method: String(parts[0]), path: String(parts[1]), headers: headers, body: body)
+    }
+
+    private nonisolated func process(_ request: HTTPRequest, on connection: NWConnection) {
+        let path = request.path.split(separator: "?").first.map(String.init) ?? request.path
+        if request.method == "GET", path == "/" || path == "/health" {
+            let body = Self.jsonData(["name": "CivilBoard", "status": "ok", "mcp": "/mcp"])
+            respond(on: connection, status: 200, body: body)
+            return
+        }
+        guard path == "/mcp" else {
+            respond(on: connection, status: 404, body: Self.jsonData(["error": "not found"]))
+            return
+        }
+        guard request.method == "POST" else {
+            respond(on: connection, status: 405, body: Self.jsonData(["error": "method not allowed"]))
+            return
+        }
+        Task { @MainActor in
+            let expected = "Bearer \(self.token)"
+            guard request.headers["authorization"] == expected else {
+                self.respond(on: connection, status: 401, body: Self.jsonData(["error": "unauthorized"]))
+                return
+            }
+            let (status, body) = await MCPTools.handleRPC(request.body)
+            self.respond(on: connection, status: status, body: body)
+        }
+    }
+
+    private nonisolated func respond(on connection: NWConnection, status: Int, body: Data) {
+        let reason: String
+        switch status {
+        case 200: reason = "OK"
+        case 202: reason = "Accepted"
+        case 401: reason = "Unauthorized"
+        case 404: reason = "Not Found"
+        case 405: reason = "Method Not Allowed"
+        case 413: reason = "Payload Too Large"
+        default: reason = "Error"
+        }
+        var head = "HTTP/1.1 \(status) \(reason)\r\n"
+        head += "Content-Type: application/json\r\n"
+        head += "Content-Length: \(body.count)\r\n"
+        head += "Connection: close\r\n\r\n"
+        var payload = Data(head.utf8)
+        payload.append(body)
+        connection.send(content: payload, completion: .contentProcessed { _ in
+            connection.cancel()
+        })
+    }
+
+    nonisolated static func jsonData(_ object: [String: Any]) -> Data {
+        (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)
+    }
+
+    /// عنوان IP المحلي (Wi-Fi) لعرضه على عمر.
+    nonisolated static func localIPAddress() -> String? {
+        var address: String?
+        var interfaces: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&interfaces) == 0, let first = interfaces else { return nil }
+        defer { freeifaddrs(interfaces) }
+        var pointer: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = pointer {
+            let interface = current.pointee
+            if let addr = interface.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
+                let name = String(cString: interface.ifa_name)
+                if name == "en0" {
+                    var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(addr, socklen_t(addr.pointee.sa_len),
+                                   &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        address = String(cString: hostname)
+                    }
+                }
+            }
+            pointer = interface.ifa_next
+        }
+        return address
+    }
+}
+
+// MARK: - MCP JSON-RPC + tools
+
+@MainActor
+enum MCPTools {
+
+    static func handleRPC(_ body: Data) async -> (Int, Data) {
+        guard let object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            return (200, errorResponse(id: NSNull(), code: -32700, message: "Parse error"))
+        }
+        let id = object["id"] ?? NSNull()
+        let method = object["method"] as? String ?? ""
+        let params = object["params"] as? [String: Any] ?? [:]
+
+        switch method {
+        case "initialize":
+            let result: [String: Any] = [
+                "protocolVersion": "2024-11-05",
+                "capabilities": ["tools": [String: Any]()],
+                "serverInfo": ["name": "CivilBoard", "version": "1.0.0"]
+            ]
+            return (200, resultResponse(id: id, result: result))
+        case "notifications/initialized", "notifications/cancelled":
+            return (202, Data())
+        case "ping":
+            return (200, resultResponse(id: id, result: [String: Any]()))
+        case "tools/list":
+            return (200, resultResponse(id: id, result: ["tools": toolDefinitions()]))
+        case "tools/call":
+            let name = params["name"] as? String ?? ""
+            let arguments = params["arguments"] as? [String: Any] ?? [:]
+            do {
+                let text = try await callTool(name: name, args: arguments)
+                let result: [String: Any] = [
+                    "content": [["type": "text", "text": text]],
+                    "isError": false
+                ]
+                return (200, resultResponse(id: id, result: result))
+            } catch let error as MCPToolError {
+                let result: [String: Any] = [
+                    "content": [["type": "text", "text": error.message]],
+                    "isError": true
+                ]
+                return (200, resultResponse(id: id, result: result))
+            } catch {
+                return (200, errorResponse(id: id, code: -32603, message: error.localizedDescription))
+            }
+        default:
+            if object["id"] == nil { return (202, Data()) }
+            return (200, errorResponse(id: id, code: -32601, message: "Method not found: \(method)"))
+        }
+    }
+
+    private static func resultResponse(id: Any, result: [String: Any]) -> Data {
+        MCPServerManager.jsonData(["jsonrpc": "2.0", "id": id, "result": result])
+    }
+
+    private static func errorResponse(id: Any, code: Int, message: String) -> Data {
+        MCPServerManager.jsonData(["jsonrpc": "2.0", "id": id,
+                                   "error": ["code": code, "message": message]])
+    }
+
+    private static func schema(_ properties: [String: Any], required: [String] = []) -> [String: Any] {
+        var dict: [String: Any] = ["type": "object", "properties": properties]
+        if !required.isEmpty { dict["required"] = required }
+        return dict
+    }
+
+    private static func prop(_ type: String, _ description: String) -> [String: Any] {
+        ["type": type, "description": description]
+    }
+
+    static func toolDefinitions() -> [[String: Any]] {
+        let shapeKinds = BoardShapeKind.allCases.map(\.rawValue).joined(separator: ", ")
+        return [
+            ["name": "get_current_page",
+             "description": "Current document name, page index/count, typed text, table cells and cached handwriting OCR of the open page.",
+             "inputSchema": schema([:])],
+            ["name": "get_document_text",
+             "description": "Typed text of all pages of the current document (or document_id).",
+             "inputSchema": schema(["document_id": prop("string", "Optional document UUID")])],
+            ["name": "list_documents",
+             "description": "List all documents with id, name and page count.",
+             "inputSchema": schema([:])],
+            ["name": "ocr_current_page",
+             "description": "Run Vision OCR on handwriting strokes of the current page (English and Arabic) plus typed text.",
+             "inputSchema": schema([:])],
+            ["name": "insert_text",
+             "description": "Append formatted text to the current page body. Optional colorHex (#RRGGBB), fontSize, bold, italic.",
+             "inputSchema": schema([
+                "text": prop("string", "Text to insert"),
+                "colorHex": prop("string", "Optional hex color like #FF0000"),
+                "fontSize": prop("number", "Optional font size, default 12"),
+                "bold": prop("boolean", "Optional bold"),
+                "italic": prop("boolean", "Optional italic")
+             ], required: ["text"])],
+            ["name": "set_text_style",
+             "description": "Apply style (colorHex, fontSize, bold, italic, underline) to text matching 'find' on current page, or whole body if find omitted.",
+             "inputSchema": schema([
+                "find": prop("string", "Optional substring to style"),
+                "colorHex": prop("string", "Optional hex color"),
+                "fontSize": prop("number", "Optional font size"),
+                "bold": prop("boolean", "Optional bold"),
+                "italic": prop("boolean", "Optional italic"),
+                "underline": prop("boolean", "Optional underline")
+             ])],
+            ["name": "add_shape",
+             "description": "Add a geometric shape to current page. kind one of: \(shapeKinds). Optional strokeHex/fillHex.",
+             "inputSchema": schema([
+                "kind": prop("string", "Shape kind"),
+                "strokeHex": prop("string", "Optional stroke hex color"),
+                "fillHex": prop("string", "Optional fill hex color")
+             ], required: ["kind"])],
+            ["name": "add_table",
+             "description": "Add a real table to current page. style: 0 header shaded, 1 alternating rows, 2 header+column, 3 plain. Optional cells as array of rows of strings, fontSize, lineSpacing, textColorHex.",
+             "inputSchema": schema([
+                "rows": prop("integer", "Row count"),
+                "columns": prop("integer", "Column count"),
+                "style": prop("integer", "Style 0-3"),
+                "cells": ["type": "array", "description": "Optional rows of cell strings",
+                          "items": ["type": "array", "items": ["type": "string"]]],
+                "fontSize": prop("number", "Optional font size, default 12"),
+                "lineSpacing": prop("number", "Optional line spacing, default 1.5"),
+                "textColorHex": prop("string", "Optional text hex color")
+             ])],
+            ["name": "open_youtube",
+             "description": "Open floating YouTube window with a search query or a youtube url.",
+             "inputSchema": schema([
+                "query": prop("string", "Search query"),
+                "url": prop("string", "YouTube URL")
+             ])],
+            ["name": "goto_page",
+             "description": "Go to a page (1-based) in current document, optionally opening document_id first.",
+             "inputSchema": schema([
+                "page": prop("integer", "Page number, 1-based"),
+                "document_id": prop("string", "Optional document UUID")
+             ], required: ["page"])],
+            ["name": "add_page",
+             "description": "Add a new page after the current page and go to it.",
+             "inputSchema": schema([:])]
+        ]
+    }
+
+    // MARK: Tool implementations
+
+    private static func session() throws -> EditorSession {
+        guard let session = MCPBridge.shared.session else {
+            throw MCPToolError(message: "التطبيق لم يسجّل جلسته بعد؛ افتح التطبيق في الواجهة.")
+        }
+        return session
+    }
+
+    private static func currentDocument(_ session: EditorSession) throws -> BoardDocument {
+        if let id = session.activeDocumentID, let doc = session.document(id) { return doc }
+        guard let doc = session.documents.first else {
+            throw MCPToolError(message: "لا توجد ملفات.")
+        }
+        return doc
+    }
+
+    private static func pageText(_ page: BoardPageData) -> String {
+        var parts = page.extras.texts.map(\.text).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        for table in page.extras.tables {
+            let rows = table.cells.map { $0.joined(separator: " | ") }
+            parts.append("[جدول]\n" + rows.joined(separator: "\n"))
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    private static func stringArg(_ args: [String: Any], _ key: String) -> String? {
+        args[key] as? String
+    }
+
+    private static func intArg(_ args: [String: Any], _ key: String) -> Int? {
+        if let value = args[key] as? Int { return value }
+        if let value = args[key] as? Double { return Int(value) }
+        if let value = args[key] as? String { return Int(value) }
+        return nil
+    }
+
+    private static func doubleArg(_ args: [String: Any], _ key: String) -> Double? {
+        if let value = args[key] as? Double { return value }
+        if let value = args[key] as? Int { return Double(value) }
+        if let value = args[key] as? String { return Double(value) }
+        return nil
+    }
+
+    private static func boolArg(_ args: [String: Any], _ key: String) -> Bool? {
+        args[key] as? Bool
+    }
+
+    static func callTool(name: String, args: [String: Any]) async throws -> String {
+        let session = try session()
+        switch name {
+        case "list_documents":
+            let lines = session.documents.map { "\($0.id.uuidString) | \($0.name) | صفحات: \($0.pages.count)" }
+            return lines.isEmpty ? "لا توجد ملفات." : lines.joined(separator: "\n")
+
+        case "get_current_page":
+            let doc = try currentDocument(session)
+            let index = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
+            let page = doc.pages[index]
+            var out = "الملف: \(doc.name)\nالصفحة: \(index + 1) من \(doc.pages.count)\nالنص المكتوب:\n\(pageText(page))"
+            if let ocr = page.recognizedHandwritingText, !ocr.isEmpty {
+                out += "\nخط اليد (OCR محفوظ):\n\(ocr)"
+            }
+            out += "\nأشكال: \(page.extras.shapes.count)، جداول: \(page.extras.tables.count)، صور: \(page.extras.images.count)"
+            return out
+
+        case "get_document_text":
+            let doc: BoardDocument
+            if let idString = stringArg(args, "document_id"), let uuid = UUID(uuidString: idString),
+               let found = session.document(uuid) {
+                doc = found
+            } else {
+                doc = try currentDocument(session)
+            }
+            var out = "الملف: \(doc.name) (\(doc.pages.count) صفحة)"
+            for (index, page) in doc.pages.enumerated() {
+                out += "\n\n--- صفحة \(index + 1) ---\n\(pageText(page))"
+                if let ocr = page.recognizedHandwritingText, !ocr.isEmpty {
+                    out += "\n[خط يد OCR] \(ocr)"
+                }
+            }
+            return out
+
+        case "ocr_current_page":
+            let doc = try currentDocument(session)
+            let index = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
+            let page = doc.pages[index]
+            var out = "النص المكتوب:\n\(pageText(page))"
+            let strokes = page.drawing.strokes
+            if strokes.isEmpty {
+                out += "\nلا توجد كتابة يدوية في الصفحة."
+                if let cached = page.recognizedHandwritingText, !cached.isEmpty {
+                    out += "\nOCR محفوظ: \(cached)"
+                }
+                return out
+            }
+            var recognised: [String] = []
+            if let english = try? await HandwritingRecognizer().recogniseStrokes(strokes, language: "en-US") {
+                recognised.append(english.text)
+            }
+            if let arabic = try? await HandwritingRecognizer().recogniseStrokes(strokes, language: "ar-SA"),
+               !recognised.contains(arabic.text) {
+                recognised.append(arabic.text)
+            }
+            out += "\nخط اليد (OCR):\n" + (recognised.isEmpty ? "لم يُتعرَّف على نص واضح." : recognised.joined(separator: "\n"))
+            return out
+
+        case "insert_text":
+            guard let text = stringArg(args, "text"), !text.isEmpty else {
+                throw MCPToolError(message: "الوسيط text مطلوب.")
+            }
+            let doc = try currentDocument(session)
+            let index = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
+            let colorHex = stringArg(args, "colorHex")
+            let fontSize = doubleArg(args, "fontSize").map { CGFloat($0) }
+            let bold = boolArg(args, "bold")
+            let italic = boolArg(args, "italic")
+            session.performPageEdit(documentID: doc.id, pageIndex: index, actionName: "إدراج نص MCP") { page in
+                let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
+                let bodyIndex: Int
+                if let found = page.extras.texts.firstIndex(where: { $0.id == page.id || $0.rect == writable }) {
+                    bodyIndex = found
+                } else {
+                    page.extras.texts.append(BoardText(id: page.id, text: "", rect: writable,
+                                                       languageCode: "ar", fontSize: PageMetrics.fontSize))
+                    bodyIndex = page.extras.texts.count - 1
+                }
+                var body = page.extras.texts[bodyIndex]
+                let separator = body.text.isEmpty || body.text.hasSuffix("\n") ? "" : "\n"
+                let start = (body.text as NSString).length + (separator as NSString).length
+                body.text += separator + text
+                if colorHex != nil || fontSize != nil || bold != nil || italic != nil {
+                    body.styleRuns.append(TextStyleRun(
+                        location: start,
+                        length: (text as NSString).length,
+                        isBold: bold,
+                        isItalic: italic,
+                        colorHex: colorHex,
+                        fontSize: fontSize
+                    ))
+                }
+                page.extras.texts[bodyIndex] = body
+            }
+            session.save()
+            return "أُدرج النص في صفحة \(index + 1) من «\(doc.name)»."
+
+        case "set_text_style":
+            let doc = try currentDocument(session)
+            let index = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
+            let find = stringArg(args, "find")
+            var applied = false
+            session.performPageEdit(documentID: doc.id, pageIndex: index, actionName: "تنسيق نص MCP") { page in
+                for textIndex in page.extras.texts.indices {
+                    let nsText = page.extras.texts[textIndex].text as NSString
+                    let range: NSRange
+                    if let find, !find.isEmpty {
+                        range = nsText.range(of: find)
+                        if range.location == NSNotFound { continue }
+                    } else {
+                        range = NSRange(location: 0, length: nsText.length)
+                    }
+                    guard range.length > 0 else { continue }
+                    page.extras.texts[textIndex].styleRuns.append(TextStyleRun(
+                        location: range.location,
+                        length: range.length,
+                        isBold: boolArg(args, "bold"),
+                        isItalic: boolArg(args, "italic"),
+                        isUnderlined: boolArg(args, "underline"),
+                        colorHex: stringArg(args, "colorHex"),
+                        fontSize: doubleArg(args, "fontSize").map { CGFloat($0) }
+                    ))
+                    applied = true
+                }
+            }
+            session.save()
+            return applied ? "طُبّق التنسيق." : "لم يُعثر على النص المطلوب في الصفحة الحالية."
+
+        case "add_shape":
+            guard let kindRaw = stringArg(args, "kind"),
+                  let kind = BoardShapeKind(rawValue: kindRaw) else {
+                throw MCPToolError(message: "kind غير صالح. الأنواع: \(BoardShapeKind.allCases.map(\.rawValue).joined(separator: ", "))")
+            }
+            let doc = try currentDocument(session)
+            let index = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
+            session.addShape(kind: kind, documentID: doc.id, pageIndex: index)
+            if stringArg(args, "strokeHex") != nil || stringArg(args, "fillHex") != nil {
+                session.performPageEdit(documentID: doc.id, pageIndex: index, actionName: "تلوين شكل MCP") { page in
+                    if !page.extras.shapes.isEmpty {
+                        page.extras.shapes[page.extras.shapes.count - 1].strokeHex = stringArg(args, "strokeHex")
+                        page.extras.shapes[page.extras.shapes.count - 1].fillHex = stringArg(args, "fillHex")
+                    }
+                }
+            }
+            session.save()
+            return "أُضيف شكل \(kind.displayName) إلى صفحة \(index + 1)."
+
+        case "add_table":
+            let doc = try currentDocument(session)
+            let index = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
+            var cells: [[String]] = []
+            if let rawCells = args["cells"] as? [[Any]] {
+                cells = rawCells.map { row in row.map { "\($0)" } }
+            }
+            let rows = max(intArg(args, "rows") ?? (cells.isEmpty ? 4 : cells.count), 1)
+            let columns = max(intArg(args, "columns") ?? (cells.map(\.count).max() ?? 4), 1)
+            let style = min(max(intArg(args, "style") ?? 0, 0), 3)
+            session.performPageEdit(documentID: doc.id, pageIndex: index, actionName: "إضافة جدول MCP") { page in
+                let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
+                let offset = CGFloat(page.extras.tables.count % 4) * 16
+                let rect = CGRect(x: writable.minX + offset, y: writable.minY + 30 + offset,
+                                  width: writable.width,
+                                  height: max(CGFloat(rows) * PageMetrics.fontSize * PageMetrics.lineSpacingMultiplier * 1.6, 70))
+                var table = BoardTableObject(rect: rect, rows: rows, columns: columns, style: style)
+                if !cells.isEmpty {
+                    for r in 0..<min(rows, cells.count) {
+                        for c in 0..<min(columns, cells[r].count) {
+                            table.cells[r][c] = cells[r][c]
+                        }
+                    }
+                }
+                if let fontSize = doubleArg(args, "fontSize") { table.fontSize = CGFloat(fontSize) }
+                if let spacing = doubleArg(args, "lineSpacing") { table.lineSpacing = CGFloat(spacing) }
+                table.textColorHex = stringArg(args, "textColorHex")
+                page.extras.tables.append(table)
+            }
+            session.save()
+            return "أُضيف جدول \(rows)×\(columns) إلى صفحة \(index + 1)."
+
+        case "open_youtube":
+            UserDefaults.standard.set(true, forKey: "CivilBoard.YT.Open")
+            if let urlString = stringArg(args, "url"), let url = URL(string: urlString) {
+                UserDefaults.standard.set(urlString, forKey: "CivilBoard.YT.URL")
+                YouTubeSession.shared.webView.load(URLRequest(url: url))
+                return "فُتحت نافذة يوتيوب على الرابط."
+            }
+            if let query = stringArg(args, "query"), !query.isEmpty {
+                YouTubeSession.shared.search(query: query)
+                return "فُتحت نافذة يوتيوب وبحثت عن: \(query)"
+            }
+            return "فُتحت نافذة يوتيوب."
+
+        case "goto_page":
+            guard let pageNumber = intArg(args, "page") else {
+                throw MCPToolError(message: "الوسيط page مطلوب (يبدأ من 1).")
+            }
+            var doc = try currentDocument(session)
+            if let idString = stringArg(args, "document_id"), let uuid = UUID(uuidString: idString),
+               let found = session.document(uuid) {
+                doc = found
+                session.openDocument(uuid)
+                MCPBridge.shared.openDocumentHandler?(uuid)
+            }
+            let index = min(max(pageNumber - 1, 0), max(doc.pages.count - 1, 0))
+            session.activePageIndex = index
+            return "أنت الآن في صفحة \(index + 1) من \(doc.pages.count) في «\(doc.name)»."
+
+        case "add_page":
+            let doc = try currentDocument(session)
+            let index = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
+            let newIndex = session.addPage(to: doc.id, after: index)
+            session.activePageIndex = newIndex
+            session.save()
+            return "أُضيفت صفحة جديدة رقم \(newIndex + 1)."
+
+        default:
+            throw MCPToolError(message: "أداة غير معروفة: \(name)")
+        }
+    }
+}
+
+// MARK: - Settings UI (إعدادات خادم MCP)
+
+struct MCPSettingsView: View {
+    @ObservedObject private var server = MCPServerManager.shared
+    @State private var copied = false
+
+    var body: some View {
+        Form {
+            Section("خادم MCP داخل التطبيق") {
+                Toggle("تشغيل الخادم", isOn: Binding(
+                    get: { server.isRunning },
+                    set: { $0 ? server.start() : server.stop() }
+                ))
+                LabeledContent("الحالة", value: server.statusMessage)
+                LabeledContent("المنفذ", value: "\(MCPServerManager.port)")
+                LabeledContent("العنوان المحلي", value: server.localAddress)
+                    .font(.footnote)
+                Button {
+                    UIPasteboard.general.string = server.localAddress
+                    copied = true
+                } label: {
+                    Label("نسخ العنوان المحلي", systemImage: "doc.on.doc")
+                }
+            }
+            Section("رمز الوصول (Token)") {
+                Text(server.token)
+                    .font(.system(.footnote, design: .monospaced))
+                    .textSelection(.enabled)
+                Button {
+                    UIPasteboard.general.string = server.token
+                    copied = true
+                } label: {
+                    Label("نسخ الرمز", systemImage: "key")
+                }
+                Button(role: .destructive) {
+                    server.regenerateToken()
+                } label: {
+                    Label("إنشاء رمز جديد", systemImage: "arrow.triangle.2.circlepath")
+                }
+            }
+            Section("طريقة الربط مع Muse") {
+                Text("1. شغّل الخادم من الأعلى واترك التطبيق مفتوحاً في الواجهة؛ الخادم يعمل فقط أثناء تشغيل التطبيق في المقدمة.")
+                Text("2. اعرض المنفذ \(MCPServerManager.port) على الإنترنت عبر نفق مثل Cloudflare Tunnel أو ngrok من جهاز آخر على نفس الشبكة، أو من نفس الجهاز إن توفرت الأداة.")
+                Text("3. أرسل إلى Muse رابط النفق الذي ينتهي بـ /mcp مع رمز الوصول أعلاه، ووافق على الربط.")
+                Text("قد يطلب iOS إذن الشبكة المحلية عند أول تشغيل؛ وافق عليه. إن لم يظهر الطلب ولم يعمل الخادم، أضف صلاحية الشبكة المحلية ووصفها من إعدادات التطبيق في Swift Playgrounds (App Settings > Capabilities).")
+                    .foregroundStyle(.secondary)
+            }
+            if copied {
+                Section {
+                    Text("نُسخ بنجاح").foregroundStyle(.green)
+                }
+            }
+        }
+        .navigationTitle("خادم MCP")
+        .environment(\.layoutDirection, .rightToLeft)
+    }
+}
