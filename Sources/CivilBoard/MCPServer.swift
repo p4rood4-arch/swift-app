@@ -20,6 +20,183 @@ final class MCPBridge {
     private init() {}
 }
 
+// MARK: - Muse window state (حالة نافذة Muse المشتركة: الواجهة + أدوات MCP)
+
+/// حالة نافذة Muse العائمة كمصدر واحد للحقيقة: BoardEditorView يعرضها ويسحبها،
+/// وأدوات MCP (set_window/minimize_window/...) تحرّكها عن بُعد عبر الربط،
+/// فيشاهد عمر النافذة تصغر وتتحرك مباشرة وهو يتفرج فقط.
+/// الإحداثيات كسور 0-1 من حجم الشاشة، محفوظة في UserDefaults بنفس مفاتيح AppStorage القديمة،
+/// ومقيّدة دائماً داخل الشاشة بهامش >= 8pt (نفس تقييد 1.0.36).
+@MainActor
+final class ClaudeWindowState: ObservableObject {
+    static let shared = ClaudeWindowState()
+
+    @Published var x: Double
+    @Published var y: Double
+    @Published var w: Double
+    @Published var h: Double
+    @Published var minimized: Bool
+    @Published var isVisible = false
+    var prevFrame: String {
+        didSet { UserDefaults.standard.set(prevFrame, forKey: "CivilBoard.Claude.PrevFrame") }
+    }
+    /// آخر حجم شاشة معروف من GeometryReader في المحرر (للتقييد بهامش 8pt الحقيقي).
+    var screenSize: CGSize = .zero
+
+    private init() {
+        let d = UserDefaults.standard
+        x = d.object(forKey: "CivilBoard.Claude.FrameX") as? Double ?? 0
+        y = d.object(forKey: "CivilBoard.Claude.FrameY") as? Double ?? 0
+        w = d.object(forKey: "CivilBoard.Claude.FrameW") as? Double ?? 1
+        h = d.object(forKey: "CivilBoard.Claude.FrameH") as? Double ?? 0.5
+        minimized = d.bool(forKey: "CivilBoard.Claude.Minimized")
+        prevFrame = d.string(forKey: "CivilBoard.Claude.PrevFrame") ?? ""
+    }
+
+    private var effectiveScreenSize: CGSize {
+        screenSize.width > 1 && screenSize.height > 1 ? screenSize : UIScreen.main.bounds.size
+    }
+
+    /// نفس حساب التقييد في 1.0.36: داخل الشاشة كلياً بهامش >= 8pt، حد أدنى 0.24x0.18.
+    static func clampedValues(x: Double, y: Double, w: Double, h: Double,
+                              width W: CGFloat, height H: CGFloat)
+        -> (x: Double, y: Double, w: Double, h: Double) {
+        let mx = Double(8 / max(W, 1))
+        let my = Double(8 / max(H, 1))
+        let maxW = max(1 - 2 * mx, 0.1)
+        let maxH = max(1 - 2 * my, 0.1)
+        let minW = min(0.24, maxW)
+        let minH = min(0.18, maxH)
+        let cw = w.isFinite ? min(max(w, minW), maxW) : maxW
+        let ch = h.isFinite ? min(max(h, minH), maxH) : min(0.5, maxH)
+        let cx = x.isFinite ? min(max(x, mx), max(mx, 1 - mx - cw)) : mx
+        let cy = y.isFinite ? min(max(y, my), max(my, 1 - my - ch)) : my
+        return (cx, cy, cw, ch)
+    }
+
+    func clampedCurrent(width W: CGFloat, height H: CGFloat)
+        -> (x: Double, y: Double, w: Double, h: Double) {
+        Self.clampedValues(x: x, y: y, w: w, h: h, width: W, height: H)
+    }
+
+    private func persist() {
+        let d = UserDefaults.standard
+        d.set(x, forKey: "CivilBoard.Claude.FrameX")
+        d.set(y, forKey: "CivilBoard.Claude.FrameY")
+        d.set(w, forKey: "CivilBoard.Claude.FrameW")
+        d.set(h, forKey: "CivilBoard.Claude.FrameH")
+        d.set(minimized, forKey: "CivilBoard.Claude.Minimized")
+    }
+
+    /// يطبّق إطاراً جديداً مقيّداً داخل الشاشة؛ animated=true ليرى عمر الحركة مباشرة.
+    func apply(x newX: Double, y newY: Double, w newW: Double, h newH: Double,
+               width W: CGFloat? = nil, height H: CGFloat? = nil, animated: Bool = false) {
+        let size = effectiveScreenSize
+        let c = Self.clampedValues(x: newX, y: newY, w: newW, h: newH,
+                                   width: W ?? size.width, height: H ?? size.height)
+        let assign = { self.x = c.x; self.y = c.y; self.w = c.w; self.h = c.h }
+        if animated {
+            withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { assign() }
+        } else {
+            assign()
+        }
+        persist()
+    }
+
+    func clamp(width W: CGFloat, height H: CGFloat) {
+        apply(x: x, y: y, w: w, h: h, width: W, height: H)
+    }
+
+    /// النصف العلوي (تقسيم الشاشة) بهامش 8pt.
+    func reset(animated: Bool = false, width W: CGFloat? = nil, height H: CGFloat? = nil) {
+        let size = effectiveScreenSize
+        let width = W ?? size.width
+        let height = H ?? size.height
+        let mx = Double(8 / max(width, 1))
+        let my = Double(8 / max(height, 1))
+        minimized = false
+        apply(x: mx, y: my, w: 1 - 2 * mx, h: 0.5 - my,
+              width: width, height: height, animated: animated)
+        persist()
+    }
+
+    /// إطار محفوظ خارج الشاشة/غير صالح يعاد للنصف العلوي، والصحيح يقيّد فقط.
+    func validate(width W: CGFloat, height H: CGFloat) {
+        screenSize = CGSize(width: W, height: H)
+        let mx = Double(8 / max(W, 1))
+        let my = Double(8 / max(H, 1))
+        let eps = 0.001
+        let valid = x.isFinite && y.isFinite && w.isFinite && h.isFinite
+            && w >= 0.24 - eps && h >= 0.18 - eps
+            && x >= mx - eps && y >= my - eps
+            && x + w <= 1 - mx + eps
+            && y + h <= 1 - my + eps
+        if valid {
+            clamp(width: W, height: H)
+        } else {
+            reset(width: W, height: H)
+        }
+    }
+
+    private func isValidFrame(_ v: [Double], width W: CGFloat, height H: CGFloat) -> Bool {
+        let mx = Double(8 / max(W, 1))
+        let my = Double(8 / max(H, 1))
+        let eps = 0.001
+        return v.count == 4 && v.allSatisfy { $0.isFinite }
+            && v[2] >= 0.24 - eps && v[3] >= 0.18 - eps
+            && v[0] >= mx - eps && v[1] >= my - eps
+            && v[0] + v[2] <= 1 - mx + eps
+            && v[1] + v[3] <= 1 - my + eps
+    }
+
+    /// تصغير إلى نافذة صغيرة أعلى اليسار (نفس سلوك زر التصغير في الواجهة).
+    func minimize(animated: Bool = true) {
+        let size = effectiveScreenSize
+        let disp = clampedCurrent(width: size.width, height: size.height)
+        if !minimized {
+            prevFrame = "\(disp.x),\(disp.y),\(disp.w),\(disp.h)"
+        }
+        isVisible = true
+        let mx = Double(8 / max(size.width, 1))
+        let my = Double(8 / max(size.height, 1))
+        apply(x: mx, y: max(my, 0.06), w: 0.34, h: 0.32, animated: animated)
+        minimized = true
+        persist()
+    }
+
+    /// استعادة ما قبل التصغير إن كان صالحاً، وإلا النصف العلوي.
+    func restore(animated: Bool = true) {
+        let size = effectiveScreenSize
+        isVisible = true
+        minimized = false
+        let v = prevFrame.split(separator: ",").compactMap { Double($0) }
+        if isValidFrame(v, width: size.width, height: size.height) {
+            apply(x: v[0], y: v[1], w: v[2], h: v[3], animated: animated)
+        } else {
+            reset(animated: animated)
+        }
+        persist()
+    }
+
+    func toggleMinimize(animated: Bool = true) {
+        if minimized { restore(animated: animated) } else { minimize(animated: animated) }
+    }
+
+    /// تكبير إلى النصف العلوي وإظهار النافذة.
+    func maximize(animated: Bool = true) {
+        isVisible = true
+        reset(animated: animated)
+    }
+
+    var frameDescription: String {
+        let size = effectiveScreenSize
+        let c = clampedCurrent(width: size.width, height: size.height)
+        func f(_ v: Double) -> String { String(format: "%.3f", v) }
+        return "x=\(f(c.x)), y=\(f(c.y)), width=\(f(c.w)), height=\(f(c.h)), "
+            + "minimized=\(minimized), visible=\(isVisible)"
+    }
+}
+
 struct MCPToolError: Error {
     let message: String
 }
@@ -308,6 +485,7 @@ final class MCPServerManager: ObservableObject {
         Publish commands: POST https://ntfy.envs.net/\(relay.commandTopic) body JSON {"kind":"tool","id":"1","name":"get_current_page","arguments":{}}
         Chat to Omar: {"kind":"chat","from":"muse","text":"..."}
         Lesson video tool: record_lesson {title, segments:[{text, point_text?, seconds?}]}
+        Window tools (Muse moves/resizes its own panel live): set_window {x,y,width,height fractions 0-1, any subset}, minimize_window {}, maximize_window {}, reset_window {}, get_window {}
         Speaking animation (mini call card): {"kind":"speaking","on":true} / {"kind":"speaking","on":false}
         Listen results/chat: GET https://ntfy.envs.net/\(relay.eventTopic)/json
         Local MCP URL: \(localAddress)
@@ -789,7 +967,29 @@ enum MCPTools {
                 "lineSpacing": prop("number", "default line spacing")
              ])]
         }
-        return part1 + part2 + part3 + part4 + part5 + part6 + part7
+        let part8: [[String: Any]] = [
+            ["name": "set_window",
+             "description": "Move and/or resize Muse's own floating window inside the app, animated live so Omar watches it move. x,y,width,height are fractions 0-1 of the screen (x/y = top-left); any subset may be given, omitted values keep current. Always clamped fully on-screen (>=8pt margins, min 0.24x0.18). Opens the window if hidden and clears minimized.",
+             "inputSchema": schema([
+                "x": prop("number", "Left edge, fraction 0-1"),
+                "y": prop("number", "Top edge, fraction 0-1"),
+                "width": prop("number", "Width, fraction 0-1"),
+                "height": prop("number", "Height, fraction 0-1")
+             ])],
+            ["name": "minimize_window",
+             "description": "Shrink Muse's window to a small floating card at top-left (animated), remembering the previous frame for maximize/restore.",
+             "inputSchema": schema([:])],
+            ["name": "maximize_window",
+             "description": "Grow Muse's window back to the top-half split-screen frame (animated) and show it.",
+             "inputSchema": schema([:])],
+            ["name": "reset_window",
+             "description": "Reset Muse's window to the default top-half split-screen frame (animated) and show it, clearing minimized.",
+             "inputSchema": schema([:])],
+            ["name": "get_window",
+             "description": "Return Muse window current frame as fractions (x, y, width, height) plus minimized and visible flags.",
+             "inputSchema": schema([:])]
+        ]
+        return part1 + part2 + part3 + part4 + part5 + part6 + part7 + part8
     }
 
     // MARK: Tool implementations
@@ -1217,7 +1417,49 @@ enum MCPTools {
             : "أشرت بالماوس إلى: «\(found.matchedText)» في صفحة \(found.index + 1) لمدة \(Int(seconds)) ثوانٍ."
     }
 
+    /// أدوات نافذة Muse: لا تحتاج جلسة محرر، وتعمل حتى لو النافذة مخفية (تفتحها).
+    private static func windowTool(name: String, args: [String: Any]) throws -> String? {
+        let win = ClaudeWindowState.shared
+        switch name {
+        case "get_window":
+            return "نافذة Muse: " + win.frameDescription
+        case "set_window":
+            let nx = doubleArg(args, "x")
+            let ny = doubleArg(args, "y")
+            let nw = doubleArg(args, "width") ?? doubleArg(args, "w")
+            let nh = doubleArg(args, "height") ?? doubleArg(args, "h")
+            guard nx != nil || ny != nil || nw != nil || nh != nil else {
+                throw MCPToolError(message: "أعطِ واحداً على الأقل من x,y,width,height (كسور 0-1).")
+            }
+            for value in [nx, ny, nw, nh] {
+                if let value, !value.isFinite {
+                    throw MCPToolError(message: "قيم النافذة يجب أن تكون أرقاماً صالحة (كسور 0-1).")
+                }
+            }
+            win.isVisible = true
+            win.minimized = false
+            win.apply(x: nx ?? win.x, y: ny ?? win.y,
+                      w: nw ?? win.w, h: nh ?? win.h, animated: true)
+            return "حرّكت نافذتي أمام عمر إلى: " + win.frameDescription
+        case "minimize_window":
+            win.minimize(animated: true)
+            return "صغّرت نافذتي أمام عمر: " + win.frameDescription
+        case "maximize_window":
+            win.maximize(animated: true)
+            return "كبّرت نافذتي للنصف العلوي أمام عمر: " + win.frameDescription
+        case "reset_window":
+            win.isVisible = true
+            win.reset(animated: true)
+            return "أعدت نافذتي للنصف العلوي أمام عمر: " + win.frameDescription
+        default:
+            return nil
+        }
+    }
+
     static func callTool(name: String, args: [String: Any]) async throws -> String {
+        if let windowResult = try windowTool(name: name, args: args) {
+            return windowResult
+        }
         let session = try session()
         switch name {
         case "list_documents":

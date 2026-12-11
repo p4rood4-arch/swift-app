@@ -42,14 +42,9 @@ struct BoardEditorView: View {
     @State private var showSearch = false
     @State private var showShapeGallery = false
     @State private var showTableGallery = false
-    @State private var showMCPPanel = false
     @StateObject private var lessonRecorder = LessonVideoRecorder.shared
-    @AppStorage("CivilBoard.Claude.FrameX") private var museFX: Double = 0
-    @AppStorage("CivilBoard.Claude.FrameY") private var museFY: Double = 0
-    @AppStorage("CivilBoard.Claude.FrameW") private var museFW: Double = 1
-    @AppStorage("CivilBoard.Claude.FrameH") private var museFH: Double = 0.5
-    @AppStorage("CivilBoard.Claude.Minimized") private var museMinimized: Bool = false
-    @AppStorage("CivilBoard.Claude.PrevFrame") private var musePrevFrame: String = ""
+    /// حالة نافذة Muse المشتركة مع أدوات MCP: Muse يحرك نافذته بنفسه عبر الربط وعمر يتفرج.
+    @ObservedObject private var museWindow = ClaudeWindowState.shared
     @State private var museDragStart: [Double]? = nil
     @StateObject private var mcpServer = MCPServerManager.shared
     @StateObject private var museRelay = MuseRelayManager.shared
@@ -84,52 +79,27 @@ struct BoardEditorView: View {
     
 
     // MARK: - Muse window frame clamping (always fully on-screen, >= 8pt margins)
+    // الحساب والتقييد في ClaudeWindowState المشتركة مع أدوات MCP (set_window وغيرها).
     private func museClampedValues(x: Double, y: Double, w: Double, h: Double, width W: CGFloat, height H: CGFloat) -> (x: Double, y: Double, w: Double, h: Double) {
-        let mx = Double(8 / max(W, 1))
-        let my = Double(8 / max(H, 1))
-        let maxW = max(1 - 2 * mx, 0.1)
-        let maxH = max(1 - 2 * my, 0.1)
-        let minW = min(0.24, maxW)
-        let minH = min(0.18, maxH)
-        let cw = w.isFinite ? min(max(w, minW), maxW) : maxW
-        let ch = h.isFinite ? min(max(h, minH), maxH) : min(0.5, maxH)
-        let cx = x.isFinite ? min(max(x, mx), max(mx, 1 - mx - cw)) : mx
-        let cy = y.isFinite ? min(max(y, my), max(my, 1 - my - ch)) : my
-        return (cx, cy, cw, ch)
+        ClaudeWindowState.clampedValues(x: x, y: y, w: w, h: h, width: W, height: H)
     }
 
     private func applyMuseFrame(x: Double, y: Double, w: Double, h: Double, width W: CGFloat, height H: CGFloat) {
-        let c = museClampedValues(x: x, y: y, w: w, h: h, width: W, height: H)
-        museFX = c.x; museFY = c.y; museFW = c.w; museFH = c.h
+        museWindow.apply(x: x, y: y, w: w, h: h, width: W, height: H)
     }
 
     private func clampMuseFrame(width W: CGFloat, height H: CGFloat) {
-        applyMuseFrame(x: museFX, y: museFY, w: museFW, h: museFH, width: W, height: H)
+        museWindow.clamp(width: W, height: H)
     }
 
     private func resetMuseFrame(width W: CGFloat, height H: CGFloat) {
-        museMinimized = false
         museDragStart = nil
-        let mx = Double(8 / max(W, 1))
-        let my = Double(8 / max(H, 1))
-        applyMuseFrame(x: mx, y: my, w: 1 - 2 * mx, h: 0.5 - my, width: W, height: H)
+        museWindow.reset(width: W, height: H)
     }
 
     /// Persisted frame validation: any part off-screen / invalid size resets to top-half.
     private func validateMuseFrame(width W: CGFloat, height H: CGFloat) {
-        let mx = Double(8 / max(W, 1))
-        let my = Double(8 / max(H, 1))
-        let eps = 0.001
-        let valid = museFX.isFinite && museFY.isFinite && museFW.isFinite && museFH.isFinite
-            && museFW >= 0.24 - eps && museFH >= 0.18 - eps
-            && museFX >= mx - eps && museFY >= my - eps
-            && museFX + museFW <= 1 - mx + eps
-            && museFY + museFH <= 1 - my + eps
-        if valid {
-            clampMuseFrame(width: W, height: H)
-        } else {
-            resetMuseFrame(width: W, height: H)
-        }
+        museWindow.validate(width: W, height: H)
     }
 
     var body: some View {
@@ -159,15 +129,15 @@ struct BoardEditorView: View {
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .overlay {
-            if showMCPPanel {
+            if museWindow.isVisible {
                 GeometryReader { geometry in
                     let W = geometry.size.width, H = geometry.size.height
                     let mx = Double(8 / max(W, 1))
                     let my = Double(8 / max(H, 1))
                     // Render with clamped values so the window is never drawn off-screen,
                     // even before onAppear validation runs.
-                    let disp = museClampedValues(x: museFX, y: museFY, w: museFW, h: museFH, width: W, height: H)
-                    MuseChatPanelView(onClose: { withAnimation { showMCPPanel = false } },
+                    let disp = museClampedValues(x: museWindow.x, y: museWindow.y, w: museWindow.w, h: museWindow.h, width: W, height: H)
+                    MuseChatPanelView(onClose: { withAnimation { museWindow.isVisible = false } },
                         onDragHeight: { delta in
                             if museDragStart == nil { museDragStart = [disp.x, disp.y, disp.w, disp.h] }
                             let st = museDragStart ?? [disp.x, disp.y, disp.w, disp.h]
@@ -203,40 +173,21 @@ struct BoardEditorView: View {
                                 applyMuseFrame(x: st[0], y: st[1], w: newW, h: newH, width: W, height: H)
                             }
                         }, onResizeEnded: { museDragStart = nil; clampMuseFrame(width: W, height: H) },
-                        isMinimized: museMinimized,
+                        isMinimized: museWindow.minimized,
                         onToggleMinimize: {
-                            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                                if museMinimized {
-                                    let v = musePrevFrame.split(separator: ",").compactMap { Double($0) }
-                                    museMinimized = false
-                                    if v.count == 4 {
-                                        let eps = 0.001
-                                        let valid = v.allSatisfy { $0.isFinite }
-                                            && v[2] >= 0.24 - eps && v[3] >= 0.18 - eps
-                                            && v[0] >= mx - eps && v[1] >= my - eps
-                                            && v[0] + v[2] <= 1 - mx + eps
-                                            && v[1] + v[3] <= 1 - my + eps
-                                        if valid {
-                                            applyMuseFrame(x: v[0], y: v[1], w: v[2], h: v[3], width: W, height: H)
-                                        } else {
-                                            resetMuseFrame(width: W, height: H)
-                                        }
-                                    } else {
-                                        resetMuseFrame(width: W, height: H)
-                                    }
-                                } else {
-                                    musePrevFrame = "\(disp.x),\(disp.y),\(disp.w),\(disp.h)"
-                                    applyMuseFrame(x: mx, y: max(my, 0.06), w: 0.34, h: 0.32, width: W, height: H)
-                                    museMinimized = true
-                                }
-                            }
+                            museWindow.screenSize = CGSize(width: W, height: H)
+                            museWindow.toggleMinimize(animated: true)
                         })
                     .frame(width: W * CGFloat(disp.w), height: H * CGFloat(disp.h))
                     .position(x: W * CGFloat(disp.x + disp.w / 2), y: H * CGFloat(disp.y + disp.h / 2))
                     .transition(.opacity)
-                    .onAppear { validateMuseFrame(width: W, height: H) }
+                    .onAppear {
+                        museWindow.screenSize = geometry.size
+                        validateMuseFrame(width: W, height: H)
+                    }
                     .onChange(of: geometry.size) { _, newSize in
                         // Rotation / resize: keep the whole window inside with 8pt margins.
+                        museWindow.screenSize = newSize
                         clampMuseFrame(width: newSize.width, height: newSize.height)
                     }
                 }
@@ -407,10 +358,10 @@ struct BoardEditorView: View {
         case .next: NavigationButtonView(icon: "chevron.down", tap: { nextPageOrCreate() })
         case .muse:
             // أيقونة Muse: نقر يفتح نافذة المحادثة في النصف العلوي، وضغط مطوّل ينسخ معلومات الربط.
-            editorToolbarButton(selected: showMCPPanel, icon: "sparkles", action: {
+            editorToolbarButton(selected: museWindow.isVisible, icon: "sparkles", action: {
                 commitPageText()
                 mcpServer.start()
-                withAnimation { showMCPPanel.toggle() }
+                withAnimation { museWindow.isVisible.toggle() }
             }, longPress: {
                 mcpServer.start()
                 mcpServer.copyConnectionInfo()
