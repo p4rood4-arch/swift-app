@@ -11,6 +11,9 @@ struct ContentView: View {
     @AppStorage("CivilBoard.LastPageIndex") private var lastPageIndex: Int = 0
     @State private var screen: AppScreen = .library
     @ObservedObject private var study = StudyStore.shared
+    @ObservedObject private var focus = FocusStore.shared
+    @ObservedObject private var knowledgeMap = KnowledgeMapStore.shared
+    @ObservedObject private var dailyPlan = DailyPlanStore.shared
     @Environment(\.scenePhase) private var scenePhase
     
     var body: some View {
@@ -23,6 +26,10 @@ struct ContentView: View {
         .environment(\.layoutDirection, .rightToLeft)
         .overlay(FloatingYouTubeView(isPresented: $showYouTube))
         .sheet(isPresented: $study.isPresented) { StudyReviewView() }
+        .sheet(isPresented: $study.examPresented) { ExamCoachView() }
+        .sheet(isPresented: $focus.isPresented) { FocusEngineView() }
+        .sheet(isPresented: $knowledgeMap.isPresented) { KnowledgeMapView() }
+        .sheet(isPresented: $dailyPlan.isPresented) { DailyPlanView() }
         .onAppear {
             MCPBridge.shared.session = session
             MCPBridge.shared.library = library

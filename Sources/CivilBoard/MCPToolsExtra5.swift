@@ -310,7 +310,13 @@ extension MCPTools {
             + "ترجمة تحت السطر (add_translation_under_line/annotate_lines)، جداول وأشكال وصور ومخططات، "
             + "تسجيل درس فيديو (record_lesson) وصوت بجانب السطر، تصدير PDF/صورة ومشاركة.")
         lines.append("الذاكرة الحية: " + StudyStore.shared.statusText.replacingOccurrences(of: "\n", with: " ")
-            + " اصنع بطاقات من كل درس بـ add_flashcards، وافتح المراجعة بـ open_study، وقيّم إجابات عمر بـ grade_flashcard.")
+            + " اصنع بطاقات من كل درس بـ add_flashcards، وافتح المراجعة بـ open_study، وقيّم إجابات عمر بـ grade_flashcard. "
+            + "مدرب الامتحان وخريطة الإتقان: exam_status لجاهزيته وأضعف موضوع، وopen_exam لامتحان اختيار من متعدد من بطاقاته (الأضعف أولاً، إجاباته تعيد جدولة البطاقات). "
+            + "محرك التركيز: " + FocusStore.shared.statusText.replacingOccurrences(of: "\n", with: " ")
+            + " ابدأ له جلسة بموضوع الدرس بـ start_focus قبل الشرح الطويل، وافتحها بـ open_focus، وأوقفها/استأنفها بـ stop_focus. "
+            + "خريطة المعرفة الحية: " + KnowledgeMapStore.shared.statusText.replacingOccurrences(of: "\n", with: " ")
+            + " ابنها بـ add_map_nodes في نهاية كل درس (موضوع ← مفاهيم ← قوانين)، أو من بطاقاته بـ build_map_from_cards، وافتحها بـ open_map. "
+            + "خطة اليوم الذكية: اقرأها بـ daily_plan في بداية كل جلسة وقُد عمر خطوة خطوة، وافتحها له بـ open_daily_plan.")
         lines.append("execute_action {action, params}: باب واحد لأي طلب مفاجئ — أي أداة بالاسم، "
             + "أو tap_toolbar/tap_library/open_screen/open_settings/set_setting/toggle_setting/"
             + "get_setting/close_sheet/show_message/toggle_youtube/toggle_muse_window/"

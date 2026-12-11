@@ -27,6 +27,12 @@ final class BackgroundView: UIView {
     var template: PageTemplate? { didSet { if oldValue != template { setNeedsDisplay() } } }
     /// صفحة PDF متجهية تُرسم مباشرة بدقة العرض الحالية (لا صورة مكبّرة).
     var pdfPage: PDFPage? { didSet { setNeedsDisplay() } }
+    /// خلفية مستوردة نقطية (استيراد قديم بلا أصل PDF): تُرسم مبلّطة أيضاً.
+    var importedImage: UIImage? { didSet { setNeedsDisplay() } }
+
+    // رسم مبلّط: كل بلاطة تُرسم متجهياً بدقة العرض الفعلية × التكبير.
+    // السطح الواحد العملاق كان يتجاوز حد ذاكرة الرسوم فيُخفَّض تلقائياً = بكسلات.
+    override class var layerClass: AnyClass { CATiledLayer.self }
     
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -43,8 +49,13 @@ final class BackgroundView: UIView {
         isOpaque = false
         isUserInteractionEnabled = false
         contentMode = .redraw
-        // رسم متجهي بدقة الشاشة الكاملة (لا صورة منخفضة مكبّرة).
-        contentScaleFactor = UIScreen.main.scale * 4
+        if let tiled = layer as? CATiledLayer {
+            tiled.tileSize = CGSize(width: 512, height: 512)
+            tiled.levelsOfDetail = 5
+            tiled.levelsOfDetailBias = 3
+            tiled.fadeDuration = 0
+        }
+        contentScaleFactor = UIScreen.main.scale * 6
         layer.contentsScale = contentScaleFactor
         layer.magnificationFilter = .linear
         layer.minificationFilter = .trilinear
@@ -69,6 +80,20 @@ final class BackgroundView: UIView {
             context.translateBy(x: -b.minX, y: -b.minY)
             pdfPage.draw(with: .mediaBox, to: context)
             context.restoreGState()
+        } else if let cg = importedImage?.cgImage {
+            // قصّ مصدر البلاطة فقط: حدة كاملة بلا رسم الصورة كلها كل مرة.
+            let pageRect = pageSize.rect
+            let sx = CGFloat(cg.width) / max(pageRect.width, 1)
+            let sy = CGFloat(cg.height) / max(pageRect.height, 1)
+            let src = CGRect(x: rect.minX * sx, y: rect.minY * sy,
+                             width: rect.width * sx, height: rect.height * sy)
+            if let crop = cg.cropping(to: src.integral) {
+                context.saveGState()
+                context.translateBy(x: rect.minX, y: rect.maxY)
+                context.scaleBy(x: 1, y: -1)
+                context.draw(crop, in: CGRect(x: 0, y: 0, width: rect.width, height: rect.height))
+                context.restoreGState()
+            }
         }
         if showsWritingGuides, pageBackgroundKind == .plain { drawWritingGuides(in: context) }
         
@@ -534,15 +559,15 @@ final class BoardCanvasHostView: UIView {
             appliedPDFData = background.pdfData
             backgroundView.pdfPage = background.pdfData.flatMap { PDFDocument(data: $0)?.page(at: 0) }
         }
-        importedImageView.isHidden = backgroundView.pdfPage != nil
-        let data = background.kind == .plain ? nil : background.imageData
+        importedImageView.isHidden = true
+        let data = (background.kind == .plain || backgroundView.pdfPage != nil) ? nil : background.imageData
         guard data != appliedBackgroundData else { return }
         appliedBackgroundData = data
         guard let data else {
-            importedImageView.image = nil
+            backgroundView.importedImage = nil
             return
         }
-        importedImageView.image = RenderCache.shared.image("bg-\(data.count)-\(data.hashValue)-\(data.suffix(512).hashValue)") { UIImage(data: data) }
+        backgroundView.importedImage = RenderCache.shared.image("bg-\(data.count)-\(data.hashValue)-\(data.suffix(512).hashValue)") { UIImage(data: data) }
     }
     
     func applyPageSize(_ pageSize: BoardPageSize) {
@@ -574,12 +599,14 @@ final class BoardCanvasHostView: UIView {
         // بدقة = دقة الشاشة × تكبير العرض حتى لا تظهر بكسلات.
         let screenScale = window?.windowScene?.screen.scale ?? UIScreen.main.scale
         // حد أدنى 3× الشاشة وسقف 8: حاد حتى عند تكبير 3×، بلا إعادة رسم عند كل تحديث بسيط.
-        let target = min(max(screenScale * max(displayScale, 1) * 1.5, screenScale * 4), 12)
-        guard abs(backgroundView.contentScaleFactor - target) > 0.05 else { return }
+        // جودة قصوى: دقة الشاشة × تكبير العرض × 2، مبلّطة فلا حدّ للسطح.
+        let target = min(max(screenScale * max(displayScale, 1) * 2, screenScale * 6), 24)
+        guard abs(backgroundView.contentScaleFactor - target) > 0.25 else { return }
         for view in [backgroundView, canvasView, importedImageView, shapeHandles] as [UIView] {
-            view.contentScaleFactor = target
-            view.layer.contentsScale = target
-            view.layer.rasterizationScale = target
+            let vTarget = view === backgroundView ? target : min(target, screenScale * 4)
+            view.contentScaleFactor = vTarget
+            view.layer.contentsScale = vTarget
+            view.layer.rasterizationScale = vTarget
             view.layer.shouldRasterize = false
             view.layer.magnificationFilter = .linear
             view.layer.minificationFilter = .trilinear

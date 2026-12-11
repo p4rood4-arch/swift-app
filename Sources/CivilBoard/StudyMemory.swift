@@ -34,9 +34,14 @@ final class StudyStore: ObservableObject {
     static let shared = StudyStore()
     @Published private(set) var cards: [StudyCard] = []
     @Published var isPresented = false
+    @Published var examPresented = false
+    @Published var examTopic = ""
+    @Published var examCount = 10
     @Published private(set) var streakDays = 0
     @Published private(set) var totalReviews = 0
     @Published private(set) var xp = 0
+    @Published private(set) var examsTaken = 0
+    @Published private(set) var bestExamPercent = 0
 
     private let cardsKey = "CivilBoard.Study.Cards.v1"
     private let statsKey = "CivilBoard.Study.Stats.v1"
@@ -49,6 +54,40 @@ final class StudyStore: ObservableObject {
     var dueCount: Int { dueCards.count }
     var masteredCount: Int { cards.filter { $0.intervalDays >= 21 }.count }
     var nextDue: Date? { cards.map { $0.dueAt }.min() }
+
+    /// خريطة الإتقان: كل موضوع بنسبة إتقانه، الأضعف أولاً — يعرف عمر
+    /// وClaude أين يركّزان قبل الامتحان بدل التخمين.
+    struct TopicMastery: Identifiable {
+        var id: String { topic }
+        var topic: String
+        var count: Int
+        var due: Int
+        var mastery: Double
+    }
+
+    var topicMastery: [TopicMastery] {
+        let groups = Dictionary(grouping: cards) { $0.topic.isEmpty ? "عام" : $0.topic }
+        var result: [TopicMastery] = []
+        for (topic, group) in groups {
+            let sum = group.reduce(0.0) { $0 + $1.mastery }
+            let due = group.filter { $0.isDue }.count
+            result.append(TopicMastery(topic: topic, count: group.count,
+                                       due: due, mastery: sum / Double(group.count)))
+        }
+        return result.sorted { $0.mastery < $1.mastery }
+    }
+
+    var weakestTopic: TopicMastery? { topicMastery.first }
+
+    /// جاهزية الامتحان ٠–١٠٠: متوسط الإتقان مع خصم للمستحق المتأخر.
+    var readinessPercent: Int {
+        guard !cards.isEmpty else { return 0 }
+        let sum = cards.reduce(0.0) { $0 + $1.mastery }
+        let base = sum / Double(cards.count)
+        let overdue = Double(dueCount) / Double(cards.count)
+        let value = max(0, base - overdue * 0.25)
+        return Int((value * 100).rounded())
+    }
 
     func add(front: String, back: String, topic: String, source: String) -> StudyCard? {
         let f = front.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -122,6 +161,74 @@ final class StudyStore: ObservableObject {
         }
     }
 
+    struct ExamQuestion: Identifiable {
+        var id: UUID { card.id }
+        var card: StudyCard
+        var options: [String]
+        var correctIndex: Int
+    }
+
+    /// أسئلة اختيار من متعدد مولّدة من بطاقات عمر نفسه: الأضعف
+    /// والمستحقة أولاً، والمشتتات من إجابات بطاقات أخرى (نفس
+    /// الموضوع أولاً حتى تكون صعبة فعلاً). يحتاج ٤ بطاقات على الأقل.
+    func makeExam(count: Int, topic: String) -> [ExamQuestion] {
+        guard cards.count >= 4 else { return [] }
+        var pool = cards
+        if !topic.isEmpty {
+            let filtered = cards.filter { $0.topic == topic }
+            if filtered.count >= 1 { pool = filtered }
+        }
+        let ordered = pool.sorted { a, b in
+            if a.isDue != b.isDue { return a.isDue }
+            return a.mastery < b.mastery
+        }
+        let chosen = Array(ordered.prefix(max(1, count)))
+        var questions: [ExamQuestion] = []
+        for card in chosen {
+            var distractors: [String] = []
+            let sameTopic = cards.filter { $0.topic == card.topic && $0.id != card.id }
+            let others = cards.filter { $0.topic != card.topic }
+            for candidate in (sameTopic + others).shuffled() {
+                if distractors.count >= 3 { break }
+                if candidate.back != card.back && !distractors.contains(candidate.back) {
+                    distractors.append(candidate.back)
+                }
+            }
+            guard distractors.count >= 2 else { continue }
+            var options = distractors + [card.back]
+            options.shuffle()
+            let correct = options.firstIndex(of: card.back) ?? 0
+            questions.append(ExamQuestion(card: card, options: options, correctIndex: correct))
+        }
+        return questions
+    }
+
+    func recordExam(correct: Int, total: Int) {
+        guard total > 0 else { return }
+        examsTaken += 1
+        let percent = Int((Double(correct) / Double(total) * 100).rounded())
+        if percent > bestExamPercent { bestExamPercent = percent }
+        xp += correct * 5
+        updateStreak()
+        save()
+    }
+
+    var examStatusText: String {
+        var lines: [String] = []
+        lines.append("مدرب الامتحان: جاهزية عمر \(readinessPercent)٪، امتحانات خاضها \(examsTaken)، أفضل نتيجة \(bestExamPercent)٪.")
+        if cards.count < 4 {
+            lines.append("يحتاج ٤ بطاقات على الأقل لصنع امتحان اختيار من متعدد (عنده \(cards.count)). اصنع بطاقات من الدرس بـ add_flashcards أولاً.")
+        }
+        for item in topicMastery {
+            let percent = Int((item.mastery * 100).rounded())
+            lines.append("موضوع «\(item.topic)»: إتقان \(percent)٪، \(item.count) بطاقة، مستحق \(item.due).")
+        }
+        if let weak = weakestTopic, cards.count >= 4 {
+            lines.append("أضعف موضوع: «\(weak.topic)». ابدأ به: اشرحه، اصنع بطاقاته، ثم افتح امتحانه بـ open_exam topic=\(weak.topic).")
+        }
+        return lines.joined(separator: "\n")
+    }
+
     private func updateStreak() {
         let cal = Calendar.current
         let today = cal.startOfDay(for: Date())
@@ -148,6 +255,8 @@ final class StudyStore: ObservableObject {
             streakDays = stats["streak"] as? Int ?? 0
             totalReviews = stats["reviews"] as? Int ?? 0
             xp = stats["xp"] as? Int ?? 0
+            examsTaken = stats["exams"] as? Int ?? 0
+            bestExamPercent = stats["bestExam"] as? Int ?? 0
         }
     }
 
@@ -156,7 +265,8 @@ final class StudyStore: ObservableObject {
         if let data = try? JSONEncoder().encode(cards) {
             d.set(data, forKey: cardsKey)
         }
-        d.set(["streak": streakDays, "reviews": totalReviews, "xp": xp], forKey: statsKey)
+        d.set(["streak": streakDays, "reviews": totalReviews, "xp": xp,
+               "exams": examsTaken, "bestExam": bestExamPercent], forKey: statsKey)
     }
 
     var statusText: String {
@@ -184,7 +294,8 @@ final class StudyStore: ObservableObject {
 extension MCPTools {
     static let studyToolNames: [String] = [
         "add_flashcards", "list_flashcards", "grade_flashcard",
-        "study_status", "open_study", "delete_flashcard"
+        "study_status", "open_study", "delete_flashcard",
+        "open_exam", "exam_status"
     ]
 
     static func studyTool(name: String, args: [String: Any]) throws -> String? {
@@ -262,6 +373,17 @@ extension MCPTools {
         case "open_study":
             store.isPresented = true
             return "فتحتُ لعمر شاشة الذاكرة الحية أمام عينيه: \(store.dueCount) بطاقة مستحقة، سلسلة \(store.streakDays) يوم، \(store.xp) نقطة خبرة."
+        case "open_exam":
+            guard store.cards.count >= 4 else {
+                throw MCPToolError(message: "الامتحان يحتاج ٤ بطاقات على الأقل (عنده \(store.cards.count)). اصنع بطاقات من الدرس بـ add_flashcards ثم أعد المحاولة.")
+            }
+            store.examTopic = stringArg(args, "topic") ?? ""
+            store.examCount = min(max(intArg(args, "count") ?? 10, 1), 30)
+            store.examPresented = true
+            let scope = store.examTopic.isEmpty ? "كل المواضيع، الأضعف أولاً" : "موضوع «\(store.examTopic)»"
+            return "فتحتُ لعمر مدرب الامتحان أمام عينيه: \(store.examCount) سؤال اختيار من متعدد من بطاقاته (\(scope))، جاهزيته الحالية \(store.readinessPercent)٪. إجاباته تُقيَّم تلقائياً وتعيد جدولة البطاقات."
+        case "exam_status":
+            return store.examStatusText
         default:
             return store.statusText
         }
@@ -277,6 +399,7 @@ struct StudyReviewView: View {
     @State private var flip: Double = 0
     @State private var reviewedThisSession = 0
     @State private var showAdd = false
+    @State private var showExam = false
     @State private var newFront = ""
     @State private var newBack = ""
 
@@ -316,10 +439,14 @@ struct StudyReviewView: View {
                     Button { dismiss() } label: { Image(systemName: "xmark.circle.fill") }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
+                    Button { showExam = true } label: { Image(systemName: "target") }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
                     Button { showAdd.toggle() } label: { Image(systemName: "plus.circle.fill") }
                 }
             }
             .sheet(isPresented: $showAdd) { addForm }
+            .sheet(isPresented: $showExam) { ExamCoachView() }
         }
         .environment(\.layoutDirection, .rightToLeft)
     }
@@ -420,8 +547,51 @@ struct StudyReviewView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 32)
+            if !store.cards.isEmpty {
+                masteryMap
+            }
         }
         .padding(.top, 40)
+    }
+
+    /// خريطة الإتقان: أضعف موضوع أولاً، حتى يعرف عمر أين يركّز.
+    private var masteryMap: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("خريطة الإتقان")
+                    .font(.headline)
+                Spacer()
+                Text("جاهزية الامتحان \(store.readinessPercent)٪")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.indigo)
+            }
+            ForEach(store.topicMastery) { item in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(item.topic).font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text("\(Int((item.mastery * 100).rounded()))٪ · \(item.count) بطاقة")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    ProgressView(value: item.mastery)
+                        .tint(item.mastery < 0.34 ? Color.red : (item.mastery < 0.67 ? Color.orange : Color.green))
+                }
+            }
+            if store.cards.count >= 4 {
+                Button { showExam = true } label: {
+                    Label("ابدأ امتحاناً تجريبياً", systemImage: "target")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(18)
+        .frame(maxWidth: 560)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .padding(.horizontal, 24)
     }
 
     private var addForm: some View {
@@ -456,5 +626,224 @@ struct StudyReviewView: View {
             flip = -90
             withAnimation(.easeInOut(duration: 0.28)) { flip = 0 }
         }
+    }
+}
+
+// MARK: - مدرب الامتحان (Exam Coach)
+// امتحان اختيار من متعدد يولد من بطاقات عمر نفسه، الأضعف أولاً.
+// كل إجابة تعيد جدولة بطاقتها فوراً: الصحيحة تتباعد، والخاطئة
+// تعود بعد ١٠ دقائق — الامتحان والمراجعة نظام واحد لا اثنان.
+
+struct ExamCoachView: View {
+    @ObservedObject private var store = StudyStore.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var questions: [StudyStore.ExamQuestion] = []
+    @State private var index = 0
+    @State private var selected: Int? = nil
+    @State private var correctCount = 0
+    @State private var finished = false
+    @State private var startedAt = Date()
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                LinearGradient(colors: [Color.orange.opacity(0.14), Color.indigo.opacity(0.12)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                    .ignoresSafeArea()
+                VStack(spacing: 18) {
+                    if questions.isEmpty {
+                        emptyView
+                    } else if finished {
+                        resultView
+                    } else if index < questions.count {
+                        questionView(questions[index])
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, 14)
+                .padding(.horizontal, 22)
+            }
+            .navigationTitle("مدرب الامتحان")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { dismiss() } label: { Image(systemName: "xmark.circle.fill") }
+                }
+            }
+            .onAppear { start() }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
+    }
+
+    private func start() {
+        questions = store.makeExam(count: store.examCount, topic: store.examTopic)
+        index = 0
+        selected = nil
+        correctCount = 0
+        finished = false
+        startedAt = Date()
+    }
+
+    private var emptyView: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "target")
+                .font(.system(size: 60))
+                .foregroundStyle(.orange)
+            Text("الامتحان يحتاج ٤ بطاقات على الأقل")
+                .font(.title3.weight(.bold))
+                .multilineTextAlignment(.center)
+            Text("عندك الآن \(store.cards.count) بطاقة. اطلب من Muse أن يصنع بطاقات من درسك أثناء الشرح، وسيولد منها امتحانك هنا — الأضعف أولاً.")
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .padding(.top, 50)
+    }
+
+    private func questionView(_ question: StudyStore.ExamQuestion) -> some View {
+        VStack(spacing: 16) {
+            HStack {
+                Text("سؤال \(index + 1) من \(questions.count)")
+                    .font(.subheadline.weight(.bold))
+                Spacer()
+                Text("صحيح: \(correctCount)")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.green)
+            }
+            ProgressView(value: Double(index), total: Double(max(questions.count, 1)))
+                .tint(.orange)
+            if !question.card.topic.isEmpty {
+                Text(question.card.topic)
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(Color.orange.opacity(0.15), in: Capsule())
+                    .foregroundStyle(.orange)
+            }
+            Text(question.card.front)
+                .font(.system(size: 24, weight: .semibold, design: .rounded))
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity, minHeight: 110)
+                .padding(.horizontal, 16)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            ForEach(Array(question.options.enumerated()), id: \.offset) { pair in
+                optionButton(question, optionIndex: pair.offset, text: pair.element)
+            }
+            if selected != nil {
+                Button { next() } label: {
+                    Text(index + 1 >= questions.count ? "عرض النتيجة" : "السؤال التالي")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .frame(maxWidth: 600)
+    }
+
+    private func optionColor(_ question: StudyStore.ExamQuestion, _ optionIndex: Int) -> Color {
+        guard let chosen = selected else { return .indigo }
+        if optionIndex == question.correctIndex { return .green }
+        if optionIndex == chosen { return .red }
+        return .gray
+    }
+
+    private func optionButton(_ question: StudyStore.ExamQuestion,
+                              optionIndex: Int, text: String) -> some View {
+        let color = optionColor(question, optionIndex)
+        return Button { answer(question, optionIndex) } label: {
+            HStack(spacing: 10) {
+                Text(text)
+                    .font(.body.weight(.medium))
+                    .multilineTextAlignment(.leading)
+                Spacer()
+                if selected != nil && optionIndex == question.correctIndex {
+                    Image(systemName: "checkmark.circle.fill")
+                } else if selected == optionIndex {
+                    Image(systemName: "xmark.circle.fill")
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .frame(maxWidth: .infinity)
+            .background(color.opacity(selected == nil ? 0.10 : 0.18),
+                        in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(color.opacity(0.45), lineWidth: 1))
+            .foregroundStyle(selected == nil ? Color.primary : color)
+        }
+        .disabled(selected != nil)
+    }
+
+    private func answer(_ question: StudyStore.ExamQuestion, _ optionIndex: Int) {
+        guard selected == nil else { return }
+        let isCorrect = optionIndex == question.correctIndex
+        UIImpactFeedbackGenerator(style: isCorrect ? .light : .heavy).impactOccurred()
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            selected = optionIndex
+            if isCorrect { correctCount += 1 }
+        }
+        // الامتحان يغذي الذاكرة: صحيحة تتباعد، خاطئة تعود بعد ١٠ دقائق.
+        store.grade(id: question.card.id, grade: isCorrect ? 2 : 0)
+    }
+
+    private func next() {
+        if index + 1 >= questions.count {
+            store.recordExam(correct: correctCount, total: questions.count)
+            withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                finished = true
+            }
+        } else {
+            withAnimation(.easeInOut(duration: 0.25)) {
+                index += 1
+                selected = nil
+            }
+        }
+    }
+
+    private var resultView: some View {
+        let total = max(questions.count, 1)
+        let percent = Int((Double(correctCount) / Double(total) * 100).rounded())
+        let seconds = Int(Date().timeIntervalSince(startedAt))
+        return VStack(spacing: 16) {
+            Image(systemName: percent >= 80 ? "trophy.fill" : "target")
+                .font(.system(size: 64))
+                .foregroundStyle(percent >= 80 ? Color.yellow : Color.orange)
+            Text("\(percent)٪")
+                .font(.system(size: 54, weight: .heavy, design: .rounded))
+            Text("أجبت صحيحاً عن \(correctCount) من \(questions.count) في \(seconds) ثانية.")
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Text(resultAdvice(percent))
+                .font(.body.weight(.medium))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 10)
+            Text("جاهزيتك الآن \(store.readinessPercent)٪ · أفضل نتيجة \(store.bestExamPercent)٪ · امتحاناتك \(store.examsTaken)")
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.regularMaterial, in: Capsule())
+            Button { start() } label: {
+                Label("امتحان جديد", systemImage: "arrow.clockwise")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+            }
+            .buttonStyle(.borderedProminent)
+            Button { dismiss() } label: {
+                Text("إغلاق").font(.headline)
+            }
+        }
+        .padding(.top, 36)
+        .frame(maxWidth: 560)
+    }
+
+    private func resultAdvice(_ percent: Int) -> String {
+        if percent >= 90 { return "ممتاز — هذا مستوى الإتقان. البطاقات الصحيحة تباعدت، وركّز على موضوع جديد." }
+        if percent >= 70 { return "قوي. الخاطئة عادت إلى مراجعة بعد ١٠ دقائق، فأعدها اليوم وتثبت." }
+        if percent >= 50 { return "في الطريق. اطلب من Muse إعادة شرح أضعف موضوع ثم امتحن نفسك فيه وحده." }
+        return "لا بأس — الامتحان كشف ما يحتاج شرحاً. اطلب من Muse أن يشرح أضعف موضوع من جديد ويصنع بطاقاته."
     }
 }

@@ -1383,7 +1383,65 @@ enum MCPTools {
              "description": "Delete one flashcard by id from list_flashcards.",
              "inputSchema": schema([
                 "id": prop("string", "Card UUID")
-             ], required: ["id"])]
+             ], required: ["id"])],
+            ["name": "open_exam",
+             "description": "EXAM COACH: open a multiple-choice exam generated from Omar's own flashcards, weakest/due first, distractors from other answers (same topic first). Every answer reschedules its card (correct spreads out, wrong returns in 10 min). Optional topic to drill one subject, count 1-30 (default 10). Needs at least 4 cards; make them first with add_flashcards.",
+             "inputSchema": schema([
+                "topic": prop("string", "Drill only this topic, e.g. مقاومة المواد"),
+                "count": prop("integer", "Questions 1-30, default 10")
+             ])],
+            ["name": "exam_status",
+             "description": "Exam readiness percent, exams taken, best score, and per-topic mastery map weakest-first with the recommended next focus. Check before deciding what to teach or drill.",
+             "inputSchema": schema([:])],
+            ["name": "start_focus",
+             "description": "FOCUS ENGINE: start a deep-focus Pomodoro session for Omar (minutes 1-180, default 25; topic = lesson subject). Opens the focus ring in front of him unless open=false. Auto break after (5 min, 15 after every 4 sessions); minutes count toward his daily goal. Start one before a long explanation so study time itself becomes motivation.",
+             "inputSchema": schema([
+                "minutes": prop("integer", "Session length 1-180, default 25"),
+                "topic": prop("string", "Lesson topic, e.g. مقاومة المواد"),
+                "open": prop("boolean", "Show the focus screen, default true")
+             ])],
+            ["name": "stop_focus",
+             "description": "Pause, resume or stop the focus session (action: pause/resume/stop, default stop). Stopping credits the minutes actually focused toward the daily goal.",
+             "inputSchema": schema([
+                "action": prop("string", "pause, resume or stop")
+             ])],
+            ["name": "focus_status",
+             "description": "Focus Engine status: current phase/topic/time left, minutes today vs daily goal, sessions today, totals and best day. Use to pace explanations and breaks.",
+             "inputSchema": schema([:])],
+            ["name": "open_focus",
+             "description": "Open the Focus Engine screen in front of Omar (ring timer, presets 15/25/50/90, daily goal).",
+             "inputSchema": schema([:])],
+            ["name": "add_map_nodes",
+             "description": "LIVING KNOWLEDGE MAP (beats MarginNote/LiquidText): build Omar's mind map from the lesson as you explain it. nodes = array of {title, detail?, parent? (parent by title, auto-created)}: subject -> concepts -> laws/formulas. Duplicates merge. open=true shows it. Build one proactively at the end of every lesson.",
+             "inputSchema": schema([
+                "nodes": ["type": "array", "description": "Array of {title, detail?, parent?}",
+                          "items": ["type": "object", "properties": [
+                              "title": prop("string", "Concept/law name"),
+                              "detail": prop("string", "Short explanation or formula"),
+                              "parent": prop("string", "Parent node title")
+                          ], "required": ["title"]]],
+                "title": prop("string", "Single node title"),
+                "detail": prop("string", "Single node detail"),
+                "parent": prop("string", "Single node parent title"),
+                "open": prop("boolean", "Show the map, default false")
+             ])],
+            ["name": "open_map",
+             "description": "Open the Living Knowledge Map in front of Omar (tree of subjects/concepts/laws, tap a circle to mark learned, progress percent).",
+             "inputSchema": schema([:])],
+            ["name": "map_status",
+             "description": "Knowledge map status: node count, learned percent, the tree itself, and concepts not yet mastered so you know what to teach next.",
+             "inputSchema": schema([:])],
+            ["name": "daily_plan",
+             "description": "SMART DAILY PLAN: Omar's prioritized study plan for today built from his own data - due flashcards, weakest topic, focus-goal minutes left, knowledge-map progress, day score, streak/XP, each step with minutes and the tool to open. Read this at the start of every session and lead him step by step instead of asking what to study.",
+             "inputSchema": schema([:])],
+            ["name": "open_daily_plan",
+             "description": "Open the Smart Daily Plan screen in front of Omar (greeting, day score, tappable prioritized steps that open review/exam/focus/map directly).",
+             "inputSchema": schema([:])],
+            ["name": "build_map_from_cards",
+             "description": "Auto-build the knowledge map from Omar's Living Memory flashcards (topic -> cards, mastered ones marked learned) and open it unless open=false.",
+             "inputSchema": schema([
+                "open": prop("boolean", "Show the map, default true")
+             ])]
         ]
         return part1 + part2 + part3 + part4 + part5 + part6 + part7 + part8 + part9 + part10 + part11 + part12 + part13 + part14 + part15 + part16 + part17
     }

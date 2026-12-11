@@ -96,6 +96,9 @@ struct LibraryView: View {
     @State private var targetedFolderID: UUID?
     @ObservedObject private var museWindow = ClaudeWindowState.shared
     @ObservedObject private var study = StudyStore.shared
+    @ObservedObject private var focus = FocusStore.shared
+    @ObservedObject private var knowledgeMap = KnowledgeMapStore.shared
+    @ObservedObject private var dailyPlan = DailyPlanStore.shared
     
     private let columns = [GridItem(.adaptive(minimum: 140, maximum: 140), spacing: 24)]
     
@@ -251,6 +254,9 @@ struct LibraryView: View {
                 Button { showTemplates = true } label: { Image(systemName: "rectangle.stack.badge.plus").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40).background(Color(uiColor: .secondarySystemBackground)).clipShape(Circle()) }.foregroundStyle(.primary).disabled(showTrash).opacity(showTrash ? 0.4 : 1.0)
                 Button { withAnimation { museWindow.isVisible.toggle() } } label: { Image(systemName: "sparkles").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40).background(museWindow.isVisible ? Color.accentColor.opacity(0.18) : Color(uiColor: .secondarySystemBackground)).foregroundStyle(Color.accentColor).clipShape(Circle()) }
                 Button { study.isPresented = true } label: { ZStack(alignment: .topTrailing) { Image(systemName: "rectangle.stack.fill").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40).background(study.dueCount > 0 ? Color.indigo.opacity(0.18) : Color(uiColor: .secondarySystemBackground)).foregroundStyle(Color.indigo).clipShape(Circle()); if study.dueCount > 0 { Text("\(study.dueCount)").font(.system(size: 10, weight: .bold)).foregroundStyle(.white).padding(.horizontal, 5).padding(.vertical, 2).background(Color.red, in: Capsule()).offset(x: 4, y: -4) } } }
+                Button { focus.isPresented = true } label: { Image(systemName: focus.isActive ? "flame.fill" : "target").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40).background(focus.isActive ? Color.teal.opacity(0.18) : Color(uiColor: .secondarySystemBackground)).foregroundStyle(Color.teal).clipShape(Circle()) }
+                Button { knowledgeMap.isPresented = true } label: { Image(systemName: "point.3.connected.trianglepath.dotted").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40).background(knowledgeMap.nodes.isEmpty ? Color(uiColor: .secondarySystemBackground) : Color.purple.opacity(0.18)).foregroundStyle(Color.purple).clipShape(Circle()) }
+                Button { dailyPlan.isPresented = true } label: { Image(systemName: "sun.max.fill").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40).background(Color.orange.opacity(0.18)).foregroundStyle(Color.orange).clipShape(Circle()) }
                 Button { showSearch = true } label: { Image(systemName: "magnifyingglass").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40).background(Color(uiColor: .secondarySystemBackground)).clipShape(Circle()) }.foregroundStyle(.primary)
             }
         }.padding(.horizontal, 18).padding(.vertical, 0).background(.bar)
