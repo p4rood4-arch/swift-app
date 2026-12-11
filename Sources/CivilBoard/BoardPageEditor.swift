@@ -54,6 +54,7 @@ struct BoardPageEditor: View {
     var onTextTap: ((CGRect, UUID) -> Void)? = nil
     var onDoneEditing: (() -> Void)? = nil
     
+    @AppStorage("CivilBoard.PageZoom") private var pageZoom: Double = 1
     @State private var selectedImageIDs: Set<UUID> = []
     @State private var lastDeleteSelectionRequest = 0
     @State private var committedSelectionRect: CGRect?
@@ -177,7 +178,7 @@ struct BoardPageEditor: View {
     }
 
     private func pageBody(page: BoardPageData, availableSize: CGSize) -> some View {
-        let scale = PageMetrics.fitWidthScale(pageSize: page.pageSize, availableWidth: availableSize.width, horizontalPadding: horizontalPagePadding)
+        let scale = PageMetrics.fitWidthScale(pageSize: page.pageSize, availableWidth: availableSize.width, horizontalPadding: horizontalPagePadding) * CGFloat(min(max(pageZoom, 0.4), 3))
         let displayedWidth = page.pageSize.width * scale
         let displayedHeight = page.pageSize.height * scale
         

@@ -765,7 +765,31 @@ enum MCPTools {
                              ], "required": ["text"]]]
              ], required: ["segments"])]
         ]
-        return part1 + part2 + part3 + part4 + part5 + part6
+        let extraNames = ["get_page_info","set_page_size","set_margins","set_zoom","list_objects",
+                          "delete_object","selection_action","search_library","apply_template",
+                          "list_audio_anchors","play_audio_anchor","export_pdf","get_settings",
+                          "set_settings","create_document","rename_document","delete_page",
+                          "insert_image_placeholder"]
+        let part7: [[String: Any]] = extraNames.map { name in
+            ["name": name,
+             "description": "CivilBoard full-access tool: " + name,
+             "inputSchema": schema([
+                "preset": prop("string", "a3/a4/a5/letter/legal/custom"),
+                "width": prop("number", "points"), "height": prop("number", "points"),
+                "top": prop("number", "margin"), "bottom": prop("number", "margin"),
+                "left": prop("number", "margin"), "right": prop("number", "margin"),
+                "zoom": prop("number", "0.4-3"), "kind": prop("string", "shape/table/image/text"),
+                "index": prop("integer", "object index"), "action": prop("string", "copy/cut/delete/paste/summary"),
+                "x": prop("number", "0-1"), "y": prop("number", "0-1"),
+                "w": prop("number", "0-1"), "h": prop("number", "0-1"),
+                "query": prop("string", "search text"), "template": prop("string", "template name"),
+                "name": prop("string", "document name"), "page": prop("integer", "1-based page"),
+                "label": prop("string", "placeholder label"),
+                "fontSize": prop("number", "default font size"),
+                "lineSpacing": prop("number", "default line spacing")
+             ])]
+        }
+        return part1 + part2 + part3 + part4 + part5 + part6 + part7
     }
 
     // MARK: Tool implementations
@@ -777,7 +801,7 @@ enum MCPTools {
         return session
     }
 
-    private static func currentDocument(_ session: EditorSession) throws -> BoardDocument {
+    static func currentDocument(_ session: EditorSession) throws -> BoardDocument {
         if let id = session.activeDocumentID, let doc = session.document(id) { return doc }
         guard let doc = session.documents.first else {
             throw MCPToolError(message: "لا توجد ملفات.")
@@ -794,25 +818,25 @@ enum MCPTools {
         return parts.joined(separator: "\n")
     }
 
-    private static func stringArg(_ args: [String: Any], _ key: String) -> String? {
+    static func stringArg(_ args: [String: Any], _ key: String) -> String? {
         args[key] as? String
     }
 
-    private static func intArg(_ args: [String: Any], _ key: String) -> Int? {
+    static func intArg(_ args: [String: Any], _ key: String) -> Int? {
         if let value = args[key] as? Int { return value }
         if let value = args[key] as? Double { return Int(value) }
         if let value = args[key] as? String { return Int(value) }
         return nil
     }
 
-    private static func doubleArg(_ args: [String: Any], _ key: String) -> Double? {
+    static func doubleArg(_ args: [String: Any], _ key: String) -> Double? {
         if let value = args[key] as? Double { return value }
         if let value = args[key] as? Int { return Double(value) }
         if let value = args[key] as? String { return Double(value) }
         return nil
     }
 
-    private static func boolArg(_ args: [String: Any], _ key: String) -> Bool? {
+    static func boolArg(_ args: [String: Any], _ key: String) -> Bool? {
         args[key] as? Bool
     }
 
@@ -1595,6 +1619,9 @@ enum MCPTools {
                 + " ظهر تنبيه الاكتمال مع زر مشاركة على جهاز عمر."
 
         default:
+            if let text = try extraTool(name: name, args: args, session: session) {
+                return text
+            }
             throw MCPToolError(message: "أداة غير معروفة: \(name)")
         }
     }
