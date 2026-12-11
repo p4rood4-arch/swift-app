@@ -43,7 +43,10 @@ struct BoardEditorView: View {
     @State private var showShapeGallery = false
     @State private var showTableGallery = false
     @State private var showMCPPanel = false
+    @State private var musePanelFraction: CGFloat = 0.52
+    @State private var musePanelDragStart: CGFloat? = nil
     @StateObject private var mcpServer = MCPServerManager.shared
+    @StateObject private var museRelay = MuseRelayManager.shared
     @StateObject private var audioRecorder = AudioAnchorRecorder.shared
     @AppStorage("CivilBoard.ToolbarOrder") private var toolbarOrderString: String = "pages,split,record,audioRecord,camera,select,pen,highlighter,pointer,search,settings"
     @State private var deleteSelectionRequest = 0
@@ -99,6 +102,21 @@ struct BoardEditorView: View {
             if activeTextId == nil { bottomToolbar }
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
+        .overlay(alignment: .top) {
+            if showMCPPanel {
+                GeometryReader { geometry in
+                    MuseChatPanelView(onClose: { withAnimation { showMCPPanel = false } }, onDragHeight: { delta in
+                        if musePanelDragStart == nil { musePanelDragStart = musePanelFraction }
+                        let start = musePanelDragStart ?? musePanelFraction
+                        musePanelFraction = min(max(start + delta / max(geometry.size.height, 1), 0.32), 0.88)
+                    }, onDragEnded: { musePanelDragStart = nil })
+                    .frame(height: geometry.size.height * musePanelFraction)
+                    .padding(.horizontal, 10)
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+        }
         .preferredColorScheme(.light)
         .environment(\.layoutDirection, .rightToLeft)
         .sheet(isPresented: $showPenSettings) { PenSettingsView(penColor: $penColor, fingerDrawing: $fingerDrawing, shapeRecognitionEnabled: $shapeRecognitionEnabled, handwritingEnabled: $handwritingEnabled, recognitionLanguage: $recognitionLanguage, highlighterWidthReadOnly: highlighterWidth, toolbarOrderString: $toolbarOrderString) }
@@ -133,12 +151,6 @@ struct BoardEditorView: View {
             BoardTableGalleryView { rows, cols, style in
                 commitPageText()
                 if let documentID = activeDocumentForPane { session.addTable(rows: rows, columns: cols, style: style, documentID: documentID, pageIndex: activeIndex) }
-            }
-        }
-        .sheet(isPresented: $showMCPPanel) {
-            NavigationStack {
-                MCPSettingsView()
-                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("إغلاق") { showMCPPanel = false } } }
             }
         }
         .sheet(isPresented: $showSearch) {
@@ -244,14 +256,19 @@ struct BoardEditorView: View {
         case .prev: NavigationButtonView(icon: "chevron.up", tap: { previousPage() })
         case .next: NavigationButtonView(icon: "chevron.down", tap: { nextPageOrCreate() })
         case .muse:
-            // أيقونة Muse: نقر يفتح لوحة MCP، وضغط مطوّل ينسخ معلومات الربط كاملة.
-            editorToolbarButton(selected: mcpServer.isRunning, icon: "sparkles", action: { showMCPPanel = true }, longPress: {
+            // أيقونة Muse: نقر يفتح نافذة المحادثة في النصف العلوي، وضغط مطوّل ينسخ معلومات الربط.
+            editorToolbarButton(selected: showMCPPanel, icon: "sparkles", action: {
+                commitPageText()
+                mcpServer.start()
+                musePanelDragStart = nil
+                withAnimation { showMCPPanel.toggle() }
+            }, longPress: {
                 mcpServer.start()
                 mcpServer.copyConnectionInfo()
-                message = "نُسخت معلومات ربط MCP كاملة (العنوان + الرمز). الصقها عند Muse في أول ربط فقط؛ بعدها يعمل الخادم تلقائياً عند فتح التطبيق."
+                message = "نُسخت معلومات الربط التلقائي كاملة (الرمز + موضوعا ntfy). الصقها عند Muse في أول ربط فقط؛ بعدها يعمل الربط تلقائياً بلا نفق عند فتح التطبيق."
             })
             .overlay(alignment: .topTrailing) {
-                Circle().fill(mcpServer.isRunning ? Color.green : Color.gray.opacity(0.6))
+                Circle().fill(museRelay.isConnected ? Color.green : Color.gray.opacity(0.6))
                     .frame(width: 9, height: 9)
                     .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
                     .offset(x: 2, y: -2)

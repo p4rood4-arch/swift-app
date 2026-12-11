@@ -26,6 +26,9 @@ struct GlobalKeyboardView: View {
 
     @Binding var text: String
     var title: String = ""
+    /// وضع المحادثة: الكتابة في النص المربوط فقط، لا في صفحة الملف.
+    var usesBindingOnly: Bool = false
+    var showsFormatBar: Bool = true
     let onDone: () -> Void
 
     @AppStorage("CivilBoard.KeyboardArabic") private var isArabic = true
@@ -130,7 +133,7 @@ struct GlobalKeyboardView: View {
     }
 
     private var designHeight: CGFloat {
-        let top: CGFloat = equationMode ? equationTopHeight : normalTopHeight
+        let top: CGFloat = equationMode ? equationTopHeight : (showsFormatBar ? normalTopHeight : 60)
         return top + firstRowHeight + 4 * otherRowHeight + 5 * 18 + 12
     }
 
@@ -151,9 +154,9 @@ struct GlobalKeyboardView: View {
                             .padding(.horizontal, 10 * s)
                         }
                         .frame(height: 60 * s)
-                        formatBar(s)
+                        if showsFormatBar { formatBar(s) }
                     }
-                    .frame(height: normalTopHeight * s)
+                    .frame(height: (showsFormatBar ? normalTopHeight : 60) * s)
                 }
                 ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                     HStack(spacing: 18 * s) {
@@ -370,7 +373,9 @@ struct GlobalKeyboardView: View {
     private func finishEquation(insert: Bool) {
         if insert, canInsertEquation {
             let trimmed: String = latexText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let view = (UIResponder.focused as? CustomTextView) ?? CustomTextView.current {
+            if usesBindingOnly {
+                text.append(trimmed)
+            } else if let view = (UIResponder.focused as? CustomTextView) ?? CustomTextView.current {
                 view.insertEquation(trimmed)
             }
         }
@@ -406,7 +411,7 @@ struct GlobalKeyboardView: View {
         if equationMode { handleEquationKey(value); return }
         switch value {
         case "delete.left":
-            if let input = UIResponder.focused as? UIKeyInput { input.deleteBackward() }
+            if !usesBindingOnly, let input = UIResponder.focused as? UIKeyInput { input.deleteBackward() }
             else if !text.isEmpty { text.removeLast() }
         case "shift": isShifted.toggle()
         case "globe": isArabic.toggle()
@@ -428,7 +433,7 @@ struct GlobalKeyboardView: View {
 
     /// الإملاء الصوتي: يُكتب مباشرة في الأسطر (وليس داخل الكيبورد) ويُحدَّث أثناء الكلام.
     private func applyDictation(_ value: String, final: Bool) {
-        if let view = UIResponder.focused as? CustomTextView {
+        if !usesBindingOnly, let view = UIResponder.focused as? CustomTextView {
             view.setDictation(value)
             if final { view.commitDictation() }
         } else {
@@ -439,7 +444,7 @@ struct GlobalKeyboardView: View {
     }
 
     private func insert(_ value: String) {
-        if let input = UIResponder.focused as? UIKeyInput { input.insertText(value) }
+        if !usesBindingOnly, let input = UIResponder.focused as? UIKeyInput { input.insertText(value) }
         else { text.append(value) }
     }
 }

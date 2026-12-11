@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import Network
+import CryptoKit
 import PencilKit
 
 // MARK: - MCP bridge (ربط خادم MCP بحالة التطبيق الحية)
@@ -51,6 +52,7 @@ final class MCPServerManager: ObservableObject {
     func regenerateToken() {
         token = Self.makeToken()
         UserDefaults.standard.set(token, forKey: Self.tokenKey)
+        if isRunning { MuseRelayManager.shared.restart() }
     }
 
     var localAddress: String {
@@ -59,13 +61,19 @@ final class MCPServerManager: ObservableObject {
 
     /// نص واحد جاهز للصق عند Muse في أول ربط: العنوان + الرمز + طريقة المصادقة.
     var connectionInfo: String {
-        """
-        CivilBoard MCP
-        URL: \(localAddress)
+        let relay = MuseRelayManager.shared
+        return """
+        CivilBoard MCP (ربط تلقائي بلا نفق)
         Token: \(token)
+        Relay: ntfy.sh
+        Command topic (Muse -> app): \(relay.commandTopic)
+        Event topic (app -> Muse): \(relay.eventTopic)
+        Publish commands: POST https://ntfy.sh/\(relay.commandTopic) body JSON {"kind":"tool","id":"1","name":"get_current_page","arguments":{}}
+        Chat to Omar: {"kind":"chat","from":"muse","text":"..."}
+        Listen results/chat: GET https://ntfy.sh/\(relay.eventTopic)/json
+        Local MCP URL: \(localAddress)
         Authorization: Bearer \(token)
-        Port: \(Self.port)
-        ملاحظة: هذا العنوان محلي؛ للوصول من الإنترنت اعرض المنفذ \(Self.port) عبر نفق (Cloudflare Tunnel أو ngrok) وأرسل رابط النفق المنتهي بـ /mcp مع نفس الرمز. أبقِ التطبيق مفتوحاً في المقدمة.
+        ملاحظة: الربط التلقائي يعمل بلا نفق ما دام التطبيق مفتوحاً في المقدمة. لا تشارك الرمز؛ الموضوعات مشتقة منه سراً.
         """
     }
 
@@ -81,6 +89,7 @@ final class MCPServerManager: ObservableObject {
 
     func start() {
         UserDefaults.standard.set(true, forKey: Self.enabledKey)
+        MuseRelayManager.shared.start()
         guard listener == nil else { return }
         do {
             let parameters = NWParameters.tcp
@@ -117,6 +126,7 @@ final class MCPServerManager: ObservableObject {
 
     func stop() {
         UserDefaults.standard.set(false, forKey: Self.enabledKey)
+        MuseRelayManager.shared.stop()
         listener?.cancel()
         listener = nil
         isRunning = false
@@ -675,6 +685,7 @@ enum MCPTools {
 
 struct MCPSettingsView: View {
     @ObservedObject private var server = MCPServerManager.shared
+    @ObservedObject private var relay = MuseRelayManager.shared
     @State private var copied = false
 
     var body: some View {
@@ -685,6 +696,7 @@ struct MCPSettingsView: View {
                     set: { $0 ? server.start() : server.stop() }
                 ))
                 LabeledContent("الحالة", value: server.statusMessage)
+                LabeledContent("الربط التلقائي", value: relay.statusMessage)
                 LabeledContent("المنفذ", value: "\(MCPServerManager.port)")
                 LabeledContent("العنوان المحلي", value: server.localAddress)
                     .font(.footnote)
@@ -722,9 +734,12 @@ struct MCPSettingsView: View {
                 }
             }
             Section("طريقة الربط مع Muse") {
-                Text("1. شغّل الخادم من الأعلى واترك التطبيق مفتوحاً في الواجهة؛ الخادم يعمل فقط أثناء تشغيل التطبيق في المقدمة.")
-                Text("2. اعرض المنفذ \(MCPServerManager.port) على الإنترنت عبر نفق مثل Cloudflare Tunnel أو ngrok من جهاز آخر على نفس الشبكة، أو من نفس الجهاز إن توفرت الأداة.")
-                Text("3. أرسل إلى Muse رابط النفق الذي ينتهي بـ /mcp مع رمز الوصول أعلاه، ووافق على الربط.")
+                Text("الربط تلقائي الآن وبلا نفق: التطبيق يتصل صادراً إلى ntfy.sh بموضوعين سريين مشتقين من رمز الوصول، فيصل Muse إلى أدوات التطبيق ويرد عليك في نافذته داخل التطبيق.")
+                Text("1. شغّل الخادم من الأعلى (أو افتح نافذة Muse من أيقونتها) واترك التطبيق في المقدمة.")
+                Text("2. أول مرة فقط: اضغط «نسخ معلومات الربط كاملة» والصقها عند Muse في المحادثة. بعدها يعمل الربط تلقائياً عند فتح التطبيق.")
+                Text("النفق (Cloudflare Tunnel أو ngrok على المنفذ \(MCPServerManager.port)) صار اختيارياً لمن يريد MCP المحلي المباشر، وليس مطلوباً للربط التلقائي.")
+                Text("تنبيه أمان: موضوعات الربط مشتقة سراً من رمز الوصول؛ لا تشارك الرمز ولا معلومات الربط مع أحد غير Muse.")
+                    .foregroundStyle(.secondary)
                 Text("قد يطلب iOS إذن الشبكة المحلية عند أول تشغيل؛ وافق عليه. إن لم يظهر الطلب ولم يعمل الخادم، أضف صلاحية الشبكة المحلية ووصفها من إعدادات التطبيق في Swift Playgrounds (App Settings > Capabilities).")
                     .foregroundStyle(.secondary)
             }
@@ -736,5 +751,357 @@ struct MCPSettingsView: View {
         }
         .navigationTitle("خادم MCP")
         .environment(\.layoutDirection, .rightToLeft)
+    }
+}
+
+// MARK: - Automatic relay via ntfy.sh (ربط تلقائي بلا نفق)
+
+/// الربط التلقائي: التطبيق يتصل صادراً إلى ntfy.sh بموضوعين سريين مشتقين من رمز MCP،
+/// فلا حاجة لنفق (Tunnel) ولا لعنوان عام. Muse ينشر الأوامر/الردود على موضوع cmd،
+/// والتطبيق ينشر النتائج ورسائل عمر على موضوع evt.
+/// اشتقاق الموضوع: base = "civilboard-" + أول 32 حرفاً سداسياً من SHA256(token)
+/// cmd = base + "-cmd" ، evt = base + "-evt"
+@MainActor
+final class MuseRelayManager: ObservableObject {
+    static let shared = MuseRelayManager()
+
+    @Published private(set) var isConnected = false
+    @Published private(set) var statusMessage = "الربط التلقائي متوقف"
+
+    private var streamTask: Task<Void, Never>?
+    private var seenMessageIDs: Set<String> = []
+    private var lastMessageID: String?
+
+    private init() {}
+
+    var baseTopic: String { Self.baseTopic(for: MCPServerManager.shared.token) }
+    var commandTopic: String { baseTopic + "-cmd" }
+    var eventTopic: String { baseTopic + "-evt" }
+
+    static func baseTopic(for token: String) -> String {
+        let digest = SHA256.hash(data: Data(token.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return "civilboard-" + String(hex.prefix(32))
+    }
+
+    func start() {
+        guard streamTask == nil else { return }
+        statusMessage = "جارٍ الاتصال بالربط التلقائي…"
+        streamTask = Task { @MainActor [weak self] in
+            var backoff: UInt64 = 2
+            while !Task.isCancelled {
+                guard let self else { return }
+                do {
+                    try await self.streamOnce()
+                    backoff = 2
+                } catch {
+                    if Task.isCancelled { return }
+                    self.isConnected = false
+                    self.statusMessage = "انقطع الربط التلقائي، إعادة محاولة…"
+                }
+                if Task.isCancelled { return }
+                try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
+                backoff = min(backoff * 2, 60)
+            }
+        }
+    }
+
+    func stop() {
+        streamTask?.cancel()
+        streamTask = nil
+        isConnected = false
+        statusMessage = "الربط التلقائي متوقف"
+    }
+
+    func restart() {
+        stop()
+        seenMessageIDs.removeAll()
+        lastMessageID = nil
+        start()
+    }
+
+    private func streamOnce() async throws {
+        var urlString = "https://ntfy.sh/\(commandTopic)/json"
+        if let lastMessageID {
+            urlString += "?since=\(lastMessageID)"
+        }
+        guard let url = URL(string: urlString) else { return }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 3600
+        request.setValue("CivilBoard", forHTTPHeaderField: "User-Agent")
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            throw MCPToolError(message: "ntfy HTTP \(http.statusCode)")
+        }
+        isConnected = true
+        statusMessage = "متصل تلقائياً بـ Muse (بلا نفق)"
+        await publish(["kind": "presence", "status": "online",
+                       "app": "CivilBoard", "time": ISO8601DateFormatter().string(from: Date())])
+        for try await line in bytes.lines {
+            if Task.isCancelled { return }
+            handleNtfyLine(line)
+        }
+    }
+
+    private func handleNtfyLine(_ line: String) {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let data = trimmed.data(using: .utf8),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              (object["event"] as? String) == "message",
+              let message = object["message"] as? String else { return }
+        if let id = object["id"] as? String {
+            if seenMessageIDs.contains(id) { return }
+            seenMessageIDs.insert(id)
+            if seenMessageIDs.count > 500 { seenMessageIDs.removeAll() }
+            lastMessageID = id
+        }
+        guard let payloadData = message.data(using: .utf8),
+              let payload = (try? JSONSerialization.jsonObject(with: payloadData)) as? [String: Any],
+              let kind = payload["kind"] as? String else { return }
+        switch kind {
+        case "tool":
+            let callID = Self.idString(payload["id"])
+            let name = payload["name"] as? String ?? ""
+            let arguments = payload["arguments"] as? [String: Any] ?? [:]
+            Task { @MainActor in
+                do {
+                    let text = try await MCPTools.callTool(name: name, args: arguments)
+                    await self.publish(["kind": "result", "id": callID, "name": name,
+                                        "ok": true, "text": text])
+                } catch let error as MCPToolError {
+                    await self.publish(["kind": "result", "id": callID, "name": name,
+                                        "ok": false, "text": error.message])
+                } catch {
+                    await self.publish(["kind": "result", "id": callID, "name": name,
+                                        "ok": false, "text": error.localizedDescription])
+                }
+            }
+        case "chat":
+            let from = payload["from"] as? String ?? "muse"
+            guard from == "muse", let text = payload["text"] as? String, !text.isEmpty else { return }
+            MuseChatStore.shared.append(from: "muse", text: text)
+        case "ping":
+            let callID = Self.idString(payload["id"])
+            Task { @MainActor in
+                await self.publish(["kind": "result", "id": callID, "name": "ping",
+                                    "ok": true, "text": "pong"])
+            }
+        default:
+            break
+        }
+    }
+
+    private static func idString(_ value: Any?) -> String {
+        if let string = value as? String { return string }
+        if let number = value as? NSNumber { return number.stringValue }
+        return UUID().uuidString
+    }
+
+    /// نشر حمولة JSON إلى موضوع الأحداث (evt) الذي يستمع إليه Muse.
+    func publish(_ payload: [String: Any]) async {
+        guard let url = URL(string: "https://ntfy.sh/\(eventTopic)") else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("CivilBoard", forHTTPHeaderField: "Title")
+        request.httpBody = MCPServerManager.jsonData(payload)
+        _ = try? await URLSession.shared.data(for: request)
+    }
+
+    func sendChat(_ text: String) {
+        Task { @MainActor in
+            await publish(["kind": "chat", "from": "omar", "text": text,
+                           "id": UUID().uuidString,
+                           "time": ISO8601DateFormatter().string(from: Date())])
+        }
+    }
+}
+
+// MARK: - Muse chat store (محادثة Muse المحفوظة)
+
+struct MuseChatMessage: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var from: String // "omar" أو "muse"
+    var text: String
+    var date: Date = Date()
+}
+
+@MainActor
+final class MuseChatStore: ObservableObject {
+    static let shared = MuseChatStore()
+    @Published private(set) var messages: [MuseChatMessage] = []
+    private static let key = "CivilBoard.MuseChat.Messages"
+
+    private init() {
+        if let data = UserDefaults.standard.data(forKey: Self.key),
+           let decoded = try? JSONDecoder().decode([MuseChatMessage].self, from: data) {
+            messages = decoded
+        }
+    }
+
+    func append(from: String, text: String) {
+        messages.append(MuseChatMessage(from: from, text: text))
+        if messages.count > 100 { messages = Array(messages.suffix(100)) }
+        if let data = try? JSONEncoder().encode(messages) {
+            UserDefaults.standard.set(data, forKey: Self.key)
+        }
+    }
+
+    func clear() {
+        messages = []
+        UserDefaults.standard.removeObject(forKey: Self.key)
+    }
+}
+
+// MARK: - Muse chat panel (نافذة Muse في النصف العلوي)
+
+/// لوحة محادثة Muse: تحتل النصف العلوي تقريباً فيبقى الملف ظاهراً تحتها،
+/// والإدخال بكيبورد التطبيق المصنوع (لا كيبورد الجهاز).
+struct MuseChatPanelView: View {
+    let onClose: () -> Void
+    var onDragHeight: ((CGFloat) -> Void)? = nil
+    var onDragEnded: (() -> Void)? = nil
+
+    @ObservedObject private var relay = MuseRelayManager.shared
+    @ObservedObject private var server = MCPServerManager.shared
+    @ObservedObject private var chat = MuseChatStore.shared
+    @State private var draft = ""
+    @State private var showKeyboard = true
+    @State private var showSettings = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            messagesList
+            Divider()
+            inputBar
+            if showKeyboard {
+                GlobalKeyboardView(text: $draft, usesBindingOnly: true, showsFormatBar: false) {
+                    showKeyboard = false
+                }
+            }
+        }
+        .background(Color(uiColor: .systemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color(uiColor: .separator), lineWidth: 1))
+        .shadow(color: .black.opacity(0.18), radius: 14, y: 4)
+        .environment(\.layoutDirection, .rightToLeft)
+        .sheet(isPresented: $showSettings) {
+            NavigationStack {
+                MCPSettingsView()
+                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("إغلاق") { showSettings = false } } }
+            }
+        }
+        .onAppear {
+            server.start()
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "sparkles").foregroundStyle(Color.accentColor)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Muse").font(.headline)
+                HStack(spacing: 5) {
+                    Circle().fill(relay.isConnected ? Color.green : Color.gray.opacity(0.6))
+                        .frame(width: 8, height: 8)
+                    Text(relay.statusMessage).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Spacer()
+            Button { showSettings = true } label: {
+                Image(systemName: "slider.horizontal.3").frame(width: 36, height: 36)
+            }
+            Button { onClose() } label: {
+                Image(systemName: "chevron.up").frame(width: 36, height: 36)
+            }
+            .accessibilityLabel("إخفاء نافذة Muse")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 8)
+                .onChanged { value in onDragHeight?(value.translation.height) }
+                .onEnded { _ in onDragEnded?() }
+        )
+    }
+
+    private var messagesList: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    if chat.messages.isEmpty {
+                        Text("اكتب لي هنا بكيبورد التطبيق، وسأرد عليك وأعمل معك في الملف مباشرة (شرح، ترجمة، كتابة، تلوين، مقاطع يوتيوب). أول مرة فقط: اضغط مطوّلاً على أيقونة Muse والصق معلومات الربط عندي في المحادثة.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .padding(12)
+                    }
+                    ForEach(chat.messages) { message in
+                        HStack {
+                            if message.from == "omar" { Spacer(minLength: 40) }
+                            Text(message.text)
+                                .font(.body)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(message.from == "omar" ? Color.accentColor : Color(uiColor: .secondarySystemBackground))
+                                .foregroundStyle(message.from == "omar" ? Color.white : Color.primary)
+                                .clipShape(RoundedRectangle(cornerRadius: 16))
+                            if message.from != "omar" { Spacer(minLength: 40) }
+                        }
+                        .id(message.id)
+                    }
+                }
+                .padding(12)
+            }
+            .onChange(of: chat.messages.count) { _, _ in
+                if let last = chat.messages.last {
+                    withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                }
+            }
+            .onAppear {
+                if let last = chat.messages.last { proxy.scrollTo(last.id, anchor: .bottom) }
+            }
+        }
+        .frame(maxHeight: .infinity)
+    }
+
+    private var inputBar: some View {
+        HStack(alignment: .bottom, spacing: 10) {
+            Text(draft.isEmpty ? "اكتب رسالتك إلى Muse…" : draft)
+                .font(.body)
+                .foregroundStyle(draft.isEmpty ? Color.secondary : Color.primary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color(uiColor: .secondarySystemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .contentShape(Rectangle())
+                .onTapGesture { showKeyboard = true }
+            Button {
+                send()
+            } label: {
+                Image(systemName: "arrow.up.circle.fill")
+                    .font(.system(size: 34))
+                    .foregroundStyle(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                     ? Color.gray.opacity(0.5) : Color.accentColor)
+            }
+            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .accessibilityLabel("إرسال إلى Muse")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private func send() {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        server.start()
+        chat.append(from: "omar", text: text)
+        relay.sendChat(text)
+        draft = ""
     }
 }
