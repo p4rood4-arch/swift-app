@@ -3,6 +3,7 @@ import UIKit
 import Network
 import CryptoKit
 import PencilKit
+import WebKit
 
 // MARK: - MCP bridge (ربط خادم MCP بحالة التطبيق الحية)
 
@@ -687,6 +688,7 @@ struct MCPSettingsView: View {
     @ObservedObject private var server = MCPServerManager.shared
     @ObservedObject private var relay = MuseRelayManager.shared
     @State private var copied = false
+    @AppStorage(MuseWebSession.threadURLKey) private var threadURL = MuseWebSession.defaultThreadURL
 
     var body: some View {
         Form {
@@ -716,6 +718,26 @@ struct MCPSettingsView: View {
                 Text("بعد أول تفعيل، يعمل الخادم تلقائياً كلما فتحت التطبيق، ويبقى الرمز ثابتاً حتى تنشئ رمزاً جديداً بنفسك. الضغط المطوّل على أيقونة Muse في شريط الأدوات ينسخ معلومات الربط كاملة بضغطة واحدة.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+            }
+            Section("نافذة Muse (الموقع)") {
+                TextField("رابط محادثة Muse", text: $threadURL)
+                    .font(.footnote)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .environment(\.layoutDirection, .leftToRight)
+                Button {
+                    MuseWebSession.shared.loadThread(force: true)
+                } label: {
+                    Label("فتح هذا الرابط في نافذة Muse", systemImage: "safari")
+                }
+                Button {
+                    threadURL = MuseWebSession.defaultThreadURL
+                    MuseWebSession.shared.loadThread(force: true)
+                } label: {
+                    Label("استعادة رابط المحادثة الافتراضي", systemImage: "arrow.uturn.backward")
+                }
+                Text("تسجيل دخولك في موقع Muse محفوظ داخل التطبيق ولا يضيع عند إغلاقه، والربط التلقائي (MCP) يعمل في الخلفية أثناء تصفحك الموقع من النافذة العلوية.")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
             Section("رمز الوصول (Token)") {
                 Text(server.token)
@@ -954,6 +976,110 @@ final class MuseChatStore: ObservableObject {
     }
 }
 
+
+// MARK: - Muse web session (موقع Muse نفسه داخل النافذة)
+
+/// جلسة ويب مشتركة لموقع Muse: نفس WKWebView يُعاد استخدامه فلا تضيع
+/// الحالة عند إغلاق اللوحة وفتحها، ومخزن البيانات الدائم يحفظ تسجيل الدخول.
+@MainActor
+final class MuseWebSession: NSObject, ObservableObject, WKNavigationDelegate {
+    static let shared = MuseWebSession()
+    static let threadURLKey = "CivilBoard.Claude.ThreadURL"
+    static let defaultThreadURL = "https://muse.ai/thread/7434bbfa-79a1-4e2a-ba70-c5381a26024d"
+
+    @Published private(set) var isLoading = false
+    @Published private(set) var canGoBack = false
+    let webView: WKWebView
+    private var didLoadOnce = false
+
+    var threadURLString: String {
+        let saved = UserDefaults.standard.string(forKey: Self.threadURLKey) ?? ""
+        return saved.isEmpty ? Self.defaultThreadURL : saved
+    }
+
+    private override init() {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default() // كوكيز/تسجيل دخول دائم
+        config.allowsInlineMediaPlayback = true
+        webView = WKWebView(frame: .zero, configuration: config)
+        super.init()
+        webView.navigationDelegate = self
+        webView.allowsBackForwardNavigationGestures = true
+        webView.customUserAgent = "Mozilla/5.0 (iPad; CPU OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
+        webView.scrollView.keyboardDismissMode = .interactive
+    }
+
+    func ensureLoaded() {
+        if !didLoadOnce { loadThread(force: false) }
+    }
+
+    func loadThread(force: Bool) {
+        if didLoadOnce && !force { return }
+        guard let url = URL(string: threadURLString) else { return }
+        didLoadOnce = true
+        webView.load(URLRequest(url: url))
+    }
+
+    func reload() {
+        if webView.url == nil { loadThread(force: true) } else { webView.reload() }
+    }
+
+    func goBack() { if webView.canGoBack { webView.goBack() } }
+
+    // MARK: الكتابة بكيبورد التطبيق داخل حقل الموقع المركّز
+
+    private static func jsLiteral(_ text: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: [text]),
+              let json = String(data: data, encoding: .utf8) else { return "\"\"" }
+        return String(json.dropFirst().dropLast())
+    }
+
+    private func evaluate(_ script: String) {
+        webView.evaluateJavaScript(script) { _, _ in }
+    }
+
+    func insertText(_ text: String) {
+        guard !text.isEmpty else { return }
+        if text == "\n" {
+            evaluate("(function(){var el=document.activeElement;if(!el||el===document.body){el=document.querySelector('textarea,[contenteditable=\\\"true\\\"]');if(el)el.focus();}if(!el)return false;return document.execCommand('insertLineBreak')||document.execCommand('insertText',false,'\\n');})()")
+            return
+        }
+        let literal = Self.jsLiteral(text)
+        evaluate("(function(){var el=document.activeElement;if(!el||el===document.body){el=document.querySelector('textarea,[contenteditable=\\\"true\\\"]');if(el)el.focus();}if(!el)return false;if(document.execCommand&&document.execCommand('insertText',false,\(literal)))return true;if('value' in el){var s=(el.selectionStart==null?el.value.length:el.selectionStart);var e=(el.selectionEnd==null?s:el.selectionEnd);el.setRangeText(\(literal),s,e,'end');el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:\(literal)}));return true;}return false;})()")
+    }
+
+    func deleteBackward(count: Int) {
+        guard count > 0 else { return }
+        evaluate("(function(){var el=document.activeElement;if(!el||el===document.body){el=document.querySelector('textarea,[contenteditable=\\\"true\\\"]');if(el)el.focus();}if(!el)return false;for(var i=0;i<\(count);i++){if(!(document.execCommand&&document.execCommand('delete'))){if('value' in el&&el.selectionStart>0){var s=el.selectionStart;el.setRangeText('',s-1,el.selectionEnd,'end');el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'deleteContentBackward'}));}else break;}}return true;})()")
+    }
+
+    // MARK: WKNavigationDelegate
+
+    nonisolated func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        Task { @MainActor in self.isLoading = true }
+    }
+    nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        Task { @MainActor in
+            self.isLoading = false
+            self.canGoBack = webView.canGoBack
+        }
+    }
+    nonisolated func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        Task { @MainActor in self.isLoading = false }
+    }
+    nonisolated func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        Task { @MainActor in self.isLoading = false }
+    }
+}
+
+struct MuseWebView: UIViewRepresentable {
+    func makeUIView(context: Context) -> WKWebView {
+        MuseWebSession.shared.ensureLoaded()
+        return MuseWebSession.shared.webView
+    }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
 // MARK: - Muse chat panel (نافذة Muse في النصف العلوي)
 
 /// لوحة محادثة Muse: تحتل النصف العلوي تقريباً فيبقى الملف ظاهراً تحتها،
@@ -969,19 +1095,48 @@ struct MuseChatPanelView: View {
     @State private var draft = ""
     @State private var showKeyboard = true
     @State private var showSettings = false
+    @AppStorage("CivilBoard.Claude.PanelTab") private var panelTab = 0 // 0 الموقع، 1 المحادثة السريعة
+    @State private var webDraft = ""
+    @State private var showWebKeyboard = false
+    @State private var suppressWebDraft = false
+    @ObservedObject private var web = MuseWebSession.shared
 
     var body: some View {
         VStack(spacing: 0) {
             header
             Divider()
-            messagesList
+            Picker("", selection: $panelTab) {
+                Text("الموقع").tag(0)
+                Text("المحادثة السريعة").tag(1)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
             Divider()
-            inputBar
-            if showKeyboard {
-                GlobalKeyboardView(text: $draft, usesBindingOnly: true, showsFormatBar: false) {
-                    showKeyboard = false
+            if panelTab == 0 {
+                MuseWebView()
+                    .frame(maxHeight: .infinity)
+                    .environment(\.layoutDirection, .leftToRight)
+                if showWebKeyboard {
+                    Divider()
+                    GlobalKeyboardView(text: $webDraft, usesBindingOnly: true, showsFormatBar: false) {
+                        showWebKeyboard = false
+                    }
+                }
+            } else {
+                messagesList
+                Divider()
+                inputBar
+                if showKeyboard {
+                    GlobalKeyboardView(text: $draft, usesBindingOnly: true, showsFormatBar: false) {
+                        showKeyboard = false
+                    }
                 }
             }
+        }
+        .onChange(of: webDraft) { oldValue, newValue in
+            guard !suppressWebDraft else { return }
+            applyWebDraftDiff(from: oldValue, to: newValue)
         }
         .background(Color(uiColor: .systemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 18))
@@ -996,6 +1151,7 @@ struct MuseChatPanelView: View {
         }
         .onAppear {
             server.start()
+            web.ensureLoaded()
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         }
     }
@@ -1012,6 +1168,31 @@ struct MuseChatPanelView: View {
                 }
             }
             Spacer()
+            if panelTab == 0 {
+                Button { web.goBack() } label: {
+                    Image(systemName: "chevron.forward").frame(width: 34, height: 36)
+                }
+                .disabled(!web.canGoBack)
+                .accessibilityLabel("رجوع في الموقع")
+                Button { web.reload() } label: {
+                    Image(systemName: web.isLoading ? "xmark" : "arrow.clockwise").frame(width: 34, height: 36)
+                }
+                .accessibilityLabel("تحديث الموقع")
+                Button { web.loadThread(force: true) } label: {
+                    Image(systemName: "house").frame(width: 34, height: 36)
+                }
+                .accessibilityLabel("محادثتي في Muse")
+                Button {
+                    suppressWebDraft = true
+                    webDraft = ""
+                    suppressWebDraft = false
+                    showWebKeyboard.toggle()
+                } label: {
+                    Image(systemName: showWebKeyboard ? "keyboard.chevron.compact.down" : "keyboard")
+                        .frame(width: 36, height: 36)
+                }
+                .accessibilityLabel("كيبورد التطبيق للكتابة في الموقع")
+            }
             Button { showSettings = true } label: {
                 Image(systemName: "slider.horizontal.3").frame(width: 36, height: 36)
             }
@@ -1094,6 +1275,25 @@ struct MuseChatPanelView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+    }
+
+    /// يحوّل تغيّر نص كيبورد التطبيق إلى إدخال/حذف داخل حقل موقع Muse المركّز.
+    private func applyWebDraftDiff(from oldValue: String, to newValue: String) {
+        let oldChars = Array(oldValue)
+        let newChars = Array(newValue)
+        var prefix = 0
+        while prefix < min(oldChars.count, newChars.count), oldChars[prefix] == newChars[prefix] {
+            prefix += 1
+        }
+        var suffix = 0
+        while suffix < min(oldChars.count, newChars.count) - prefix,
+              oldChars[oldChars.count - 1 - suffix] == newChars[newChars.count - 1 - suffix] {
+            suffix += 1
+        }
+        let removed = oldChars.count - prefix - suffix
+        let inserted = String(newChars[prefix..<(newChars.count - suffix)])
+        if removed > 0 { web.deleteBackward(count: removed) }
+        if !inserted.isEmpty { web.insertText(inserted) }
     }
 
     private func send() {
