@@ -3,7 +3,7 @@ import UIKit
 
 /// Public entry point so the package can be added as a library
 /// (Swift Package) to an App Playground:
-/// `import AppModule` then use `CivilBoardRootView()` as the root view.
+/// `import CivilBoard` then use `CivilBoardRootView()` as the root view.
 public struct CivilBoardRootView: View {
     public init() {}
 
