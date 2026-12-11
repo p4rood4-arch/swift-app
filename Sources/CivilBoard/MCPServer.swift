@@ -27,6 +27,8 @@ struct MCPToolError: Error {
 // MARK: - Muse pointer (مؤشر Muse يشير إلى النص أثناء الشرح)
 
 /// حالة مؤشر Muse: مستطيلات بإحداثيات الصفحة (نقاط الصفحة قبل scaleEffect العرض).
+/// المؤشر لا يقف جامداً: ينزلق بسلاسة من موضعه السابق إلى الهدف (~0.8 ثانية)،
+/// ثم يتتبّع السطر ذهاباً وإياباً كقلم المعلّم (من اليمين لليسار للعربية).
 @MainActor
 final class ClaudePointerState: ObservableObject {
     static let shared = ClaudePointerState()
@@ -35,18 +37,59 @@ final class ClaudePointerState: ObservableObject {
     @Published private(set) var documentID: UUID?
     @Published private(set) var pageIndex: Int = -1
     @Published private(set) var persistent = false
+    /// نقطة حرّة (move_pointer) بإحداثيات الصفحة، بلا مستطيل نص.
+    @Published private(set) var freePoint: CGPoint?
+    /// اتجاه تتبّع السطر: true للعربية (يبدأ من اليمين).
+    @Published private(set) var rightToLeft = true
+    /// من أين ينزلق المؤشر ومتى بدأت الحركة (لحساب الانزلاق في العرض).
+    @Published private(set) var glideFrom: CGPoint?
+    @Published private(set) var startedAt = Date()
     private var showID = UUID()
+    /// آخر موضع معروف للمؤشر حتى ينزلق منه إلى الهدف التالي بدل القفز.
+    private var lastPoint: CGPoint?
     private init() {}
 
+    /// نقطة بداية التتبّع على أول مستطيل (يمين السطر للعربية، يساره لغيرها).
+    private func startPoint(for rects: [CGRect], rtl: Bool) -> CGPoint? {
+        guard let first = rects.first else { return nil }
+        return CGPoint(x: rtl ? first.maxX : first.minX, y: first.midY)
+    }
+
     func show(rects: [CGRect], label: String?, documentID: UUID, pageIndex: Int,
-              persistent: Bool, seconds: Double) {
+              persistent: Bool, seconds: Double, rightToLeft: Bool = true) {
         let id = UUID()
         showID = id
+        glideFrom = lastPoint
+        startedAt = Date()
         self.rects = rects
         self.label = label
         self.documentID = documentID
         self.pageIndex = pageIndex
         self.persistent = persistent
+        self.rightToLeft = rightToLeft
+        freePoint = nil
+        lastPoint = startPoint(for: rects, rtl: rightToLeft)
+        scheduleClear(id: id, persistent: persistent, seconds: seconds)
+    }
+
+    /// ينزلق بالمؤشر إلى نقطة حرّة في الصفحة (move_pointer).
+    func move(to point: CGPoint, label: String?, documentID: UUID, pageIndex: Int,
+              persistent: Bool, seconds: Double) {
+        let id = UUID()
+        showID = id
+        glideFrom = lastPoint
+        startedAt = Date()
+        rects = []
+        self.label = label
+        self.documentID = documentID
+        self.pageIndex = pageIndex
+        self.persistent = persistent
+        freePoint = point
+        lastPoint = point
+        scheduleClear(id: id, persistent: persistent, seconds: seconds)
+    }
+
+    private func scheduleClear(id: UUID, persistent: Bool, seconds: Double) {
         if !persistent {
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: UInt64(max(seconds, 0.5) * 1_000_000_000))
@@ -62,52 +105,114 @@ final class ClaudePointerState: ObservableObject {
         documentID = nil
         pageIndex = -1
         persistent = false
+        freePoint = nil
+        glideFrom = nil
     }
 }
 
-/// طبقة المؤشر: تظليل نابض فوق النص + سهم ماوس متحرك + فقاعة شرح اختيارية.
+/// طبقة المؤشر الحي: تظليل نابض فوق النص + سهم ماوس ينزلق إلى الهدف ثم
+/// يتتبّع السطر باستمرار كقلم المعلّم مع اهتزاز خفيف، والتظليل يتبعه بلمعة متحركة.
 /// تُرسم داخل إحداثيات الصفحة نفسها، فيكبّرها scaleEffect العرض مع الصفحة تلقائياً.
 struct ClaudePointerOverlay: View {
     @ObservedObject private var state = ClaudePointerState.shared
     let documentID: UUID
     let pageIndex: Int
     let pageSize: BoardPageSize
-    @State private var pulse = false
+
+    /// موضع المؤشر عند زمن معيّن: انزلاق ناعم 0.8s ثم تتبّع السطر ذهاباً وإياباً.
+    private func cursorPoint(at date: Date) -> CGPoint? {
+        let elapsed = max(date.timeIntervalSince(state.startedAt), 0)
+        let bob = CGFloat(sin(elapsed * 5.2)) * 3.5
+        let target: CGPoint
+        var traceRect: CGRect?
+        if let first = state.rects.first {
+            traceRect = first
+            target = CGPoint(x: state.rightToLeft ? first.maxX : first.minX, y: first.midY)
+        } else if let free = state.freePoint {
+            target = free
+        } else {
+            return nil
+        }
+        // مرحلة الانزلاق من الموضع السابق إلى بداية الهدف
+        let glideDuration = 0.8
+        if elapsed < glideDuration, let from = state.glideFrom {
+            let t = elapsed / glideDuration
+            let eased = CGFloat(1 - pow(1 - t, 3)) // easeOutCubic
+            // قوس خفيف أثناء الانزلاق حتى تبدو الحركة طبيعية
+            let arc = CGFloat(sin(t * .pi)) * -14
+            return CGPoint(x: from.x + (target.x - from.x) * eased,
+                           y: from.y + (target.y - from.y) * eased + arc + bob * 0.4)
+        }
+        // مرحلة التتبّع: يمشي على السطر بسرعة ثابتة ويرجع، كقلم المعلّم
+        if let rect = traceRect, rect.width > 24 {
+            let speed: CGFloat = 150 // نقطة/ثانية بإحداثيات الصفحة
+            let travel = Double(rect.width) / Double(speed)
+            let phase = (elapsed - glideDuration).truncatingRemainder(dividingBy: travel * 2)
+            let progress = phase < travel ? phase / travel : 2 - phase / travel
+            // تنعيم عند طرفي السطر حتى لا ينعكس فجأة
+            let smooth = CGFloat(0.5 - 0.5 * cos(progress * .pi))
+            let x = state.rightToLeft
+                ? rect.maxX - rect.width * smooth
+                : rect.minX + rect.width * smooth
+            return CGPoint(x: x, y: rect.midY + bob)
+        }
+        // نقطة حرّة: اهتزاز دائري خفيف حتى يبقى حياً
+        return CGPoint(x: target.x + CGFloat(cos(elapsed * 3.4)) * 4,
+                       y: target.y + bob)
+    }
 
     var body: some View {
         Group {
-            if state.documentID == documentID, state.pageIndex == pageIndex, !state.rects.isEmpty {
-                ZStack {
-                    ForEach(Array(state.rects.enumerated()), id: \.offset) { _, rect in
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(Color.yellow.opacity(pulse ? 0.45 : 0.25))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 4)
-                                    .stroke(Color.orange, lineWidth: pulse ? 2.5 : 1.5)
-                            )
-                            .frame(width: rect.width, height: rect.height)
-                            .position(x: rect.midX, y: rect.midY)
-                    }
-                    if let first = state.rects.first {
-                        // حلقة نابضة عند رأس السهم
-                        Circle()
-                            .stroke(Color.orange.opacity(pulse ? 0.9 : 0.3), lineWidth: 2)
-                            .frame(width: pulse ? 34 : 18, height: pulse ? 34 : 18)
-                            .position(x: first.minX, y: first.minY)
-                        // سهم الماوس يشير إلى بداية النص ويتحرك ذهاباً وإياباً
-                        Image(systemName: "cursorarrow.fill")
-                            .font(.system(size: 30))
-                            .foregroundStyle(Color.white)
-                            .shadow(color: .black.opacity(0.55), radius: 2, x: 1, y: 1)
-                            .overlay(
-                                Image(systemName: "cursorarrow")
-                                    .font(.system(size: 30))
-                                    .foregroundStyle(Color.black)
-                            )
-                            .rotationEffect(.degrees(-8))
-                            .position(x: first.minX - 6 + (pulse ? 7 : 0),
-                                      y: first.minY + 14 + (pulse ? 5 : 0))
+            if state.documentID == documentID, state.pageIndex == pageIndex,
+               !state.rects.isEmpty || state.freePoint != nil {
+                TimelineView(.animation) { timeline in
+                    let date = timeline.date
+                    let elapsed = max(date.timeIntervalSince(state.startedAt), 0)
+                    let pulse = 0.5 + 0.5 * sin(elapsed * 4.4)
+                    let cursor = cursorPoint(at: date)
+                    ZStack {
+                        ForEach(Array(state.rects.enumerated()), id: \.offset) { _, rect in
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(Color.yellow.opacity(0.22 + 0.20 * pulse))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .stroke(Color.orange, lineWidth: CGFloat(1.5 + 1.2 * pulse))
+                                )
+                                .frame(width: rect.width, height: rect.height)
+                                .position(x: rect.midX, y: rect.midY)
+                        }
+                        // لمعة تظليل تتبع المؤشر على السطر
+                        if let cursor, let first = state.rects.first {
+                            RoundedRectangle(cornerRadius: 5)
+                                .fill(Color.orange.opacity(0.38))
+                                .frame(width: 64, height: first.height + 8)
+                                .position(x: min(max(cursor.x, first.minX + 20), max(first.maxX - 20, first.minX + 20)),
+                                          y: first.midY)
+                                .blur(radius: 6)
+                        }
+                        if let cursor {
+                            // حلقة نابضة عند رأس السهم تتبعه أثناء حركته
+                            Circle()
+                                .stroke(Color.orange.opacity(0.35 + 0.55 * pulse), lineWidth: 2)
+                                .frame(width: CGFloat(20 + 16 * pulse), height: CGFloat(20 + 16 * pulse))
+                                .position(x: cursor.x, y: cursor.y)
+                            // سهم الماوس المتحرك باستمرار
+                            Image(systemName: "cursorarrow.fill")
+                                .font(.system(size: 32))
+                                .foregroundStyle(Color.white)
+                                .shadow(color: .black.opacity(0.55), radius: 2, x: 1, y: 1)
+                                .overlay(
+                                    Image(systemName: "cursorarrow")
+                                        .font(.system(size: 32))
+                                        .foregroundStyle(Color.black)
+                                )
+                                .rotationEffect(.degrees(-8 + 4 * sin(elapsed * 3.1)))
+                                .position(x: cursor.x - 4, y: cursor.y + 16)
+                        }
                         if let label = state.label, !label.isEmpty {
+                            let anchor = state.rects.first
+                                ?? CGRect(x: (state.freePoint?.x ?? 80) - 40,
+                                          y: (state.freePoint?.y ?? 60) - 12, width: 80, height: 24)
                             Text(label)
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(Color.white)
@@ -115,26 +220,15 @@ struct ClaudePointerOverlay: View {
                                 .padding(.vertical, 5)
                                 .background(Capsule().fill(Color.orange))
                                 .shadow(radius: 3)
-                                .position(x: min(max(first.midX, 70), max(pageSize.width - 70, 70)),
-                                          y: max(first.minY - 22, 16))
+                                .position(x: min(max(anchor.midX, 70), max(pageSize.width - 70, 70)),
+                                          y: max(anchor.minY - 24, 16))
                                 .environment(\.layoutDirection, .rightToLeft)
                         }
                     }
+                    .frame(width: pageSize.width, height: pageSize.height)
                 }
-                .frame(width: pageSize.width, height: pageSize.height)
                 .allowsHitTesting(false)
-                .onAppear {
-                    pulse = false
-                    withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) {
-                        pulse = true
-                    }
-                }
-                .onChange(of: state.rects) { _, _ in
-                    pulse = false
-                    withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) {
-                        pulse = true
-                    }
-                }
+                .transition(.opacity)
             }
         }
     }
@@ -550,6 +644,25 @@ enum MCPTools {
             ["name": "clear_pointer",
              "description": "Hide Muse's mouse pointer and highlight from the page.",
              "inputSchema": schema([:])],
+            ["name": "point_sequence",
+             "description": "Explain line by line: pointer glides smoothly from step to step, tracing each line like a teacher's pen while its label shows. steps: array of {text, label?, seconds?} (seconds per step default 5). Returns total duration; steps run sequentially in the background.",
+             "inputSchema": schema([
+                "steps": ["type": "array", "description": "Array of {text, label?, seconds?}",
+                          "items": ["type": "object", "properties": [
+                              "text": prop("string", "Substring of the line to point at"),
+                              "label": prop("string", "Optional explanation label for this step"),
+                              "seconds": prop("number", "Seconds on this step, default 5")
+                          ], "required": ["text"]]]
+             ], required: ["steps"])],
+            ["name": "move_pointer",
+             "description": "Glide Muse's mouse pointer to a free position on the current page (x,y normalized 0-1), with optional label. Auto-hides after seconds (default 6) unless persistent.",
+             "inputSchema": schema([
+                "x": prop("number", "Horizontal position 0-1 (0=left)"),
+                "y": prop("number", "Vertical position 0-1 (0=top)"),
+                "label": prop("string", "Optional label bubble"),
+                "seconds": prop("number", "Optional display duration, default 6"),
+                "persistent": prop("boolean", "Stay until clear_pointer")
+             ], required: ["x", "y"])],
             ["name": "underline_text",
              "description": "Draw a pen underline under text on the current page (found via OCR). Optional colorHex, width. Undoable. Use while explaining to mark key lines.",
              "inputSchema": schema([
@@ -946,14 +1059,88 @@ enum MCPTools {
         return "\(verb): «\(found.matchedText)» في صفحة \(found.index + 1). (قابل للتراجع بـ undo)"
     }
 
+    /// هل النص عربي؟ (لتتبّع السطر من اليمين إلى اليسار)
+    private static func isArabic(_ text: String) -> Bool {
+        text.unicodeScalars.contains { (0x0600...0x06FF).contains($0.value) }
+    }
+
+    /// مهمة تتابع الإشارة الجارية (تُلغى عند clear_pointer أو إشارة جديدة).
+    private static var sequenceTask: Task<Void, Never>?
+
+    /// شرح سطراً سطراً: ينزلق المؤشر من خطوة إلى التالية ويتتبّع كل سطر مع عنوانه.
+    private static func pointSequence(session: EditorSession, args: [String: Any]) async throws -> String {
+        guard let rawSteps = args["steps"] as? [Any], !rawSteps.isEmpty else {
+            throw MCPToolError(message: "الوسيط steps مطلوب: مصفوفة {text, label?, seconds?}.")
+        }
+        struct Step {
+            let rects: [CGRect]; let label: String?; let seconds: Double
+            let documentID: UUID; let pageIndex: Int; let matched: String; let rtl: Bool
+        }
+        var steps: [Step] = []
+        var failures: [String] = []
+        for raw in rawSteps.prefix(30) {
+            guard let stepArgs = raw as? [String: Any] else { continue }
+            do {
+                let found = try await matchedTextRects(session: session, args: stepArgs)
+                steps.append(Step(rects: found.rects,
+                                  label: stringArg(stepArgs, "label"),
+                                  seconds: min(max(doubleArg(stepArgs, "seconds") ?? 5, 1), 60),
+                                  documentID: found.doc.id, pageIndex: found.index,
+                                  matched: found.matchedText, rtl: isArabic(found.matchedText)))
+            } catch let error as MCPToolError {
+                failures.append(error.message.components(separatedBy: "\n").first ?? error.message)
+            }
+        }
+        guard !steps.isEmpty else {
+            throw MCPToolError(message: "لم تنجح أي خطوة. " + failures.joined(separator: " | "))
+        }
+        sequenceTask?.cancel()
+        let total = steps.reduce(0) { $0 + $1.seconds }
+        sequenceTask = Task { @MainActor in
+            for step in steps {
+                if Task.isCancelled { return }
+                ClaudePointerState.shared.show(rects: step.rects, label: step.label,
+                                               documentID: step.documentID, pageIndex: step.pageIndex,
+                                               persistent: false, seconds: step.seconds + 0.4,
+                                               rightToLeft: step.rtl)
+                try? await Task.sleep(nanoseconds: UInt64(step.seconds * 1_000_000_000))
+            }
+        }
+        var out = "بدأ تتابع الشرح: \(steps.count) خطوة، المؤشر ينزلق ويتتبّع كل سطر، المدة الكلية ~\(Int(total.rounded())) ثانية. الخطوات: "
+            + steps.map { "«\($0.matched)»" }.joined(separator: " ← ")
+        if !failures.isEmpty { out += "\nخطوات لم تُوجد: " + failures.joined(separator: " | ") }
+        return out
+    }
+
+    /// انزلاق المؤشر إلى نقطة حرّة مطبّعة 0-1 في الصفحة الحالية.
+    private static func movePointer(session: EditorSession, args: [String: Any]) throws -> String {
+        guard let nx = doubleArg(args, "x"), let ny = doubleArg(args, "y") else {
+            throw MCPToolError(message: "الوسيطان x و y مطلوبان (0-1).")
+        }
+        let doc = try currentDocument(session)
+        let index = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
+        let pageSize = doc.pages[index].pageSize
+        let point = CGPoint(x: min(max(CGFloat(nx), 0), 1) * pageSize.width,
+                            y: min(max(CGFloat(ny), 0), 1) * pageSize.height)
+        let seconds = min(max(doubleArg(args, "seconds") ?? 6, 1), 60)
+        sequenceTask?.cancel()
+        ClaudePointerState.shared.move(to: point, label: stringArg(args, "label"),
+                                       documentID: doc.id, pageIndex: index,
+                                       persistent: boolArg(args, "persistent") ?? false,
+                                       seconds: seconds)
+        return "انزلق المؤشر إلى (\(String(format: "%.2f", nx))، \(String(format: "%.2f", ny))) في صفحة \(index + 1)."
+    }
+
     private static func pointAtText(session: EditorSession, args: [String: Any],
                                     persistent: Bool) async throws -> String {
         let found = try await matchedTextRects(session: session, args: args)
         let seconds = min(max(doubleArg(args, "seconds") ?? 6, 1), 60)
+        sequenceTask?.cancel()
         ClaudePointerState.shared.show(rects: found.rects,
                                        label: stringArg(args, "label"),
                                        documentID: found.doc.id, pageIndex: found.index,
-                                       persistent: persistent, seconds: seconds)
+                                       persistent: persistent, seconds: seconds,
+                                       rightToLeft: isArabic(found.matchedText))
         return persistent
             ? "ظلّلت وأشرت بالماوس إلى: «\(found.matchedText)» في صفحة \(found.index + 1) (يبقى حتى clear_pointer)."
             : "أشرت بالماوس إلى: «\(found.matchedText)» في صفحة \(found.index + 1) لمدة \(Int(seconds)) ثوانٍ."
@@ -1196,8 +1383,15 @@ enum MCPTools {
             return try await pointAtText(session: session, args: args, persistent: true)
 
         case "clear_pointer":
+            sequenceTask?.cancel()
             ClaudePointerState.shared.clear()
             return "أُخفي مؤشر Muse والتظليل."
+
+        case "point_sequence":
+            return try await pointSequence(session: session, args: args)
+
+        case "move_pointer":
+            return try movePointer(session: session, args: args)
 
         case "underline_text":
             return try await annotateText(session: session, args: args, kind: "underline")
@@ -1832,7 +2026,16 @@ struct MuseChatPanelView: View {
     }
 
     private var header: some View {
+        // رأس اللوحة باتجاه يسار-يمين حتى يكون سهم التصغير أعلى اليسار دائماً
+        // (يسار منطقة الكيبورد كما طلب عمر) ويصغّر إلى فقاعة Muse العائمة.
         HStack(spacing: 10) {
+            Button { onClose() } label: {
+                Image(systemName: "chevron.up.circle.fill")
+                    .font(.system(size: 26))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 40, height: 40)
+            }
+            .accessibilityLabel("تصغير نافذة Muse إلى فقاعة عائمة أعلى اليسار")
             Image(systemName: "sparkles").foregroundStyle(Color.accentColor)
             VStack(alignment: .leading, spacing: 1) {
                 Text("Muse").font(.headline)
@@ -1871,15 +2074,8 @@ struct MuseChatPanelView: View {
             Button { showSettings = true } label: {
                 Image(systemName: "slider.horizontal.3").frame(width: 36, height: 36)
             }
-            Button { onClose() } label: {
-                Image(systemName: "minus.circle.fill").frame(width: 36, height: 36)
-            }
-            .accessibilityLabel("تصغير نافذة Muse إلى فقاعة عائمة")
-            Button { onClose() } label: {
-                Image(systemName: "chevron.up").frame(width: 36, height: 36)
-            }
-            .accessibilityLabel("تصغير نافذة Muse إلى فقاعة عائمة")
         }
+        .environment(\.layoutDirection, .leftToRight)
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .contentShape(Rectangle())
@@ -1997,17 +2193,19 @@ struct ClaudeMiniBubbleView: View {
     let onLongPress: () -> Void
 
     @ObservedObject private var relay = MuseRelayManager.shared
-    @AppStorage("CivilBoard.Claude.BubbleX") private var storedX: Double = -1
-    @AppStorage("CivilBoard.Claude.BubbleY") private var storedY: Double = -1
+    @AppStorage("CivilBoard.Claude.BubbleX2") private var storedX: Double = -1
+    @AppStorage("CivilBoard.Claude.BubbleY2") private var storedY: Double = -1
     @State private var dragOffset: CGSize = .zero
     @State private var pulse = false
     @State private var wavePhase = false
 
-    private let diameter: CGFloat = 64
+    private let diameter: CGFloat = 72
 
     private var baseCenter: CGPoint {
-        let fallback = CGPoint(x: containerSize.width - diameter / 2 - 18,
-                               y: containerSize.height - diameter / 2 - 96)
+        // الافتراضي أعلى اليسار تحت الشريط العلوي، قرب سهم التصغير ويسار منطقة الكيبورد،
+        // حتى يرى عمر Muse أثناء الشرح بعد تصغير النافذة.
+        let fallback = CGPoint(x: diameter / 2 + 18,
+                               y: diameter / 2 + 92)
         guard storedX >= 0, storedY >= 0, containerSize.width > 0, containerSize.height > 0 else {
             return fallback
         }
@@ -2041,7 +2239,7 @@ struct ClaudeMiniBubbleView: View {
                 .shadow(color: .black.opacity(0.3), radius: 8, y: 3)
             VStack(spacing: 3) {
                 Image(systemName: "sparkles")
-                    .font(.system(size: 22, weight: .semibold))
+                    .font(.system(size: 27, weight: .semibold))
                     .foregroundStyle(.white)
                 // موجات صوتية متحركة عند اتصال الترحيل (كأن Muse يتكلم معك)
                 HStack(spacing: 2.5) {
