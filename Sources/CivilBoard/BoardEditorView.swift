@@ -116,7 +116,7 @@ struct BoardEditorView: View {
                         onDragHeight: { delta in
                             if museDragStart == nil { museDragStart = [museFX, museFY, museFW, museFH] }
                             let st = museDragStart ?? [museFX, museFY, museFW, museFH]
-                            museFH = min(max(st[3] + Double(delta / max(H, 1)), 0.18), 1)
+                            museFH = min(max(st[3] + Double(delta / max(H, 1)), 0.18), max(1 - st[1], 0.18))
                         }, onDragEnded: { museDragStart = nil }, onSnapToHalf: {
                             museDragStart = nil; museMinimized = false
                             withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
@@ -125,16 +125,21 @@ struct BoardEditorView: View {
                         }, onMove: { t in
                             if museDragStart == nil { museDragStart = [museFX, museFY, museFW, museFH] }
                             let st = museDragStart ?? [museFX, museFY, museFW, museFH]
-                            museFX = min(max(st[0] + Double(t.width / max(W, 1)), 0), max(1 - museFW, 0))
-                            museFY = min(max(st[1] + Double(t.height / max(H, 1)), 0), max(1 - museFH, 0))
+                            // تتحرك بحرية يميناً ويساراً حتى لو كانت بعرض الشاشة،
+                            // لكن يبقى منها دائماً جزء واضح (30% من العرض والرأس العلوي)
+                            // فلا تضيع خارج الشاشة أبداً.
+                            let minX = -(st[2] - 0.30)
+                            let maxX = 0.70
+                            museFX = min(max(st[0] + Double(t.width / max(W, 1)), minX), maxX)
+                            museFY = min(max(st[1] + Double(t.height / max(H, 1)), 0), 0.82)
                         }, onMoveEnded: { museDragStart = nil },
                         onResize: { t, leading in
                             if museDragStart == nil { museDragStart = [museFX, museFY, museFW, museFH] }
                             let st = museDragStart ?? [museFX, museFY, museFW, museFH]
                             let dw = Double(t.width / max(W, 1)) * (leading ? -1 : 1)
-                            museFW = min(max(st[2] + dw, 0.24), 1 - (leading ? 0 : st[0]))
-                            if leading { museFX = min(max(st[0] + st[2] - museFW, 0), 1 - museFW) }
-                            museFH = min(max(st[3] + Double(t.height / max(H, 1)), 0.18), 1 - st[1])
+                            museFW = min(max(st[2] + dw, 0.24), 1.30 - (leading ? 0 : st[0]))
+                            if leading { museFX = min(max(st[0] + st[2] - museFW, -(museFW - 0.30)), 0.70) }
+                            museFH = min(max(st[3] + Double(t.height / max(H, 1)), 0.18), max(1 - st[1], 0.18))
                         }, onResizeEnded: { museDragStart = nil },
                         isMinimized: museMinimized,
                         onToggleMinimize: {
@@ -153,6 +158,13 @@ struct BoardEditorView: View {
                     .frame(width: W * CGFloat(museFW), height: H * CGFloat(museFH))
                     .position(x: W * CGFloat(museFX + museFW / 2), y: H * CGFloat(museFY + museFH / 2))
                     .transition(.opacity)
+                    .onAppear {
+                        // إن كان الموضع المحفوظ خارج الشاشة أعد النافذة لموضع ظاهر دائماً.
+                        museFW = min(max(museFW, 0.24), 1)
+                        museFH = min(max(museFH, 0.18), 1)
+                        museFX = min(max(museFX, -(museFW - 0.30)), 0.70)
+                        museFY = min(max(museFY, 0), 0.82)
+                    }
                 }
             }
         }

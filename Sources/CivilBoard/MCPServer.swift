@@ -2077,6 +2077,7 @@ struct MuseChatPanelView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            topMoveGrip
             header
             Divider()
             Picker("", selection: $panelTab) {
@@ -2096,6 +2097,8 @@ struct MuseChatPanelView: View {
         }
         .background(Color(uiColor: .systemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 14))
+        .overlay(alignment: .leading) { sideMoveGrip }
+        .overlay(alignment: .trailing) { sideMoveGrip }
         .overlay(alignment: .bottomTrailing) { resizeHandle(leading: false) }
         .overlay(alignment: .bottomLeading) { resizeHandle(leading: true) }
         .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
@@ -2147,14 +2150,57 @@ struct MuseChatPanelView: View {
         }
     }
 
+    /// شريط علوي واضح بعرض النافذة: اسحبه من أي مكان لتحريك النافذة يميناً ويساراً وأعلى وأسفل.
+    private var topMoveGrip: some View {
+        ZStack {
+            Color.accentColor.opacity(0.16)
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.left.and.right")
+                Capsule().fill(Color.accentColor.opacity(0.75)).frame(width: 72, height: 6)
+                Image(systemName: "arrow.up.and.down")
+            }
+            .font(.system(size: 13, weight: .bold))
+            .foregroundStyle(Color.accentColor)
+        }
+        .frame(height: 28)
+        .contentShape(Rectangle())
+        .highPriorityGesture(moveGesture)
+        .accessibilityLabel("اسحب من الأعلى لتحريك نافذة Muse")
+    }
+
+    /// مقبض جانبي واضح (يمين ويسار): اسحبه لتحريك النافذة، لا لتغيير حجمها.
+    /// يبتعد عن الرأس والأسفل حتى لا يحجب الأزرار ولا مقابض تغيير الحجم،
+    /// ولا يغطي إلا حافة المحتوى فلا يتعارض مع تمرير الموقع في الداخل.
+    private var sideMoveGrip: some View {
+        ZStack {
+            Color.accentColor.opacity(0.14)
+            Capsule()
+                .fill(Color.accentColor.opacity(0.75))
+                .frame(width: 6, height: 72)
+        }
+        .frame(width: 28)
+        .frame(maxHeight: .infinity)
+        .padding(.top, 104)
+        .padding(.bottom, 64)
+        .contentShape(Rectangle())
+        .highPriorityGesture(moveGesture)
+        .accessibilityLabel("اسحب من الجانب لتحريك نافذة Muse يميناً ويساراً")
+    }
+
+    private var moveGesture: some Gesture {
+        DragGesture(minimumDistance: 1)
+            .onChanged { value in onMove?(value.translation) }
+            .onEnded { _ in onMoveEnded?() }
+    }
+
     private func resizeHandle(leading: Bool) -> some View {
-        Circle().fill(Color.accentColor.opacity(0.85))
-            .frame(width: 22, height: 22)
+        Circle().fill(Color.accentColor.opacity(0.9))
+            .frame(width: 26, height: 26)
             .overlay(Image(systemName: leading ? "arrow.down.left" : "arrow.down.right")
-                .font(.system(size: 10, weight: .bold)).foregroundStyle(.white))
-            .padding(6)
+                .font(.system(size: 11, weight: .bold)).foregroundStyle(.white))
+            .frame(width: 44, height: 44)
             .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 1)
+            .highPriorityGesture(DragGesture(minimumDistance: 1)
                 .onChanged { onResize?($0.translation, leading) }
                 .onEnded { _ in onResizeEnded?() })
             .accessibilityLabel("تغيير حجم نافذة Muse بحرية")
@@ -2168,10 +2214,10 @@ struct MuseChatPanelView: View {
                 .fill(Color(uiColor: .systemGray))
                 .frame(width: 72, height: 6)
         }
-        .frame(height: 22)
+        .frame(height: 28)
         .contentShape(Rectangle())
-        .gesture(
-            DragGesture(minimumDistance: 2)
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 1)
                 .onChanged { value in onDragHeight?(value.translation.height) }
                 .onEnded { _ in onDragEnded?() }
         )
@@ -2239,7 +2285,7 @@ struct MuseChatPanelView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .contentShape(Rectangle())
-        .gesture(
+        .simultaneousGesture(
             DragGesture(minimumDistance: 8)
                 .onChanged { value in onMove?(value.translation) }
                 .onEnded { _ in onMoveEnded?() }
