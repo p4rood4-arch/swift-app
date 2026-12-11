@@ -2285,7 +2285,7 @@ struct ClaudeMiniBubbleView: View {
     @ObservedObject private var call = ClaudeCallState.shared
     @AppStorage("CivilBoard.Claude.BubbleX2") private var storedX: Double = -1
     @AppStorage("CivilBoard.Claude.BubbleY2") private var storedY: Double = -1
-    @AppStorage("CivilBoard.Claude.CallCardWidth") private var storedWidth: Double = 220
+    @AppStorage("CivilBoard.Claude.CallCardWidth2") private var storedWidth: Double = 170
     @State private var dragOffset: CGSize = .zero
     @State private var liveWidth: CGFloat? = nil
     @State private var pinchStartWidth: CGFloat? = nil
@@ -2293,9 +2293,9 @@ struct ClaudeMiniBubbleView: View {
     private var cardWidth: CGFloat {
         let base = liveWidth ?? CGFloat(storedWidth)
         let maxWidth = containerSize.width > 0 ? min(containerSize.width - 16, 420) : 420
-        return min(max(base, 150), max(maxWidth, 150))
+        return min(max(base, 140), max(maxWidth, 140))
     }
-    private var cardHeight: CGFloat { cardWidth * 300 / 220 }
+    private var cardHeight: CGFloat { cardWidth * 230 / 170 }
     private var imageHeight: CGFloat { cardHeight - 64 }
 
     /// صورة Muse من موارد الحزمة، مع بديل أيقونة إن غابت.
@@ -2359,8 +2359,12 @@ struct ClaudeMiniBubbleView: View {
     private func card(time t: TimeInterval) -> some View {
         // حركة حية: تنفس/تمايل خفيف دائماً، وأسرع وأوضح عند التكلم.
         let speed = call.isSpeaking ? 7.0 : 1.6
-        let bob = CGFloat(sin(t * speed) * (call.isSpeaking ? 3.0 : 1.6))
-        let breathe = CGFloat(1.0 + sin(t * (call.isSpeaking ? 3.5 : 1.2)) * (call.isSpeaking ? 0.012 : 0.006))
+        let bob = CGFloat(sin(t * speed) * (call.isSpeaking ? 7.0 : 4.0))
+        let sway = CGFloat(sin(t * (call.isSpeaking ? 2.6 : 1.1)) * (call.isSpeaking ? 7.0 : 4.0))
+        let tilt = sin(t * (call.isSpeaking ? 2.2 : 0.9)) * (call.isSpeaking ? 3.2 : 1.8)
+        let blinkPhase = t.truncatingRemainder(dividingBy: 3.4)
+        let blink = blinkPhase < 0.16 ? sin(blinkPhase / 0.16 * Double.pi) : 0.0
+        let breathe = CGFloat(1.03 + sin(t * (call.isSpeaking ? 3.5 : 1.6)) * (call.isSpeaking ? 0.045 : 0.028))
         // نبض الفم/الحلق متزامن مع موجة الصوت.
         let mouthPulse = call.isSpeaking ? (0.5 + 0.5 * sin(t * 11.0)) : 0.0
         let ringPulse = call.isSpeaking ? (0.5 + 0.5 * sin(t * 4.0)) : 0.0
@@ -2382,23 +2386,34 @@ struct ClaudeMiniBubbleView: View {
                             .resizable()
                             .aspectRatio(contentMode: .fill)
                             .frame(width: cardWidth, height: cardWidth * 468 / 287)
-                            .scaleEffect(breathe)
-                            .offset(y: bob - (cardWidth * 468 / 287 - imageHeight) / 2)
+                            .scaleEffect(x: breathe, y: breathe * CGFloat(1.0 - blink * 0.035), anchor: .center)
+                            .rotationEffect(.degrees(tilt))
+                            .offset(x: sway, y: bob - (cardWidth * 468 / 287 - imageHeight) / 2)
                     } else {
                         Image(systemName: "sparkles")
                             .font(.system(size: 64, weight: .semibold))
                             .foregroundStyle(Color.accentColor)
                             .scaleEffect(breathe)
-                            .offset(y: bob)
+                            .rotationEffect(.degrees(tilt))
+                            .offset(x: sway, y: bob)
                     }
                     // توهج نابض عند موضع الفم/الحلق في الصورة أثناء التكلم
-                    if call.isSpeaking {
+                    if true {
                         Ellipse()
-                            .fill(Color.orange.opacity(0.16 + mouthPulse * 0.30))
+                            .fill(Color.orange.opacity(call.isSpeaking ? 0.25 + mouthPulse * 0.45 : 0.10 + 0.05 * (0.5 + 0.5 * sin(t * 1.6))))
                             .frame(width: cardWidth * CGFloat(0.16 + mouthPulse * 0.05),
                                    height: cardWidth * CGFloat(0.10 + mouthPulse * 0.04))
                             .blur(radius: 6)
                             .position(x: cardWidth * 0.50, y: imageHeight * 0.58 + bob)
+                    }
+                    // جفنان يرمشان دورياً فوق العينين (موضعهما تقريبي في الصورة)
+                    if blink > 0.02 {
+                        ForEach([0.435, 0.565], id: \.self) { eyeX in
+                            Capsule()
+                                .fill(Color(red: 0.93, green: 0.82, blue: 0.70).opacity(0.95))
+                                .frame(width: cardWidth * 0.075, height: max(2, cardWidth * 0.045 * CGFloat(blink)))
+                                .position(x: cardWidth * CGFloat(eyeX) + sway, y: imageHeight * 0.42 + bob)
+                        }
                     }
                     // موجات صوت فوق أسفل الصورة
                     VStack {
@@ -2428,8 +2443,12 @@ struct ClaudeMiniBubbleView: View {
                     DragGesture(minimumDistance: 12)
                         .onChanged { value in dragOffset = value.translation }
                         .onEnded { value in
-                            let target = clamped(CGPoint(x: baseCenter.x + value.translation.width,
+                            let raw = clamped(CGPoint(x: baseCenter.x + value.translation.width,
                                                          y: baseCenter.y + value.translation.height))
+                            // التصاق بأقرب زاوية مثل PiP واتساب
+                            let snapX = raw.x < containerSize.width / 2 ? cardWidth / 2 + 12 : containerSize.width - cardWidth / 2 - 12
+                            let snapY = raw.y < containerSize.height / 2 ? max(raw.y, cardHeight / 2 + 70) : min(raw.y, containerSize.height - cardHeight / 2 - 70)
+                            let target = clamped(CGPoint(x: snapX, y: snapY))
                             if containerSize.width > 0, containerSize.height > 0 {
                                 storedX = Double(target.x / containerSize.width)
                                 storedY = Double(target.y / containerSize.height)
@@ -2525,9 +2544,9 @@ struct ClaudeMiniBubbleView: View {
                 let active = call.isSpeaking || call.isListening
                 let level = active
                     ? 0.35 + 0.65 * abs(sin(t * 6.0 + Double(bar) * 0.85))
-                    : 0.18
+                    : 0.25 + 0.35 * abs(sin(t * 2.2 + Double(bar) * 0.85))
                 Capsule()
-                    .fill((call.isSpeaking ? Color.accentColor : Color.green).opacity(active ? 0.95 : 0.35))
+                    .fill((call.isSpeaking ? Color.accentColor : Color.green).opacity(active ? 0.95 : 0.65))
                     .frame(width: 4, height: CGFloat(6 + level * 20))
             }
         }

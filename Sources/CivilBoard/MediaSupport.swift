@@ -491,7 +491,7 @@ struct RecordingPlayerView: View {
         }
         .environment(\.layoutDirection, .rightToLeft)
         .onAppear {
-            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback); try? AVAudioSession.sharedInstance().setActive(true)
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers]); try? AVAudioSession.sharedInstance().setActive(true, options: [])
             let p = AVPlayer(url: url); player = p
             timeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.2, preferredTimescale: 600), queue: .main) { time in if !isScrubbing { current = time.seconds } }
             p.play()
@@ -614,7 +614,7 @@ final class AudioAnchorRecorder: ObservableObject {
             }
             do {
                 let session = AVAudioSession.sharedInstance()
-                try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP])
+                try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP, .mixWithOthers])
                 if #available(iOS 18.2, *) {
                     try? session.setPrefersEchoCancelledInput(false)
                 }
@@ -710,7 +710,7 @@ final class AudioAnchorRecorder: ObservableObject {
         }
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [.duckOthers])
+            try session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
             try? session.overrideOutputAudioPort(.speaker)
             let newPlayer = try AVAudioPlayer(contentsOf: fileURL(for: fileName))
