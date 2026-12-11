@@ -66,12 +66,12 @@ final class MCPServerManager: ObservableObject {
         return """
         CivilBoard MCP (ربط تلقائي بلا نفق)
         Token: \(token)
-        Relay: ntfy.sh
+        Relay: ntfy.envs.net
         Command topic (Muse -> app): \(relay.commandTopic)
         Event topic (app -> Muse): \(relay.eventTopic)
-        Publish commands: POST https://ntfy.sh/\(relay.commandTopic) body JSON {"kind":"tool","id":"1","name":"get_current_page","arguments":{}}
+        Publish commands: POST https://ntfy.envs.net/\(relay.commandTopic) body JSON {"kind":"tool","id":"1","name":"get_current_page","arguments":{}}
         Chat to Omar: {"kind":"chat","from":"muse","text":"..."}
-        Listen results/chat: GET https://ntfy.sh/\(relay.eventTopic)/json
+        Listen results/chat: GET https://ntfy.envs.net/\(relay.eventTopic)/json
         Local MCP URL: \(localAddress)
         Authorization: Bearer \(token)
         ملاحظة: الربط التلقائي يعمل بلا نفق ما دام التطبيق مفتوحاً في المقدمة. لا تشارك الرمز؛ الموضوعات مشتقة منه سراً.
@@ -756,7 +756,7 @@ struct MCPSettingsView: View {
                 }
             }
             Section("طريقة الربط مع Muse") {
-                Text("الربط تلقائي الآن وبلا نفق: التطبيق يتصل صادراً إلى ntfy.sh بموضوعين سريين مشتقين من رمز الوصول، فيصل Muse إلى أدوات التطبيق ويرد عليك في نافذته داخل التطبيق.")
+                Text("الربط تلقائي الآن وبلا نفق: التطبيق يتصل صادراً إلى ntfy.envs.net بموضوعين سريين مشتقين من رمز الوصول، فيصل Muse إلى أدوات التطبيق ويرد عليك في نافذته داخل التطبيق.")
                 Text("1. شغّل الخادم من الأعلى (أو افتح نافذة Muse من أيقونتها) واترك التطبيق في المقدمة.")
                 Text("2. أول مرة فقط: اضغط «نسخ معلومات الربط كاملة» والصقها عند Muse في المحادثة. بعدها يعمل الربط تلقائياً عند فتح التطبيق.")
                 Text("النفق (Cloudflare Tunnel أو ngrok على المنفذ \(MCPServerManager.port)) صار اختيارياً لمن يريد MCP المحلي المباشر، وليس مطلوباً للربط التلقائي.")
@@ -776,9 +776,9 @@ struct MCPSettingsView: View {
     }
 }
 
-// MARK: - Automatic relay via ntfy.sh (ربط تلقائي بلا نفق)
+// MARK: - Automatic relay via ntfy.envs.net (ربط تلقائي بلا نفق)
 
-/// الربط التلقائي: التطبيق يتصل صادراً إلى ntfy.sh بموضوعين سريين مشتقين من رمز MCP،
+/// الربط التلقائي: التطبيق يتصل صادراً إلى ntfy.envs.net بموضوعين سريين مشتقين من رمز MCP،
 /// فلا حاجة لنفق (Tunnel) ولا لعنوان عام. Muse ينشر الأوامر/الردود على موضوع cmd،
 /// والتطبيق ينشر النتائج ورسائل عمر على موضوع evt.
 /// اشتقاق الموضوع: base = "civilboard-" + أول 32 حرفاً سداسياً من SHA256(token)
@@ -843,7 +843,7 @@ final class MuseRelayManager: ObservableObject {
     }
 
     private func streamOnce() async throws {
-        var urlString = "https://ntfy.sh/\(commandTopic)/json"
+        var urlString = "https://ntfy.envs.net/\(commandTopic)/json"
         if let lastMessageID {
             urlString += "?since=\(lastMessageID)"
         }
@@ -922,7 +922,7 @@ final class MuseRelayManager: ObservableObject {
 
     /// نشر حمولة JSON إلى موضوع الأحداث (evt) الذي يستمع إليه Muse.
     func publish(_ payload: [String: Any]) async {
-        guard let url = URL(string: "https://ntfy.sh/\(eventTopic)") else { return }
+        guard let url = URL(string: "https://ntfy.envs.net/\(eventTopic)") else { return }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
