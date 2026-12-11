@@ -1,0 +1,605 @@
+import SwiftUI
+import UniformTypeIdentifiers
+import UIKit
+import WebKit
+import PhotosUI
+import ReplayKit
+import AVKit
+import AVFoundation
+import VisionKit
+
+// MARK: - YouTube
+enum YouTubeLink {
+    static var homeURL: URL? { URL(string: "https://m.youtube.com") }
+    static func searchURL(for query: String) -> URL? {
+        let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+        return URL(string: "https://m.youtube.com/results?search_query=\(encoded)")
+    }
+}
+
+struct YouTubeContainerView: UIViewRepresentable {
+    let url: URL?
+    static let inWindowFullscreenJS = #"""
+    (function () {
+      if (window.__cbFS) return; window.__cbFS = true;
+      var cur = null;
+      var st = document.createElement('style');
+      st.textContent =
+        '.__cb_fs{position:fixed!important;top:0!important;left:0!important;right:0!important;bottom:0!important;' +
+        'width:100%!important;height:100%!important;max-width:none!important;max-height:none!important;' +
+        'margin:0!important;z-index:2147483647!important;background:#000!important;}' +
+        '.__cb_fs video,.__cb_fs .html5-video-container{position:absolute!important;top:0!important;left:0!important;' +
+        'width:100%!important;height:100%!important;max-width:none!important;max-height:none!important;margin:0!important;' +
+        'transform:none!important;object-fit:cover!important;}' +
+        '.__cb_anc{transform:none!important;contain:none!important;filter:none!important;overflow:visible!important;' +
+        'perspective:none!important;will-change:auto!important;}' +
+        'html.__cb_root,html.__cb_root body{overflow:hidden!important;}';
+      (document.head || document.documentElement).appendChild(st);
+      function fire(el) { ['fullscreenchange', 'webkitfullscreenchange'].forEach(function (n) { document.dispatchEvent(new Event(n, { bubbles: true })); if (el) el.dispatchEvent(new Event(n, { bubbles: true })); }); window.dispatchEvent(new Event('resize')); }
+      var touched = []; var fitTimer = null;
+      function force(n) { if (!n || !n.style) return; var s = n.style; ['position:absolute', 'top:0', 'left:0', 'right:auto', 'bottom:auto', 'width:100%', 'height:100%', 'max-width:none', 'max-height:none', 'min-width:0', 'min-height:0', 'margin:0', 'transform:none', 'object-fit:cover'].forEach(function (d) { var p = d.split(':'); s.setProperty(p[0], p[1], 'important'); }); if (touched.indexOf(n) < 0) touched.push(n); }
+      function fit() { if (!cur) return; var list = cur.querySelectorAll('video, .html5-video-container'); for (var i = 0; i < list.length; i++) force(list[i]); }
+      function unfit() { for (var i = 0; i < touched.length; i++) { var s = touched[i].style; ['position', 'top', 'left', 'right', 'bottom', 'width', 'height', 'max-width', 'max-height', 'min-width', 'min-height', 'margin', 'transform', 'object-fit'].forEach(function (p) { s.removeProperty(p); }); } touched = []; if (fitTimer) { clearInterval(fitTimer); fitTimer = null; } }
+      window.__cbFit = function () { fit(); var v = document.querySelector('video'); if (v && !cur) { v.style.setProperty('width', '100%', 'important'); v.style.setProperty('height', '100%', 'important'); v.style.setProperty('object-fit', 'cover', 'important'); } };
+      window.addEventListener('resize', function () { window.__cbFit(); });
+      if (window.visualViewport) window.visualViewport.addEventListener('resize', function () { window.__cbFit(); });
+      function enter(el) { if (cur) exit(); cur = el; el.classList.add('__cb_fs'); fit(); if (!fitTimer) fitTimer = setInterval(fit, 250); for (var a = el.parentElement; a; a = a.parentElement) a.classList.add('__cb_anc'); document.documentElement.classList.add('__cb_root'); fire(el); return Promise.resolve(); }
+      function exit() { if (!cur) return Promise.resolve(); var el = cur; cur = null; unfit(); el.classList.remove('__cb_fs'); var anc = document.querySelectorAll('.__cb_anc'); for (var i = 0; i < anc.length; i++) anc[i].classList.remove('__cb_anc'); document.documentElement.classList.remove('__cb_root'); fire(el); return Promise.resolve(); }
+      function def(obj, name, getter) { try { Object.defineProperty(obj, name, { get: getter, configurable: true }); } catch (e) {} }
+      Element.prototype.requestFullscreen = function () { return enter(this); };
+      Element.prototype.webkitRequestFullscreen = Element.prototype.requestFullscreen;
+      Element.prototype.webkitRequestFullScreen = Element.prototype.requestFullscreen;
+      document.exitFullscreen = exit; document.webkitExitFullscreen = exit; document.webkitCancelFullScreen = exit;
+      def(document, 'fullscreenEnabled', function () { return true; }); def(document, 'webkitFullscreenEnabled', function () { return true; });
+      def(document, 'fullscreenElement', function () { return cur; }); def(document, 'webkitFullscreenElement', function () { return cur; }); def(document, 'webkitCurrentFullScreenElement', function () { return cur; });
+      def(document, 'webkitIsFullScreen', function () { return !!cur; });
+      HTMLVideoElement.prototype.webkitEnterFullscreen = function () { var box = this.closest('#movie_player, .html5-video-player') || this.parentElement || this; return enter(box); };
+      HTMLVideoElement.prototype.webkitExitFullscreen = exit;
+    })();
+    """#
+    func makeUIView(context: Context) -> WKWebView { YouTubeSession.shared.webView }
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        // الفيديو يملأ النافذة دائماً: نثبّت حجم الـ WebView على حجم الحاوية الحالي.
+        if let superview = webView.superview, superview.bounds.size != .zero, webView.frame != superview.bounds {
+            webView.frame = superview.bounds
+        }
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    }
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: WKWebView, context: Context) -> CGSize? {
+        let size = CGSize(width: proposal.width ?? 350, height: proposal.height ?? 197)
+        if uiView.frame.size != size { uiView.frame = CGRect(origin: .zero, size: size) }
+        return size
+    }
+}
+
+@MainActor
+final class YouTubeSession: NSObject, WKScriptMessageHandler {
+    static let shared = YouTubeSession()
+    private enum Key { static let url = "CivilBoard.YT.URL"; static let time = "CivilBoard.YT.Time"; static let offX = "CivilBoard.YT.OffsetX"; static let offY = "CivilBoard.YT.OffsetY"; static let scale = "CivilBoard.YT.Scale" }
+    private static let stateJS = #"""
+    (function () {
+      if (window.__cbState) return; window.__cbState = true;
+      function report() { try { var v = document.querySelector('video'); window.webkit.messageHandlers.ytstate.postMessage({ url: location.href, t: v ? v.currentTime : 0, hasVideo: !!v }); } catch (e) {} }
+      function maxQuality() { try { var p = document.getElementById('movie_player'); if (!p || !p.getAvailableQualityLevels) return; var levels = p.getAvailableQualityLevels() || []; var best = null; for (var i = 0; i < levels.length; i++) { if (levels[i] !== 'auto') { best = levels[i]; break; } } if (!best) return; if (p.getPlaybackQuality && p.getPlaybackQuality() === best) return; if (p.setPlaybackQualityRange) p.setPlaybackQualityRange(best, best); if (p.setPlaybackQuality) p.setPlaybackQuality(best); } catch (e) {} }
+      setInterval(report, 2000); setInterval(maxQuality, 1500); document.addEventListener('visibilitychange', report); window.addEventListener('pagehide', report);
+    })();
+    """#
+    lazy var webView: WKWebView = {
+        let config = WKWebViewConfiguration(); config.websiteDataStore = .default(); config.allowsInlineMediaPlayback = true; config.mediaTypesRequiringUserActionForPlayback = []; config.allowsPictureInPictureMediaPlayback = true; config.preferences.isElementFullscreenEnabled = false; config.applicationNameForUserAgent = "Version/17.4 Mobile/15E148 Safari/604.1"
+        let ucc = config.userContentController; ucc.add(WeakScriptHandler(self), name: "ytstate")
+        ucc.addUserScript(WKUserScript(source: YouTubeContainerView.inWindowFullscreenJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        ucc.addUserScript(WKUserScript(source: Self.stateJS, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        let wv = WKWebView(frame: .zero, configuration: config); wv.isOpaque = true; wv.backgroundColor = .black; wv.scrollView.backgroundColor = .black; wv.scrollView.bounces = false; wv.scrollView.contentInsetAdjustmentBehavior = .never; wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]; wv.allowsBackForwardNavigationGestures = true
+        if let url = startURL() { wv.load(URLRequest(url: url)) }; return wv
+    }()
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any], let urlString = body["url"] as? String else { return }
+        let t = (body["t"] as? Double) ?? 0; let hasVideo = (body["hasVideo"] as? Bool) ?? false
+        Task { @MainActor in let d = UserDefaults.standard; d.set(urlString, forKey: Key.url); if hasVideo, urlString.contains("/watch") || urlString.contains("/shorts") { d.set(t, forKey: Key.time) } else { d.set(0.0, forKey: Key.time) } }
+    }
+    func startURL() -> URL? {
+        let d = UserDefaults.standard; guard let saved = d.string(forKey: Key.url), var comps = URLComponents(string: saved), (comps.host ?? "").contains("youtube.com") else { return YouTubeLink.homeURL }
+        let t = Int(d.double(forKey: Key.time)); if t > 2, (comps.path.hasPrefix("/watch")) { var items = (comps.queryItems ?? []).filter { $0.name != "t" && $0.name != "start" }; items.append(URLQueryItem(name: "t", value: "\(t)s")); comps.queryItems = items }
+        return comps.url ?? YouTubeLink.homeURL
+    }
+    func refreshLayout() { webView.setNeedsLayout(); webView.layoutIfNeeded(); webView.evaluateJavaScript("window.dispatchEvent(new Event('resize')); if (window.__cbFit) window.__cbFit();", completionHandler: nil) }
+    func pause() { webView.evaluateJavaScript("var v=document.querySelector('video'); if(v){v.pause();}", completionHandler: nil) }
+    func search(query: String) { if let url = YouTubeLink.searchURL(for: query) { webView.load(URLRequest(url: url)) } }
+    nonisolated static func loadOffset() -> CGSize { let d = UserDefaults.standard; return CGSize(width: d.double(forKey: Key.offX), height: d.double(forKey: Key.offY)) }
+    nonisolated static func loadScale() -> CGFloat { let v = UserDefaults.standard.double(forKey: Key.scale); return v > 0 ? CGFloat(v) : 1.0 }
+    nonisolated static func saveWindow(offset: CGSize, scale: CGFloat) { let d = UserDefaults.standard; d.set(Double(offset.width), forKey: Key.offX); d.set(Double(offset.height), forKey: Key.offY); d.set(Double(scale), forKey: Key.scale) }
+}
+
+@MainActor
+final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
+    private weak var target: WKScriptMessageHandler?
+    init(_ target: WKScriptMessageHandler) { self.target = target }
+    func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) { target?.userContentController(c, didReceive: m) }
+}
+
+struct FloatingYouTubeView: View {
+    @Binding var isPresented: Bool
+    @State private var offset = YouTubeSession.loadOffset()
+    @State private var dragOffset = YouTubeSession.loadOffset()
+    @State private var scale: CGFloat = YouTubeSession.loadScale()
+    @State private var lastScale: CGFloat = YouTubeSession.loadScale()
+    @State private var showSearch = false
+    @State private var searchQuery = ""
+    private let baseWidth: CGFloat = 350
+    private let topBarHeight: CGFloat = 32
+
+    var body: some View {
+        if isPresented {
+            GeometryReader { geo in
+                // العرض محصور داخل الشاشة، والفيديو يملأ هذا العرض بالكامل دائماً.
+                let maxScale = max(geo.size.width / baseWidth, 0.5)
+                let width = baseWidth * min(max(scale, 0.5), maxScale)
+                let height = (width * 9 / 16) + topBarHeight
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 10, weight: .bold)).foregroundStyle(.gray).padding(.leading, 8).contentShape(Rectangle())
+                            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                                // تكبير/تصغير مباشر من موضع البداية دون إعادة تخطيط أو حفظ أثناء السحب.
+                                let newScale = lastScale + (-value.translation.width / 200)
+                                scale = max(0.5, min(newScale, maxScale))
+                            }.onEnded { _ in
+                                lastScale = scale
+                                offset = clamped(offset, containerSize: geo.size, windowSize: CGSize(width: width, height: height))
+                                dragOffset = offset
+                                YouTubeSession.saveWindow(offset: offset, scale: scale)
+                                YouTubeSession.shared.refreshLayout()
+                            })
+                        Spacer()
+                        Button { showSearch = true } label: { Image(systemName: "magnifyingglass").font(.system(size: 14)).foregroundStyle(.gray) }
+                        Capsule().fill(Color.gray.opacity(0.5)).frame(width: 40, height: 4)
+                        Spacer()
+                        Button { YouTubeSession.shared.pause(); isPresented = false } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 14)).foregroundStyle(.gray) }.padding(.trailing, 8)
+                    }
+                    .frame(height: topBarHeight).background(Color(uiColor: .secondarySystemBackground)).contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                        // تتبّع الإصبع 1:1 من موضع بداية السحب، بلا حفظ/قصّ أثناء الحركة (كانا يسببان الارتجاف).
+                        offset = CGSize(width: dragOffset.width + value.translation.width, height: dragOffset.height + value.translation.height)
+                    }.onEnded { _ in
+                        offset = clamped(offset, containerSize: geo.size, windowSize: CGSize(width: width, height: height))
+                        dragOffset = offset
+                        YouTubeSession.saveWindow(offset: offset, scale: scale)
+                    })
+                    YouTubeContainerView(url: YouTubeLink.homeURL)
+                        .frame(width: width, height: width * 9 / 16)
+                        .clipped()
+                        .background(Color.black)
+                }
+                .frame(width: width, height: height).clipShape(RoundedRectangle(cornerRadius: 12))
+                .background(RoundedRectangle(cornerRadius: 12).fill(Color.black).shadow(color: .black.opacity(0.3), radius: 10, y: 5))
+                .position(x: (geo.size.width / 2) + offset.width, y: (geo.size.height / 2) + offset.height)
+                .onAppear {
+                    offset = clamped(offset, containerSize: geo.size, windowSize: CGSize(width: width, height: height))
+                    dragOffset = offset
+                    YouTubeSession.shared.refreshLayout()
+                }
+            }
+            .environment(\.layoutDirection, .leftToRight).transition(.opacity)
+            .overlay {
+                if showSearch {
+                    VStack(spacing: 0) {
+                        Spacer()
+                        HStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass").foregroundStyle(.gray)
+                            Text(searchQuery.isEmpty ? "اكتب كلمة البحث" : searchQuery).font(.system(size: 20)).foregroundStyle(searchQuery.isEmpty ? Color.gray : Color.black).lineLimit(2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 12).background(Color.white)
+                        GlobalKeyboardView(text: $searchQuery, title: "البحث في يوتيوب") { if !searchQuery.isEmpty { YouTubeSession.shared.search(query: searchQuery) }; showSearch = false; searchQuery = "" } }.zIndex(200)
+                }
+            }
+        }
+    }
+    private func clamped(_ proposed: CGSize, containerSize: CGSize, windowSize: CGSize) -> CGSize {
+        let maxX = max(0, (containerSize.width - windowSize.width) / 2)
+        let maxY = max(0, (containerSize.height - windowSize.height) / 2)
+        return CGSize(width: min(max(proposed.width, -maxX), maxX), height: min(max(proposed.height, -maxY), maxY))
+    }
+}
+
+// MARK: - Camera & Photos
+struct BoardDocumentScanner: UIViewControllerRepresentable {
+    let onScan: ([UIImage]) -> Void; let onCancel: () -> Void
+    func makeUIViewController(context: Context) -> VNDocumentCameraViewController { let scanner = VNDocumentCameraViewController(); scanner.delegate = context.coordinator; return scanner }
+    func updateUIViewController(_ uiViewController: VNDocumentCameraViewController, context: Context) {}
+    func makeCoordinator() -> Coordinator { Coordinator(onScan: onScan, onCancel: onCancel) }
+    class Coordinator: NSObject, VNDocumentCameraViewControllerDelegate {
+        let onScan: ([UIImage]) -> Void; let onCancel: () -> Void
+        init(onScan: @escaping ([UIImage]) -> Void, onCancel: @escaping () -> Void) { self.onScan = onScan; self.onCancel = onCancel }
+        func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFinishWith scan: VNDocumentCameraScan) { var images: [UIImage] = []; for i in 0..<scan.pageCount { images.append(scan.imageOfPage(at: i)) }; onScan(images); controller.dismiss(animated: true) }
+        func documentCameraViewControllerDidCancel(_ controller: VNDocumentCameraViewController) { onCancel(); controller.dismiss(animated: true) }
+        func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFailWithError error: Error) { onCancel(); controller.dismiss(animated: true) }
+    }
+}
+
+struct BoardPhotoImporter: UIViewControllerRepresentable {
+    let onPick: (UIImage) -> Void; var onReject: () -> Void = {}
+    func makeUIViewController(context: Context) -> PHPickerViewController {
+        var configuration = PHPickerConfiguration(photoLibrary: .shared()); configuration.filter = .images; configuration.selectionLimit = 1; configuration.preferredAssetRepresentationMode = .current
+        let controller = PHPickerViewController(configuration: configuration); controller.delegate = context.coordinator; return controller
+    }
+    func updateUIViewController(_ controller: PHPickerViewController, context: Context) {}
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick, onReject: onReject) }
+    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        private let onPick: (UIImage) -> Void; private let onReject: () -> Void
+        init(onPick: @escaping (UIImage) -> Void, onReject: @escaping () -> Void) { self.onPick = onPick; self.onReject = onReject }
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            picker.dismiss(animated: true); guard let provider = results.first?.itemProvider else { return }
+            let pngType = UTType.png.identifier
+            let handler = onPick; let reject = onReject
+            guard provider.hasItemConformingToTypeIdentifier(pngType) else {
+                guard provider.canLoadObject(ofClass: UIImage.self) else { DispatchQueue.main.async { reject() }; return }
+                provider.loadObject(ofClass: UIImage.self) { object, _ in DispatchQueue.main.async { guard let image = object as? UIImage else { reject(); return }; handler(image) } }
+                return
+            }
+            provider.loadDataRepresentation(forTypeIdentifier: pngType) { data, _ in DispatchQueue.main.async { guard let data, let image = UIImage(data: data) else { reject(); return }; handler(image) } }
+        }
+    }
+}
+
+struct BoardCameraCapture: UIViewControllerRepresentable {
+    let onCapture: (UIImage) -> Void
+    let onCancel: () -> Void
+    
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.mediaTypes = [UTType.image.identifier]
+        picker.cameraCaptureMode = .photo
+        picker.cameraDevice = .rear
+        picker.allowsEditing = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+    
+    func updateUIViewController(_ controller: UIImagePickerController, context: Context) {}
+    func makeCoordinator() -> Coordinator { Coordinator(onCapture: onCapture, onCancel: onCancel) }
+    
+    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        private let onCapture: (UIImage) -> Void
+        private let onCancel: () -> Void
+        init(onCapture: @escaping (UIImage) -> Void, onCancel: @escaping () -> Void) { self.onCapture = onCapture; self.onCancel = onCancel }
+        func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            if let image = info[.originalImage] as? UIImage { onCapture(image) } else { onCancel() }
+        }
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { onCancel() }
+    }
+}
+
+// MARK: - Screen Recording
+struct ScreenRecording: Identifiable, Equatable {
+    let url: URL; let createdAt: Date; let fileSize: Int64
+    var id: URL { url }
+    var displayName: String { url.deletingPathExtension().lastPathComponent }
+    var sizeDescription: String { ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file) }
+    var dateDescription: String { let formatter = DateFormatter(); formatter.locale = Locale(identifier: "ar"); formatter.dateStyle = .medium; formatter.timeStyle = .short; return formatter.string(from: createdAt) }
+}
+
+@MainActor
+final class ScreenRecorder: ObservableObject {
+    @Published private(set) var isRecording = false
+    @Published private(set) var isBusy = false
+    @Published private(set) var recordings: [ScreenRecording] = []
+    @Published var microphoneEnabled = true
+    @Published var errorMessage: String?
+    private let folderName = "CivilBoard/Recordings"
+    
+    init() { createFolderIfNeeded(); reload(); isRecording = RPScreenRecorder.shared().isRecording }
+    private var folderURL: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent(folderName, isDirectory: true) }
+    private func createFolderIfNeeded() { try? FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true) }
+    private func newRecordingURL() -> URL { let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.dateFormat = "yyyy-MM-dd-HHmmss"; let name = "CivilBoard-\(formatter.string(from: Date()))"; return folderURL.appendingPathComponent(name).appendingPathExtension("mp4") }
+    
+    func reload() {
+        createFolderIfNeeded(); let manager = FileManager.default
+        let urls = (try? manager.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: [.creationDateKey, .fileSizeKey], options: [.skipsHiddenFiles])) ?? []
+        recordings = urls.filter { $0.pathExtension.lowercased() == "mp4" || $0.pathExtension.lowercased() == "mov" }.map { url in let values = try? url.resourceValues(forKeys: [.creationDateKey, .fileSizeKey]); return ScreenRecording(url: url, createdAt: values?.creationDate ?? Date(), fileSize: Int64(values?.fileSize ?? 0)) }.sorted { $0.createdAt > $1.createdAt }
+    }
+    
+    func deleteRecording(_ recording: ScreenRecording) { try? FileManager.default.removeItem(at: recording.url); reload() }
+    
+    func startRecording() {
+        let recorder = RPScreenRecorder.shared()
+        guard recorder.isAvailable else { errorMessage = "تسجيل الشاشة غير متاح الآن على هذا الجهاز."; return }
+        guard !recorder.isRecording, !isBusy else { return }
+        isBusy = true
+        if microphoneEnabled {
+            Task { @MainActor in
+                let granted = await Self.requestMicrophonePermission()
+                if !granted { self.isBusy = false; self.errorMessage = "إذن المايكروفون مرفوض. فعّله من الإعدادات > الخصوصية > المايكروفون."; return }
+                self.configureAudioSession(); self.beginScreenRecording()
+            }
+            return
+        }
+        beginScreenRecording()
+    }
+    
+    private static func requestMicrophonePermission() async -> Bool { await withCheckedContinuation { cont in AVAudioApplication.requestRecordPermission { cont.resume(returning: $0) } } }
+    private func configureAudioSession() { do { let session = AVAudioSession.sharedInstance(); try session.setCategory(.playAndRecord, mode: .videoRecording, options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]); try session.setActive(true); if let builtIn = session.availableInputs?.first(where: { $0.portType == .builtInMic }) { try session.setPreferredInput(builtIn); if let front = builtIn.dataSources?.first(where: { $0.orientation == .front }) ?? builtIn.dataSources?.first { try? front.setPreferredPolarPattern(.omnidirectional); try builtIn.setPreferredDataSource(front) } } } catch { print("Failed to set audio session: \(error)") } }
+    func showMicrophoneModes() { AVCaptureDevice.showSystemUserInterface(.microphoneModes) }
+    private func beginScreenRecording() {
+        let recorder = RPScreenRecorder.shared(); recorder.isMicrophoneEnabled = microphoneEnabled
+        recorder.startRecording { [weak self] error in
+            Task { @MainActor in guard let self else { return }; self.isBusy = false; if let error { self.isRecording = false; self.errorMessage = error.localizedDescription } else { self.isRecording = true } }
+        }
+    }
+    func stopRecording() {
+        let recorder = RPScreenRecorder.shared(); guard recorder.isRecording, !isBusy else { return }
+        isBusy = true; createFolderIfNeeded(); let outputURL = newRecordingURL()
+        recorder.stopRecording(withOutput: outputURL) { [weak self] error in
+            Task { @MainActor in guard let self else { return }; self.isBusy = false; self.isRecording = false; try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation); if let error { self.errorMessage = error.localizedDescription } else if self.microphoneEnabled { let asset = AVURLAsset(url: outputURL); if let tracks = try? await asset.loadTracks(withMediaType: .audio), tracks.isEmpty { self.errorMessage = "تم الحفظ لكن المقطع لا يحتوي مسار صوت." } }; self.reload() }
+        }
+    }
+    func toggleRecording() { if isRecording { stopRecording() } else { startRecording() } }
+}
+
+struct RecordingLibraryView: View {
+    @ObservedObject var recorder: ScreenRecorder; @Environment(\.dismiss) private var dismiss
+    @State private var playerURL: URL?; @State private var shareURL: URL?; @State private var showShareSheet = false
+    var body: some View {
+        NavigationStack {
+            List {
+                Section { recordButton; Toggle("تسجيل صوت المايكروفون", isOn: $recorder.microphoneEnabled).disabled(recorder.isRecording); Button("وضع المايكروفون (إلغاء الضوضاء)") { recorder.showMicrophoneModes() } } footer: { Text("يسجّل الشاشة كاملة. أوقف التسجيل ليُحفظ المقطع هنا.") }
+                Section("التسجيلات") { if recorder.recordings.isEmpty { Text("لا توجد تسجيلات بعد.").foregroundStyle(.secondary) } else { ForEach(recorder.recordings) { recording in recordingRow(recording) } } }
+            }
+            .navigationTitle("التسجيل").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("إغلاق") { dismiss() } }; ToolbarItem(placement: .primaryAction) { Button { recorder.reload() } label: { Image(systemName: "arrow.clockwise") } } }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
+        .sheet(isPresented: Binding(get: { playerURL != nil }, set: { if !$0 { playerURL = nil } })) { if let playerURL { RecordingPlayerView(url: playerURL, recorder: recorder) } }
+        .sheet(isPresented: $showShareSheet) { if let shareURL { PageListShareSheet(items: [shareURL]) } }
+        .alert("Board", isPresented: Binding(get: { recorder.errorMessage != nil }, set: { if !$0 { recorder.errorMessage = nil } })) { Button("حسناً", role: .cancel) {} } message: { Text(recorder.errorMessage ?? "") }
+    }
+    private var recordButton: some View { Button { recorder.toggleRecording() } label: { HStack(spacing: 10) { Image(systemName: recorder.isRecording ? "stop.circle.fill" : "record.circle").font(.system(size: 20)).foregroundStyle(recorder.isRecording ? Color.red : Color.accentColor); Text(recorder.isRecording ? "إيقاف التسجيل" : "بدء التسجيل"); Spacer(); if recorder.isBusy { ProgressView() } } }.disabled(recorder.isBusy) }
+    private func recordingRow(_ recording: ScreenRecording) -> some View {
+        HStack(spacing: 12) { Image(systemName: "film").font(.system(size: 20)).foregroundStyle(.secondary); VStack(alignment: .leading, spacing: 3) { Text(recording.displayName).font(.subheadline).lineLimit(1); Text("\(recording.dateDescription) · \(recording.sizeDescription)").font(.caption).foregroundStyle(.secondary) }; Spacer() }
+            .contentShape(Rectangle()).onTapGesture { playerURL = recording.url }
+            .swipeActions(edge: .leading, allowsFullSwipe: false) { Button { shareURL = recording.url; showShareSheet = true } label: { Label("مشاركة", systemImage: "square.and.arrow.up") }.tint(.blue) }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) { Button(role: .destructive) { recorder.deleteRecording(recording) } label: { Label("حذف", systemImage: "trash") } }
+    }
+}
+
+extension ScreenRecorder {
+    /// ينشئ مقطعاً جديداً من مجالات زمنية للمقطع الأصلي (قص / تقطيع / حذف جزء) ويحفظه في مجلد التسجيلات.
+    @discardableResult
+    func exportClip(from url: URL, ranges: [CMTimeRange], suffix: String) async -> URL? {
+        let usable: [CMTimeRange] = ranges.filter { $0.duration.seconds > 0.1 }
+        guard !usable.isEmpty else { errorMessage = "المجال المحدد فارغ."; return nil }
+        let asset = AVURLAsset(url: url)
+        let composition = AVMutableComposition()
+        do {
+            let videoTracks = try await asset.loadTracks(withMediaType: .video)
+            let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+            let videoTrack = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
+            let audioTrack = audioTracks.isEmpty ? nil : composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+            if let source = videoTracks.first { videoTrack?.preferredTransform = try await source.load(.preferredTransform) }
+            var cursor = CMTime.zero
+            for range in usable {
+                if let source = videoTracks.first { try videoTrack?.insertTimeRange(range, of: source, at: cursor) }
+                if let source = audioTracks.first { try audioTrack?.insertTimeRange(range, of: source, at: cursor) }
+                cursor = CMTimeAdd(cursor, range.duration)
+            }
+            guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else { errorMessage = "تعذّر تجهيز التصدير."; return nil }
+            let folder = url.deletingLastPathComponent()
+            let name = "\(url.deletingPathExtension().lastPathComponent)-\(suffix)-\(Int(Date().timeIntervalSince1970) % 100000)"
+            let output = folder.appendingPathComponent(name).appendingPathExtension("mp4")
+            try await session.export(to: output, as: .mp4)
+            reload()
+            return output
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+}
+
+struct RecordingPlayerView: View {
+    let url: URL
+    var recorder: ScreenRecorder? = nil
+    @Environment(\.dismiss) private var dismiss
+    @State private var player: AVPlayer?
+    @State private var duration: Double = 0
+    @State private var current: Double = 0
+    @State private var markStart: Double?
+    @State private var markEnd: Double?
+    @State private var isScrubbing = false
+    @State private var timeObserver: Any?
+    @State private var busy = false
+    @State private var status: String?
+    
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 10) {
+                VideoPlayer(player: player)
+                if duration > 0 {
+                    VStack(spacing: 6) {
+                        Slider(value: Binding(get: { current }, set: { current = $0 }), in: 0...max(duration, 0.1), onEditingChanged: { editing in
+                            isScrubbing = editing
+                            if !editing { seek(to: current) }
+                        })
+                        HStack {
+                            Text(format(current)).monospacedDigit()
+                            Spacer()
+                            Text(format(duration)).monospacedDigit()
+                        }.font(.caption).foregroundStyle(.secondary)
+                    }.padding(.horizontal)
+                }
+                if recorder != nil { editControls }
+                if let status { Text(status).font(.footnote).foregroundStyle(.secondary).padding(.horizontal) }
+            }
+            .padding(.bottom, 8)
+            .navigationTitle(url.deletingPathExtension().lastPathComponent).navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("إغلاق") { dismiss() } } }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
+        .onAppear {
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback); try? AVAudioSession.sharedInstance().setActive(true)
+            let p = AVPlayer(url: url); player = p
+            timeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.2, preferredTimescale: 600), queue: .main) { time in if !isScrubbing { current = time.seconds } }
+            p.play()
+        }
+        .onDisappear {
+            if let observer = timeObserver { player?.removeTimeObserver(observer); timeObserver = nil }
+            player?.pause(); player = nil
+        }
+        .task { if let value = try? await AVURLAsset(url: url).load(.duration).seconds, value.isFinite { duration = value } }
+    }
+    
+    private var editControls: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Button { markStart = current; player?.pause() } label: { Label(markStart.map { "البداية \(format($0))" } ?? "تحديد البداية", systemImage: "arrow.right.to.line") }
+                Button { markEnd = current; player?.pause() } label: { Label(markEnd.map { "النهاية \(format($0))" } ?? "تحديد النهاية", systemImage: "arrow.left.to.line") }
+                Button { markStart = nil; markEnd = nil } label: { Image(systemName: "xmark.circle") }
+            }.buttonStyle(.bordered).font(.footnote)
+            HStack(spacing: 8) {
+                Button { trimSelection() } label: { Label("قص", systemImage: "scissors") }
+                Button { splitAtPlayhead() } label: { Label("تقطيع", systemImage: "rectangle.split.2x1") }
+                Button(role: .destructive) { removeSelection() } label: { Label("حذف الجزء", systemImage: "trash") }
+            }.buttonStyle(.borderedProminent).font(.footnote)
+            if busy { ProgressView() }
+        }.disabled(busy).padding(.horizontal)
+    }
+    
+    private func range(_ a: Double, _ b: Double) -> CMTimeRange { CMTimeRange(start: CMTime(seconds: a, preferredTimescale: 600), end: CMTime(seconds: b, preferredTimescale: 600)) }
+    private func selection() -> (Double, Double) { let a = markStart ?? 0; let b = markEnd ?? duration; return (min(a, b), max(a, b)) }
+    private func seek(to seconds: Double) { player?.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) }
+    private func format(_ seconds: Double) -> String { let total = max(Int(seconds.rounded()), 0); return String(format: "%d:%02d", total / 60, total % 60) }
+    
+    private func run(_ message: String, _ job: @escaping (ScreenRecorder) async -> Bool) {
+        guard let recorder else { return }
+        busy = true; status = nil
+        Task { let ok = await job(recorder); busy = false; status = ok ? message : "لم يتم إنشاء مقطع جديد." }
+    }
+    
+    /// قص: يحتفظ بالجزء المحدد فقط في مقطع جديد.
+    private func trimSelection() {
+        let (a, b) = selection()
+        run("تم حفظ المقطع المقصوص في قائمة التسجيلات.") { await $0.exportClip(from: url, ranges: [range(a, b)], suffix: "cut") != nil }
+    }
+    
+    /// تقطيع: يقسم المقطع عند موضع التشغيل الحالي إلى مقطعين.
+    private func splitAtPlayhead() {
+        let t = current
+        guard t > 0.3, t < duration - 0.3 else { status = "ضع المؤشر داخل المقطع ثم اضغط تقطيع."; return }
+        run("تم تقطيع المقطع إلى جزئين في قائمة التسجيلات.") { recorder in
+            let first = await recorder.exportClip(from: url, ranges: [range(0, t)], suffix: "part1")
+            let second = await recorder.exportClip(from: url, ranges: [range(t, duration)], suffix: "part2")
+            return first != nil && second != nil
+        }
+    }
+    
+    /// حذف الجزء المحدد وإبقاء الباقي في مقطع جديد.
+    private func removeSelection() {
+        let (a, b) = selection()
+        run("تم حفظ المقطع بعد حذف الجزء المحدد.") { await $0.exportClip(from: url, ranges: [range(0, a), range(b, duration)], suffix: "edit") != nil }
+    }
+}
+
+// MARK: - Audio anchors (تسجيل صوتي على سطر)
+
+/// أيقونة التسجيل الصوتي في الشريط هي نفسها أيقونة المرساة على السطر.
+enum AudioAnchorIcon {
+    static let systemName = "mic.circle.fill"
+}
+
+@MainActor
+final class AudioAnchorRecorder: ObservableObject {
+    static let shared = AudioAnchorRecorder()
+    @Published private(set) var isRecording = false
+    @Published private(set) var playingFileName: String?
+    @Published var errorMessage: String?
+
+    private var recorder: AVAudioRecorder?
+    private var player: AVAudioPlayer?
+    private var pendingFileName: String?
+
+    private var folderURL: URL {
+        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let folder = base.appendingPathComponent("CivilBoard/AudioAnchors", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+
+    func fileURL(for fileName: String) -> URL { folderURL.appendingPathComponent(fileName) }
+
+    /// يبدأ التسجيل أو يوقفه؛ عند الإيقاف يعيد اسم الملف لوضعه مرساةً على سطر.
+    func toggleRecording(onFinished: @escaping (String) -> Void) {
+        if isRecording {
+            recorder?.stop()
+            recorder = nil
+            isRecording = false
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            if let pendingFileName { onFinished(pendingFileName) }
+            pendingFileName = nil
+            return
+        }
+        Task { @MainActor in
+            let granted = await withCheckedContinuation { cont in
+                AVAudioApplication.requestRecordPermission { cont.resume(returning: $0) }
+            }
+            guard granted else {
+                errorMessage = "إذن المايكروفون مرفوض. فعّله من الإعدادات > الخصوصية > المايكروفون."
+                return
+            }
+            do {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP])
+                try session.setActive(true)
+                let fileName = "anchor-\(UUID().uuidString).m4a"
+                let settings: [String: Any] = [
+                    AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+                    AVSampleRateKey: 44100,
+                    AVNumberOfChannelsKey: 1,
+                    AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
+                ]
+                let newRecorder = try AVAudioRecorder(url: fileURL(for: fileName), settings: settings)
+                newRecorder.prepareToRecord()
+                guard newRecorder.record() else {
+                    errorMessage = "تعذّر بدء التسجيل الصوتي."
+                    return
+                }
+                recorder = newRecorder
+                pendingFileName = fileName
+                isRecording = true
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// النقر على المرساة: تشغيل، والنقر مرة أخرى: إيقاف.
+    func togglePlayback(fileName: String) {
+        if playingFileName == fileName {
+            player?.stop()
+            player = nil
+            playingFileName = nil
+            return
+        }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default)
+            try session.setActive(true)
+            let newPlayer = try AVAudioPlayer(contentsOf: fileURL(for: fileName))
+            newPlayer.prepareToPlay()
+            newPlayer.play()
+            player = newPlayer
+            playingFileName = fileName
+            let duration = newPlayer.duration
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(max(duration, 0.1) * 1_000_000_000))
+                if playingFileName == fileName { playingFileName = nil; player = nil }
+            }
+        } catch {
+            errorMessage = "تعذّر تشغيل التسجيل."
+            playingFileName = nil
+        }
+    }
+
+    func deleteFile(_ fileName: String) {
+        if playingFileName == fileName { player?.stop(); player = nil; playingFileName = nil }
+        try? FileManager.default.removeItem(at: fileURL(for: fileName))
+    }
+}
