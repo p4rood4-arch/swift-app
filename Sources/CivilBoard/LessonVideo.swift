@@ -72,10 +72,8 @@ final class LessonVideoRecorder: ObservableObject {
         cancelRequested = false
         progress = 0
         statusMessage = "جارٍ تجهيز الشرح…"
-        ClaudeCallState.shared.setSpeaking(true)
         defer {
             isRendering = false
-            ClaudeCallState.shared.setSpeaking(false)
         }
 
         // سطور OCR بصناديقها لمطابقة point_text مع مواضعها في الصفحة.
@@ -229,6 +227,7 @@ extension LessonVideoRecorder {
     /// يرسم كلاماً عربياً إلى عينات PCM أحادية 44.1kHz دون تشغيله على السماعة.
     static func synthesizePCM(text: String) async -> [Float] {
         let synthesizer = AVSpeechSynthesizer()
+        synthesizer.usesApplicationAudioSession = false // لا يلمس جلسة صوت المكالمة
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = AVSpeechSynthesisVoice(language: "ar-SA")
             ?? AVSpeechSynthesisVoice.speechVoices().first { $0.language.hasPrefix("ar") }
