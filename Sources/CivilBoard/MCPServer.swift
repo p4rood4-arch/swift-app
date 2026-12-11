@@ -2341,8 +2341,11 @@ struct MuseChatPanelView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .overlay(alignment: .leading) { sideMoveGrip }
         .overlay(alignment: .trailing) { sideMoveGrip }
-        .overlay(alignment: .bottomTrailing) { resizeHandle(leading: false) }
-        .overlay(alignment: .bottomLeading) { resizeHandle(leading: true) }
+        // Panel content is RTL, so .bottomLeading is the physical bottom-RIGHT
+        // corner (trailing edge resize) and .bottomTrailing is physical
+        // bottom-LEFT (leading edge resize). Map to physical edges.
+        .overlay(alignment: .bottomLeading) { resizeHandle(leading: false) }
+        .overlay(alignment: .bottomTrailing) { resizeHandle(leading: true) }
         .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
         .environment(\.layoutDirection, .rightToLeft)
         .sheet(isPresented: $showSettings) {

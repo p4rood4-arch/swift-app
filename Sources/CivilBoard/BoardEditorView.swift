@@ -191,6 +191,10 @@ struct BoardEditorView: View {
                         clampMuseFrame(width: newSize.width, height: newSize.height)
                     }
                 }
+                // Physical coordinates always: x=0 is the physical LEFT edge,
+                // even though the app environment is RTL (which flipped .position).
+                // The panel re-applies RTL internally for its Arabic content.
+                .environment(\.layoutDirection, .leftToRight)
             }
         }
         .preferredColorScheme(.light)
