@@ -513,6 +513,9 @@ struct BoardPageEditor: View {
             }
             
             if tool == .mouse { MousePointerOverlay(controller: pointerController, mousePointerSize: mousePointerSize) }
+            // مؤشر Muse: يشير بالماوس إلى النص أثناء الشرح (عبر MCP/الترحيل)
+            ClaudePointerOverlay(documentID: documentID, pageIndex: pageIndex, pageSize: page.pageSize)
+                .zIndex(1100)
         }
         .frame(width: page.pageSize.width, height: page.pageSize.height)
         .coordinateSpace(name: BoardPageSpace.name)

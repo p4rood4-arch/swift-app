@@ -22,6 +22,122 @@ struct MCPToolError: Error {
     let message: String
 }
 
+// MARK: - Muse pointer (مؤشر Muse يشير إلى النص أثناء الشرح)
+
+/// حالة مؤشر Muse: مستطيلات بإحداثيات الصفحة (نقاط الصفحة قبل scaleEffect العرض).
+@MainActor
+final class ClaudePointerState: ObservableObject {
+    static let shared = ClaudePointerState()
+    @Published private(set) var rects: [CGRect] = []
+    @Published private(set) var label: String?
+    @Published private(set) var documentID: UUID?
+    @Published private(set) var pageIndex: Int = -1
+    @Published private(set) var persistent = false
+    private var showID = UUID()
+    private init() {}
+
+    func show(rects: [CGRect], label: String?, documentID: UUID, pageIndex: Int,
+              persistent: Bool, seconds: Double) {
+        let id = UUID()
+        showID = id
+        self.rects = rects
+        self.label = label
+        self.documentID = documentID
+        self.pageIndex = pageIndex
+        self.persistent = persistent
+        if !persistent {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(max(seconds, 0.5) * 1_000_000_000))
+                if self.showID == id { self.clear() }
+            }
+        }
+    }
+
+    func clear() {
+        showID = UUID()
+        rects = []
+        label = nil
+        documentID = nil
+        pageIndex = -1
+        persistent = false
+    }
+}
+
+/// طبقة المؤشر: تظليل نابض فوق النص + سهم ماوس متحرك + فقاعة شرح اختيارية.
+/// تُرسم داخل إحداثيات الصفحة نفسها، فيكبّرها scaleEffect العرض مع الصفحة تلقائياً.
+struct ClaudePointerOverlay: View {
+    @ObservedObject private var state = ClaudePointerState.shared
+    let documentID: UUID
+    let pageIndex: Int
+    let pageSize: BoardPageSize
+    @State private var pulse = false
+
+    var body: some View {
+        Group {
+            if state.documentID == documentID, state.pageIndex == pageIndex, !state.rects.isEmpty {
+                ZStack {
+                    ForEach(Array(state.rects.enumerated()), id: \.offset) { _, rect in
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(Color.yellow.opacity(pulse ? 0.45 : 0.25))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4)
+                                    .stroke(Color.orange, lineWidth: pulse ? 2.5 : 1.5)
+                            )
+                            .frame(width: rect.width, height: rect.height)
+                            .position(x: rect.midX, y: rect.midY)
+                    }
+                    if let first = state.rects.first {
+                        // حلقة نابضة عند رأس السهم
+                        Circle()
+                            .stroke(Color.orange.opacity(pulse ? 0.9 : 0.3), lineWidth: 2)
+                            .frame(width: pulse ? 34 : 18, height: pulse ? 34 : 18)
+                            .position(x: first.minX, y: first.minY)
+                        // سهم الماوس يشير إلى بداية النص ويتحرك ذهاباً وإياباً
+                        Image(systemName: "cursorarrow.fill")
+                            .font(.system(size: 30))
+                            .foregroundStyle(Color.white)
+                            .shadow(color: .black.opacity(0.55), radius: 2, x: 1, y: 1)
+                            .overlay(
+                                Image(systemName: "cursorarrow")
+                                    .font(.system(size: 30))
+                                    .foregroundStyle(Color.black)
+                            )
+                            .rotationEffect(.degrees(-8))
+                            .position(x: first.minX - 6 + (pulse ? 7 : 0),
+                                      y: first.minY + 14 + (pulse ? 5 : 0))
+                        if let label = state.label, !label.isEmpty {
+                            Text(label)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill(Color.orange))
+                                .shadow(radius: 3)
+                                .position(x: min(max(first.midX, 70), max(pageSize.width - 70, 70)),
+                                          y: max(first.minY - 22, 16))
+                                .environment(\.layoutDirection, .rightToLeft)
+                        }
+                    }
+                }
+                .frame(width: pageSize.width, height: pageSize.height)
+                .allowsHitTesting(false)
+                .onAppear {
+                    pulse = false
+                    withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) {
+                        pulse = true
+                    }
+                }
+                .onChange(of: state.rects) { _, _ in
+                    pulse = false
+                    withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) {
+                        pulse = true
+                    }
+                }
+            }
+        }
+    }
+}
+
 // MARK: - MCP server manager (خادم HTTP داخل التطبيق)
 
 @MainActor
@@ -415,6 +531,22 @@ enum MCPTools {
              ], required: ["page"])],
             ["name": "add_page",
              "description": "Add a new page after the current page and go to it.",
+             "inputSchema": schema([:])],
+            ["name": "point_at_text",
+             "description": "Point an animated mouse-pointer arrow + pulsing highlight at text on the current page (found via full-page OCR with bounding boxes; Arabic diacritics-insensitive) while explaining it. Auto-hides after 'seconds' (default 6). Optional 'label' bubble above the text.",
+             "inputSchema": schema([
+                "text": prop("string", "Substring of the text to point at, as it appears on the page"),
+                "seconds": prop("number", "Optional display duration in seconds, default 6"),
+                "label": prop("string", "Optional short label bubble shown above the text")
+             ], required: ["text"])],
+            ["name": "highlight_text",
+             "description": "Same as point_at_text but the pointer + highlight stay until clear_pointer is called.",
+             "inputSchema": schema([
+                "text": prop("string", "Substring of the text to highlight"),
+                "label": prop("string", "Optional short label bubble shown above the text")
+             ], required: ["text"])],
+            ["name": "clear_pointer",
+             "description": "Hide Muse's mouse pointer and highlight from the page.",
              "inputSchema": schema([:])]
         ]
     }
@@ -565,6 +697,129 @@ enum MCPTools {
             let ordered = row.sorted { isArabic ? $0.minX > $1.minX : $0.minX < $1.minX }
             return ordered.map(\.text).joined(separator: " ")
         }.joined(separator: "\n")
+    }
+
+    // MARK: Pointer OCR (سطور OCR مع صناديقها للإشارة بالماوس)
+
+    struct OCRLineBox {
+        let text: String
+        /// صندوق Vision المطبّع (الأصل أسفل-يسار).
+        let box: CGRect
+    }
+
+    nonisolated private static func recogniseLines(in cgImage: CGImage) async -> [OCRLineBox] {
+        let supported = (try? VNRecognizeTextRequest().supportedRecognitionLanguages()) ?? []
+        var languages: [String] = []
+        for wanted in ["ar-SA", "en-US"] {
+            if let match = supported.first(where: { $0.lowercased() == wanted.lowercased() })
+                ?? supported.first(where: { $0.lowercased().hasPrefix(String(wanted.prefix(2))) }) {
+                if !languages.contains(match) { languages.append(match) }
+            }
+        }
+        if languages.isEmpty { languages = ["en-US"] }
+        return await withCheckedContinuation { continuation in
+            let box = OCRResumeBox()
+            let request = VNRecognizeTextRequest { request, _ in
+                guard box.claim() else { return }
+                let observations = (request.results as? [VNRecognizedTextObservation]) ?? []
+                let lines: [OCRLineBox] = observations.compactMap { observation in
+                    guard let candidate = observation.topCandidates(1).first else { return nil }
+                    let text = candidate.string.trimmingCharacters(in: .whitespaces)
+                    guard !text.isEmpty else { return nil }
+                    return OCRLineBox(text: text, box: observation.boundingBox)
+                }.sorted { $0.box.midY > $1.box.midY }
+                continuation.resume(returning: lines)
+            }
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = true
+            request.recognitionLanguages = languages
+            request.minimumTextHeight = 0
+            let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
+            let safeHandler = UncheckedSendable(value: handler)
+            let safeRequest = UncheckedSendable(value: request)
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try safeHandler.value.perform([safeRequest.value])
+                } catch {
+                    if box.claim() { continuation.resume(returning: []) }
+                }
+            }
+        }
+    }
+
+    /// تطبيع للمطابقة: حذف التشكيل والتطويل، توحيد الألف والياء والتاء، حذف الترقيم.
+    nonisolated private static func normalizeForMatch(_ input: String) -> String {
+        var scalars: [UnicodeScalar] = []
+        for scalar in input.unicodeScalars {
+            let value = scalar.value
+            if (0x064B...0x0652).contains(value) || value == 0x0670 || value == 0x0640 { continue }
+            switch value {
+            case 0x0622, 0x0623, 0x0625, 0x0671: scalars.append("ا")
+            case 0x0649: scalars.append("ي")
+            case 0x0629: scalars.append("ه")
+            case 0x0624: scalars.append("و")
+            case 0x0626: scalars.append("ي")
+            default: scalars.append(scalar)
+            }
+        }
+        let cleaned = String(String.UnicodeScalarView(scalars)).lowercased()
+        let words = cleaned.components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        return words.joined(separator: " ")
+    }
+
+    private static func pointAtText(session: EditorSession, args: [String: Any],
+                                    persistent: Bool) async throws -> String {
+        guard let query = stringArg(args, "text")?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !query.isEmpty else {
+            throw MCPToolError(message: "الوسيط text مطلوب (جزء من النص المراد الإشارة إليه).")
+        }
+        let doc = try currentDocument(session)
+        let index = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
+        let page = doc.pages[index]
+        guard let image = session.renderPageImage(documentID: doc.id, pageIndex: index, scale: 3),
+              let cgImage = image.cgImage else {
+            throw MCPToolError(message: "تعذّر رسم الصفحة للإشارة إليها.")
+        }
+        let lines = await recogniseLines(in: cgImage)
+        let normalizedQuery = normalizeForMatch(query)
+        let queryWords = Set(normalizedQuery.split(separator: " ").map(String.init))
+
+        var matched = lines.filter { normalizeForMatch($0.text).contains(normalizedQuery) }
+        if matched.isEmpty, !queryWords.isEmpty {
+            // أفضل تطابق بتداخل الكلمات (نصف كلمات البحث على الأقل في سطر واحد)
+            let scored: [(line: OCRLineBox, score: Double)] = lines.map { line in
+                let lineWords = Set(normalizeForMatch(line.text).split(separator: " ").map(String.init))
+                let overlap = queryWords.intersection(lineWords).count
+                return (line, Double(overlap) / Double(queryWords.count))
+            }.filter { $0.score >= 0.5 }
+            if let best = scored.map(\.score).max() {
+                matched = scored.filter { $0.score == best }.map(\.line)
+            }
+        }
+        guard !matched.isEmpty else {
+            let available = lines.prefix(40).map(\.text).joined(separator: "\n")
+            throw MCPToolError(message: "لم أجد «\(query)» في صفحة \(index + 1). سطور OCR المتاحة:\n"
+                + (available.isEmpty ? "(لا نص مقروءاً في الصفحة)" : available))
+        }
+        let width = page.pageSize.width
+        let height = page.pageSize.height
+        let rects: [CGRect] = matched.prefix(6).map { line in
+            let box = line.box
+            return CGRect(x: box.minX * width - 4,
+                          y: (1 - box.maxY) * height - 3,
+                          width: box.width * width + 8,
+                          height: box.height * height + 6)
+        }
+        let seconds = min(max(doubleArg(args, "seconds") ?? 6, 1), 60)
+        ClaudePointerState.shared.show(rects: rects,
+                                       label: stringArg(args, "label"),
+                                       documentID: doc.id, pageIndex: index,
+                                       persistent: persistent, seconds: seconds)
+        let matchedText = matched.prefix(6).map(\.text).joined(separator: " / ")
+        return persistent
+            ? "ظلّلت وأشرت بالماوس إلى: «\(matchedText)» في صفحة \(index + 1) (يبقى حتى clear_pointer)."
+            : "أشرت بالماوس إلى: «\(matchedText)» في صفحة \(index + 1) لمدة \(Int(seconds)) ثوانٍ."
     }
 
     static func callTool(name: String, args: [String: Any]) async throws -> String {
@@ -796,6 +1051,16 @@ enum MCPTools {
             session.activePageIndex = newIndex
             session.save()
             return "أُضيفت صفحة جديدة رقم \(newIndex + 1)."
+
+        case "point_at_text":
+            return try await pointAtText(session: session, args: args, persistent: false)
+
+        case "highlight_text":
+            return try await pointAtText(session: session, args: args, persistent: true)
+
+        case "clear_pointer":
+            ClaudePointerState.shared.clear()
+            return "أُخفي مؤشر Muse والتظليل."
 
         default:
             throw MCPToolError(message: "أداة غير معروفة: \(name)")
