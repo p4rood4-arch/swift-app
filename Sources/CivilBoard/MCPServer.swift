@@ -1188,6 +1188,12 @@ enum MCPTools {
                 "fontSize": prop("number", "default 9"),
                 "colorHex": prop("string", "default green")
              ])],
+            ["name": "set_handwriting_to_text",
+             "description": "Turn live handwriting-to-text on/off. Omar writes a word by hand, leaves a gap equal to the square eraser width, writes the next word; each word converts to typed text after ~0.7s (Arabic+English auto, rough single letters like o accepted). Optional language auto/ar-SA/en-US.",
+             "inputSchema": schema([
+                "enabled": prop("boolean", "true to enable"),
+                "language": prop("string", "auto/ar-SA/en-US")
+             ], required: ["enabled"])],
             ["name": "annotate_lines",
              "description": "Alias of add_translation_under_line for many lines at once: lines array of {line_index|y, text} small annotations under each line.",
              "inputSchema": schema([
@@ -2320,6 +2326,15 @@ enum MCPTools {
             let updatedPage2 = session.document(doc.id)?.pages[index] ?? page
             let shown2 = styled ?? updatedPage2.extras.texts[boxIndex]
             return "نُسّق صندوق النص:\n" + textBoxLine(page: updatedPage2, box: shown2, index: boxIndex)
+
+        case "set_handwriting_to_text":
+            let enabled = boolArg(args, "enabled") ?? true
+            let lang = stringArg(args, "language") ?? "auto"
+            UserDefaults.standard.set(enabled, forKey: "CivilBoard.HandwritingEnabled")
+            UserDefaults.standard.set(lang, forKey: "CivilBoard.RecognitionLanguage")
+            NotificationCenter.default.post(name: .civilBoardSettingsControl, object: nil,
+                userInfo: ["handwriting": enabled, "recognitionLanguage": lang])
+            return enabled ? "فُعّل تحويل خط اليد لنص (\(lang)): كلمة ثم مسافة بمقدار مربع الممحاة ثم الكلمة التالية." : "أُوقف تحويل خط اليد لنص."
 
         case "record_lesson":
             guard let rawSegments = args["segments"] as? [Any], !rawSegments.isEmpty else {

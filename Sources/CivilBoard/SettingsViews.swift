@@ -21,6 +21,7 @@ struct PenSettingsView: View {
             Toggle("التعرف على الأشكال", isOn: $shapeRecognitionEnabled)
             Toggle("تحويل خط اليد", isOn: $handwritingEnabled)
             Picker("لغة التعرف", selection: $recognitionLanguage) {
+                Text("تلقائي (عربي + English)").tag("auto")
                 Text("العربية").tag("ar-SA")
                 Text("English").tag("en-US")
             }

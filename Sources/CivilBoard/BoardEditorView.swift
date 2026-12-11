@@ -2,10 +2,10 @@ import SwiftUI
 import UIKit
 
 enum ToolbarItemID: String, CaseIterable, Identifiable {
-    case pages, split, record, audioRecord, camera, shapes, tables, select, pen, highlighter, pointer, prev, next, settings, search, muse
+    case pages, split, record, audioRecord, camera, shapes, tables, select, pen, handwriting, highlighter, pointer, prev, next, settings, search, muse
     var id: String { rawValue }
-    var systemImage: String { switch self { case .pages: return "square.grid.2x2"; case .split: return "rectangle.split.1x2"; case .record: return "record.circle"; case .audioRecord: return AudioAnchorIcon.systemName; case .camera: return "camera"; case .shapes: return "square.on.circle"; case .tables: return "tablecells"; case .search: return "magnifyingglass"; case .select: return "cursorarrow.rays"; case .pen: return "pencil.tip"; case .highlighter: return "highlighter"; case .pointer: return "cursorarrow"; case .prev: return "chevron.backward"; case .next: return "chevron.forward"; case .settings: return "slider.horizontal.3"; case .muse: return "sparkles" } }
-    var displayName: String { switch self { case .pages: return "قائمة الصفحات"; case .split: return "تقسيم الشاشة"; case .record: return "تسجيل فيديو وصوت"; case .audioRecord: return "تسجيل صوتي"; case .camera: return "الكاميرا"; case .shapes: return "الأشكال"; case .tables: return "الجداول"; case .search: return "بحث"; case .select: return "التحديد/الكتابة"; case .pen: return "القلم"; case .highlighter: return "الهايلايتر"; case .pointer: return "الماوس"; case .prev: return "السابق"; case .next: return "التالي"; case .settings: return "إعدادات الصفحة"; case .muse: return "Muse (MCP)" } }
+    var systemImage: String { switch self { case .pages: return "square.grid.2x2"; case .split: return "rectangle.split.1x2"; case .record: return "record.circle"; case .audioRecord: return AudioAnchorIcon.systemName; case .camera: return "camera"; case .shapes: return "square.on.circle"; case .tables: return "tablecells"; case .search: return "magnifyingglass"; case .select: return "cursorarrow.rays"; case .pen: return "pencil.tip"; case .handwriting: return "scribble.variable"; case .highlighter: return "highlighter"; case .pointer: return "cursorarrow"; case .prev: return "chevron.backward"; case .next: return "chevron.forward"; case .settings: return "slider.horizontal.3"; case .muse: return "sparkles" } }
+    var displayName: String { switch self { case .pages: return "قائمة الصفحات"; case .split: return "تقسيم الشاشة"; case .record: return "تسجيل فيديو وصوت"; case .audioRecord: return "تسجيل صوتي"; case .camera: return "الكاميرا"; case .shapes: return "الأشكال"; case .tables: return "الجداول"; case .search: return "بحث"; case .select: return "التحديد/الكتابة"; case .pen: return "القلم"; case .handwriting: return "خط اليد إلى نص"; case .highlighter: return "الهايلايتر"; case .pointer: return "الماوس"; case .prev: return "السابق"; case .next: return "التالي"; case .settings: return "إعدادات الصفحة"; case .muse: return "Muse (MCP)" } }
 }
 
 struct BoardEditorView: View {
@@ -22,7 +22,7 @@ struct BoardEditorView: View {
     @State private var fingerDrawing = false
     @State private var shapeRecognitionEnabled = false
     @AppStorage("CivilBoard.HandwritingEnabled") private var handwritingEnabled: Bool = false
-    @State private var recognitionLanguage = "en-US"
+    @State private var recognitionLanguage = "auto"
     @State private var splitEnabled = false
     @State private var sameDocumentInSplit = true
     @State private var splitRatio: CGFloat = 0.5
@@ -66,7 +66,7 @@ struct BoardEditorView: View {
     private var toolbarOrder: [ToolbarItemID] {
         // الترتيب من الإعدادات/MCP (set_toolbar_order)؛ الناقص يُلحق بالافتراضي.
         // أسهم الصفحات والتراجع/الإعادة في مجموعة عمودية منفصلة أسفل الشريط.
-        let fallback: [ToolbarItemID] = [.pages, .split, .record, .audioRecord, .camera, .shapes, .tables, .select, .pen, .highlighter, .pointer, .search, .muse, .settings]
+        let fallback: [ToolbarItemID] = [.pages, .split, .record, .audioRecord, .camera, .shapes, .tables, .select, .pen, .handwriting, .highlighter, .pointer, .search, .muse, .settings]
         var result: [ToolbarItemID] = []
         for raw in toolbarOrderString.split(separator: ",") {
             let id = raw.trimmingCharacters(in: .whitespaces)
@@ -371,7 +371,7 @@ struct BoardEditorView: View {
             if showPageList { pageListTrashButton } else { ForEach(toolbarOrder) { item in toolbarItemView(item) } }
             Spacer(minLength: 0)
             if !showPageList { pageNavigationCluster }
-        }.padding(.horizontal, 16).frame(maxWidth: .infinity, minHeight: 50).background(.bar).environment(\.layoutDirection, .leftToRight)
+        }.padding(.horizontal, 16).frame(maxWidth: .infinity, minHeight: 50).background(.ultraThinMaterial).shadow(color: .black.opacity(0.08), radius: 10, y: -2).environment(\.layoutDirection, .leftToRight)
     }
 
     /// تراجع يساراً، ثم سهما الصفحات عمودياً (السابق ↑ فوق التالي ↓ مباشرة)، ثم إعادة يميناً.
@@ -400,6 +400,12 @@ struct BoardEditorView: View {
         case .search: editorToolbarButton(selected: false, icon: "magnifyingglass", action: { commitPageText(); showSearch = true }, longPress: nil)
         case .select: editorToolbarButton(selected: tool == .select, icon: BoardTool.select.systemImage, action: { tool = (tool == .select) ? .none : .select }, longPress: { showYouTube = true })
         case .pen: editorToolbarButton(selected: tool == .pen, icon: BoardTool.pen.systemImage, action: { tool = (tool == .pen) ? .none : .pen }, longPress: { tool = .pen; showPenSettings = true })
+        case .handwriting: editorToolbarButton(selected: handwritingEnabled, icon: "scribble.variable", action: {
+            handwritingEnabled.toggle()
+            if handwritingEnabled { tool = .pen }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            message = handwritingEnabled ? "تحويل خط اليد مفعّل: اكتب كلمة، وابتعد عنها بمقدار مربع الممحاة لكتابة الكلمة التالية، وستتحول لنص مباشرة." : "أُوقف تحويل خط اليد."
+        }, longPress: { tool = .pen; showPenSettings = true })
         case .highlighter: editorToolbarButton(selected: tool == .highlighter, icon: BoardTool.highlighter.systemImage, action: { tool = (tool == .highlighter) ? .none : .highlighter }, longPress: { tool = .highlighter; showHighlighterSettings = true })
         case .pointer: pointerToolbarButton
         case .prev: NavigationButtonView(icon: "chevron.up", tap: { previousPage() })
@@ -505,7 +511,10 @@ struct NavigationButtonView: View {
             .font(.system(size: compact ? 13 : 17, weight: .medium))
             .frame(width: 40, height: compact ? 23 : 40)
             .foregroundStyle(selected ? Color.white : Color.primary)
-            .background(selected ? Color.accentColor : Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+            .background(selected ? Color.accentColor : Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+            .shadow(color: selected ? Color.accentColor.opacity(0.35) : .clear, radius: 6, y: 2)
+            .scaleEffect(selected ? 1.06 : 1)
+            .animation(.spring(response: 0.3, dampingFraction: 0.7), value: selected)
             .contentShape(Rectangle())
             .onTapGesture(perform: tap)
             .onLongPressGesture { longPress?() }

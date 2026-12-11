@@ -558,14 +558,24 @@ final class HandwritingRecognizer {
     func recogniseStrokes(_ strokes: [PKStroke], language: String) async throws -> HandwritingRecognitionResult {
         var lastError: Error = HandwritingRecognitionError.noRecognisedText
         let attempts: [(CGFloat, CGFloat)] = [(30, 4), (70, 3)]
-        for attempt in attempts {
-            do {
-                let raw = try await recogniseOnce(strokes, language: language, padding: attempt.0, scale: attempt.1)
-                return HandwritingRecognitionResult(text: Self.lookalikeLetters(raw.text), confidence: raw.confidence, rect: raw.rect)
-            } catch {
-                lastError = error
+        // auto: جرّب العربية والإنجليزية واختر الأعلى ثقة (حرف o وحده يتحول o).
+        let languages: [String]
+        if language.lowercased().hasPrefix("ar") { languages = ["ar-SA", "en-US"] }
+        else if language.lowercased().hasPrefix("en") { languages = ["en-US", "ar-SA"] }
+        else { languages = ["ar-SA", "en-US"] }
+        var best: HandwritingRecognitionResult?
+        for lang in languages {
+            for attempt in attempts {
+                do {
+                    let raw = try await recogniseOnce(strokes, language: lang, padding: attempt.0, scale: attempt.1)
+                    let fixed = HandwritingRecognitionResult(text: Self.lookalikeLetters(raw.text), confidence: raw.confidence, rect: raw.rect)
+                    if best == nil || fixed.confidence > best!.confidence { best = fixed }
+                    break
+                } catch { lastError = error }
             }
+            if let best, best.confidence >= 0.55 { return best }
         }
+        if let best { return best }
         throw lastError
     }
 
@@ -586,7 +596,14 @@ final class HandwritingRecognizer {
 
         let drawing = PKDrawing(strokes: strokes).transformed(using: CGAffineTransform(translationX: -paddedBounds.minX, y: -paddedBounds.minY))
         let imageRect = CGRect(origin: .zero, size: paddedBounds.size)
-        let image = drawing.image(from: imageRect, scale: scale)
+        let rawImage = drawing.image(from: imageRect, scale: scale)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        let image = UIGraphicsImageRenderer(size: imageRect.size, format: format).image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(imageRect)
+            rawImage.draw(in: imageRect)
+        }
 
         guard let cgImage = image.cgImage else { throw HandwritingRecognitionError.renderingFailed }
 
@@ -615,7 +632,7 @@ final class HandwritingRecognizer {
             }
 
             request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = false
+            request.usesLanguageCorrection = true
             request.recognitionLanguages = [selectedLanguage]
             request.minimumTextHeight = 0
 

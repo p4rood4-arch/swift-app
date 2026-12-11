@@ -729,7 +729,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         
         private var pendingHandwritingStrokes: [PKStroke] = []
         private var handwritingWork: DispatchWorkItem?
-        private let handwritingIdleDelay: TimeInterval = 0.9
+        private let handwritingIdleDelay: TimeInterval = 0.7
         private var isRecognising = false
         
         private var saveOnlyWork: DispatchWorkItem?
@@ -1331,7 +1331,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             pendingHandwritingStrokes = []
             isRecognising = true
             
-            let language = "en-US"
+            let language = parent.recognitionLanguage
             let pageSize = parent.pageSize
             let margins = parent.margins
             let rowHeight = PageMetrics.fontSize * parent.lineSpacing
@@ -1375,6 +1375,9 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 }
                 
                 if !converted.isEmpty {
+                    registerDrawingUndo(before: host.canvasView.drawing)
+                    let flashRect = converted.map(\.renderBounds).reduce(CGRect.null) { $0.union($1) }
+                    showConversionFlash(flashRect)
                     var drawing = host.canvasView.drawing
                     let convertedBounds = converted.map(\.renderBounds)
                     drawing.strokes.removeAll { stroke in Self.bounds(stroke.renderBounds, matchesAnyOf: convertedBounds) }
@@ -1403,7 +1406,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 var currentMaxX = -CGFloat.infinity
                 for stroke in sorted {
                     let box = stroke.renderBounds
-                    if current.isEmpty || box.minX - currentMaxX <= gap {
+                    if current.isEmpty || box.minX - currentMaxX < gap {
                         current.append(stroke)
                         currentMaxX = max(currentMaxX, box.maxX)
                     } else {
@@ -1428,6 +1431,19 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             }
         }
         
+        private func showConversionFlash(_ rect: CGRect) {
+            guard let host, !rect.isNull else { return }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            let flash = UIView(frame: rect.insetBy(dx: -6, dy: -4))
+            flash.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.14)
+            flash.layer.cornerRadius = 8
+            flash.layer.borderColor = UIColor.systemBlue.withAlphaComponent(0.55).cgColor
+            flash.layer.borderWidth = 1.5
+            flash.isUserInteractionEnabled = false
+            host.addSubview(flash)
+            UIView.animate(withDuration: 0.55, animations: { flash.alpha = 0 }) { _ in flash.removeFromSuperview() }
+        }
+
         private func apply(drawing: PKDrawing) {
             guard let host else { return }
             isApplyingChange = true
