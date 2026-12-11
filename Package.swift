@@ -8,14 +8,14 @@ let package = Package(
     ],
     products: [
         .library(
-            name: "AppModule",
-            targets: ["AppModule"]
+            name: "CivilBoard",
+            targets: ["CivilBoard"]
         )
     ],
     targets: [
         .target(
-            name: "AppModule",
-            path: "Sources/AppModule"
+            name: "CivilBoard",
+            path: "Sources/CivilBoard"
         )
     ]
 )
