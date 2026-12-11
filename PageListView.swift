@@ -34,6 +34,7 @@ struct PageListView: View {
     let onClose: () -> Void
 
     @State private var deletedPages: [DeletedPageItem] = []
+    @State private var showTemplates = false
 
     private var document: BoardDocument? {
         session.document(documentID)
@@ -95,6 +96,13 @@ struct PageListView: View {
                                             Label("إضافة بعدها", systemImage: "plus.rectangle.portrait")
                                         }
 
+                                        Button {
+                                            selectedPageIndex = index
+                                            showTemplates = true
+                                        } label: {
+                                            Label("صفحة من قالب…", systemImage: "rectangle.stack.badge.plus")
+                                        }
+
                                         Divider()
 
                                         Button(role: .destructive) {
@@ -111,6 +119,14 @@ struct PageListView: View {
             }
         }
         .modifier(PageListDismissModifier { onClose() })
+        .sheet(isPresented: $showTemplates) {
+            TemplatePickerView { template in
+                showTemplates = false
+                let newIndex = session.addPage(to: documentID, after: selectedPageIndex, page: template.makePage())
+                selectedPageIndex = newIndex
+                onClose()
+            }
+        }
     }
 
     private func pageCell(page: BoardPageData, index: Int, isDeleted: Bool) -> some View {

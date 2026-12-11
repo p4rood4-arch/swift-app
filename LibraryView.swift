@@ -91,6 +91,8 @@ struct LibraryView: View {
     @State private var message: String?
     @State private var isBusy = false
     @State private var draggedItem: LibraryItem?
+    @State private var showSearch = false
+    @State private var showTemplates = false
     @State private var targetedFolderID: UUID?
     
     private let columns = [GridItem(.adaptive(minimum: 140, maximum: 140), spacing: 24)]
@@ -125,6 +127,20 @@ struct LibraryView: View {
         .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.pdf], allowsMultipleSelection: true) { result in handleImport(result) }
         .alert("تنبيه", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) { Button("حسناً", role: .cancel) {} } message: { Text(message ?? "") }
         .onAppear { library.syncDocuments(session.documents) }
+        .sheet(isPresented: $showSearch) {
+            LibrarySearchView(session: session) { documentID, pageIndex in
+                showSearch = false
+                session.openDocument(documentID)
+                session.activePageIndex = pageIndex
+                onOpenDocument(documentID)
+            }
+        }
+        .sheet(isPresented: $showTemplates) {
+            TemplatePickerView { template in
+                showTemplates = false
+                createNewDocument(template: template)
+            }
+        }
         .onChange(of: library.lastErrorMessage) { if let error = library.lastErrorMessage { message = error; library.lastErrorMessage = nil } }
     }
     
@@ -178,6 +194,8 @@ struct LibraryView: View {
                 Button { showFileImporter = true } label: { Image(systemName: "square.and.arrow.down").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40).background(Color(uiColor: .secondarySystemBackground)).clipShape(Circle()) }.foregroundStyle(.primary).disabled(showTrash).opacity(showTrash ? 0.4 : 1.0)
                 Button { createNewDocument() } label: { Image(systemName: "doc.badge.plus").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40).background(Color(uiColor: .secondarySystemBackground)).clipShape(Circle()) }.foregroundStyle(.primary).disabled(showTrash).opacity(showTrash ? 0.4 : 1.0)
                 Button { createNewFolder() } label: { Image(systemName: "folder.badge.plus").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40).background(Color(uiColor: .secondarySystemBackground)).clipShape(Circle()) }.foregroundStyle(.primary).disabled(showTrash).opacity(showTrash ? 0.4 : 1.0)
+                Button { showTemplates = true } label: { Image(systemName: "rectangle.stack.badge.plus").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40).background(Color(uiColor: .secondarySystemBackground)).clipShape(Circle()) }.foregroundStyle(.primary).disabled(showTrash).opacity(showTrash ? 0.4 : 1.0)
+                Button { showSearch = true } label: { Image(systemName: "magnifyingglass").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40).background(Color(uiColor: .secondarySystemBackground)).clipShape(Circle()) }.foregroundStyle(.primary)
             }
         }.padding(.horizontal, 18).padding(.vertical, 0).background(.bar)
     }
@@ -194,6 +212,7 @@ struct LibraryView: View {
     }
     
     private func createNewDocument() { let defaultName = library.nextFileName(in: currentFolderID); let documentID = session.createDocument(name: defaultName); library.createDocumentItem(name: defaultName, documentID: documentID, in: currentFolderID) }
+    private func createNewDocument(template: PageTemplate) { let defaultName = library.nextFileName(in: currentFolderID); let documentID = session.createDocument(name: defaultName, template: template); library.createDocumentItem(name: defaultName, documentID: documentID, in: currentFolderID) }
     private func createNewFolder() { let defaultName = library.nextFolderName(in: currentFolderID); library.createFolder(name: defaultName, in: currentFolderID) }
     
     private func performRename() {
@@ -358,5 +377,134 @@ struct LibraryTrashView: View {
                 }
             }
         }.modifier(DismissGestureModifier { withAnimation { showTrash = false } })
+    }
+}
+
+// MARK: - Templates picker (قوالب جاهزة)
+
+struct TemplatePickerView: View {
+    let onPick: (PageTemplate) -> Void
+    @Environment(\.dismiss) private var dismiss
+    private let columns = [GridItem(.adaptive(minimum: 120, maximum: 160), spacing: 16)]
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 16) {
+                    ForEach(PageTemplate.allCases) { template in
+                        Button { onPick(template) } label: {
+                            VStack(spacing: 10) {
+                                Image(systemName: template.systemImage)
+                                    .font(.system(size: 34))
+                                    .foregroundStyle(Color.accentColor)
+                                Text(template.displayName).font(.headline).foregroundStyle(Color.primary)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 110)
+                            .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(16)
+            }
+            .navigationTitle("قوالب جاهزة")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("إلغاء") { dismiss() } } }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
+    }
+}
+
+// MARK: - Library search (بحث في النصوص وخط اليد والمكتبة كلها)
+
+struct LibrarySearchView: View {
+    @ObservedObject var session: EditorSession
+    let onOpen: (UUID, Int) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var hits: [EditorSession.SearchHit] = []
+    @State private var isScanningHandwriting = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("ابحث في النصوص وخط اليد والمكتبة…", text: $query)
+                        .textFieldStyle(.plain)
+                        .autocorrectionDisabled()
+                    if isScanningHandwriting { ProgressView() }
+                }
+                .padding(12)
+                .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                .padding(12)
+
+                if hits.isEmpty {
+                    Spacer()
+                    Text(query.isEmpty ? "اكتب كلمة للبحث في كل الملفات والصفحات." : "لا نتائج بعد.")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                } else {
+                    List(hits) { hit in
+                        Button { onOpen(hit.documentID, hit.pageIndex) } label: {
+                            VStack(alignment: .trailing, spacing: 4) {
+                                HStack {
+                                    Text(hit.kind).font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor)
+                                    Spacer()
+                                    Text("\(hit.documentName) · صفحة \(hit.pageIndex + 1)")
+                                        .font(.subheadline.weight(.medium)).foregroundStyle(Color.primary)
+                                }
+                                Text(hit.snippet).font(.footnote).foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.trailing)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .listStyle(.plain)
+                }
+            }
+            .navigationTitle("بحث")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("إغلاق") { dismiss() } } }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
+        .onChange(of: query) { _, _ in runSearch() }
+    }
+
+    private func runSearch() {
+        hits = session.searchLibrary(query: query)
+        scanHandwritingIfNeeded()
+    }
+
+    /// يتعرّف على خط اليد في الصفحات غير المفهرسة (أو المتغيرة) ثم يعيد البحث.
+    private func scanHandwritingIfNeeded() {
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !isScanningHandwriting else { return }
+        var pending: [(UUID, Int, BoardPageData)] = []
+        for document in session.documents {
+            for (index, page) in document.pages.enumerated() where !page.drawing.strokes.isEmpty {
+                if page.recognizedHandwritingStamp != EditorSession.handwritingStamp(for: page) {
+                    pending.append((document.id, index, page))
+                }
+            }
+        }
+        guard !pending.isEmpty else { return }
+        isScanningHandwriting = true
+        Task { @MainActor in
+            for (documentID, pageIndex, page) in pending {
+                let stamp = EditorSession.handwritingStamp(for: page)
+                var recognized = ""
+                if let result = try? await HandwritingRecognizer().recogniseStrokes(page.drawing.strokes, language: "en-US") {
+                    recognized = result.text
+                }
+                if recognized.isEmpty,
+                   let arabic = try? await HandwritingRecognizer().recogniseStrokes(page.drawing.strokes, language: "ar-SA") {
+                    recognized = arabic.text
+                }
+                session.setRecognizedHandwriting(documentID: documentID, pageIndex: pageIndex, text: recognized, stamp: stamp)
+            }
+            isScanningHandwriting = false
+            hits = session.searchLibrary(query: query)
+        }
     }
 }

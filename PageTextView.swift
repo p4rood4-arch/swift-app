@@ -7,12 +7,17 @@ class CustomTextView: UITextView {
     /// أثناء فتح نافذة المعادلات لا نُرجع التركيز تلقائياً لحقل الصفحة.
     static var focusSuspended = false
     var onTextChange: ((String) -> Void)?
+    /// تنسيقات الأجزاء المحددة (ألوان/خطوط/عريض...) وتُحفظ مع النص.
+    var styleRuns: [TextStyleRun] = []
+    var onStyleRunsChange: (([TextStyleRun]) -> Void)?
     /// ضغطة مطوّلة على سطر فارغ (بإحداثيات الحقل) أثناء أداة التحديد لإدراج صورة.
     var onBlankLongPress: ((CGPoint) -> Void)?
     var baseFont = UIFont.systemFont(ofSize: 16)
     var spacing: CGFloat = 1.5
     private var undoStack: [String] = []
     private var redoStack: [String] = []
+    private var undoRunsStack: [[TextStyleRun]] = []
+    private var redoRunsStack: [[TextStyleRun]] = []
     private var dictationStart: Int?
     private var dictationLength = 0
     private var selectionPress: UILongPressGestureRecognizer?
@@ -43,7 +48,7 @@ class CustomTextView: UITextView {
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
             return
         }
-        if dictationStart == nil { undoStack.append(text); redoStack.removeAll() }
+        if dictationStart == nil { undoStack.append(text); undoRunsStack.append(styleRuns); redoStack.removeAll(); redoRunsStack.removeAll() }
         let length: Int = (value as NSString).length
         dictationStart = start
         dictationLength = length
@@ -68,13 +73,19 @@ class CustomTextView: UITextView {
     func undoTyping() {
         guard let previous = undoStack.popLast() else { return }
         redoStack.append(text)
+        redoRunsStack.append(styleRuns)
+        styleRuns = undoRunsStack.popLast() ?? styleRuns
         apply(previous)
+        onStyleRunsChange?(styleRuns)
     }
 
     func redoTyping() {
         guard let next = redoStack.popLast() else { return }
         undoStack.append(text)
+        undoRunsStack.append(styleRuns)
+        styleRuns = redoRunsStack.popLast() ?? styleRuns
         apply(next)
+        onStyleRunsChange?(styleRuns)
     }
 
     private func apply(_ value: String) {
@@ -95,7 +106,7 @@ class CustomTextView: UITextView {
 
     private var appliedStyleKey = ""
 
-    private func currentStyleKey() -> String { "\(baseFont.pointSize)|\(spacing)|\(arabic)|\(text ?? "")" }
+    private func currentStyleKey() -> String { "\(baseFont.pointSize)|\(spacing)|\(arabic)|\(text ?? "")|\(styleRuns.count)|\(styleRuns.map { "\($0.location)-\($0.length)-\($0.colorHex ?? "")-\($0.fontName ?? "")" }.joined(separator: ","))" }
 
     /// يعيد التنسيق فقط عند تغيّر النص أو الخط أو التباعد أو اللغة (أسرع بكثير من إعادة التنسيق عند كل تحديث).
     func restyleIfNeeded() {
@@ -154,10 +165,13 @@ class CustomTextView: UITextView {
 
         pushUndo(text)
         redoStack.removeAll()
+        redoRunsStack.removeAll()
+        styleRuns = TextStyleRun.adjusted(styleRuns, replacing: selection, withLength: inputLength)
         text = result
         selectedRange = NSRange(location: caret, length: 0)
         restyle()
         onTextChange?(result)
+        onStyleRunsChange?(styleRuns)
     }
 
     override func deleteBackward() {
@@ -170,15 +184,23 @@ class CustomTextView: UITextView {
             let ranges: [NSRange] = TextFlow.equationRanges(in: source)
             if let marker = ranges.first(where: { NSMaxRange($0) == selection.location }) { selectedRange = marker }
         }
+        let deleting = selectedRange.length > 0 ? selectedRange
+            : NSRange(location: max(selectedRange.location - 1, 0), length: selectedRange.location > 0 ? 1 : 0)
         pushUndo(text)
+        styleRuns = TextStyleRun.adjusted(styleRuns, replacing: deleting, withLength: 0)
         super.deleteBackward()
         restyle()
         onTextChange?(text)
+        onStyleRunsChange?(styleRuns)
     }
 
     private func pushUndo(_ value: String?) {
         undoStack.append(value ?? "")
-        if undoStack.count > 200 { undoStack.removeFirst(undoStack.count - 200) }
+        undoRunsStack.append(styleRuns)
+        if undoStack.count > 200 {
+            undoStack.removeFirst(undoStack.count - 200)
+            undoRunsStack.removeFirst(max(undoRunsStack.count - 200, 0))
+        }
     }
 
     // MARK: - Focus
@@ -410,5 +432,131 @@ class CustomTextView: UITextView {
         guard let point = CustomTextView.pendingPoint, bounds.height > 0 else { return }
         CustomTextView.pendingPoint = nil
         DispatchQueue.main.async { self.placeCaret(at: point) }
+    }
+}
+
+// MARK: - Rich text formatting (تنسيق الجزء المحدد فقط، مثل Pages)
+
+extension CustomTextView {
+
+    /// المجال المستهدف: التحديد الحالي، أو الكلمة عند المؤشر إن لم يوجد تحديد.
+    private var formattingRange: NSRange {
+        if selectedRange.length > 0 { return selectedRange }
+        let length = (text as NSString).length
+        guard length > 0 else { return NSRange(location: 0, length: 0) }
+        return wordRangePublic(around: min(selectedRange.location, length - 1))
+    }
+
+    private func wordRangePublic(around index: Int) -> NSRange {
+        let source = text as NSString
+        var start = min(max(index, 0), source.length)
+        var end = start
+        func isWord(_ position: Int) -> Bool {
+            guard position >= 0, position < source.length,
+                  let scalar = Unicode.Scalar(source.character(at: position)) else { return false }
+            return CharacterSet.alphanumerics.union(CharacterSet.nonBaseCharacters).contains(scalar)
+        }
+        while start > 0 && isWord(start - 1) { start -= 1 }
+        while end < source.length && isWord(end) { end += 1 }
+        if start == end { return NSRange(location: min(index, max(source.length - 1, 0)), length: source.length > 0 ? 1 : 0) }
+        return NSRange(location: start, length: end - start)
+    }
+
+    private func mutateRuns(_ mutate: (inout TextStyleRun) -> Void) {
+        let range = formattingRange
+        guard range.length > 0 else { return }
+        pushUndo(text)
+        redoStack.removeAll()
+        var run = TextStyleRun(location: range.location, length: range.length)
+        // وراثة التنسيق الحالي على المجال حتى لا يلغي تغييرٌ واحد بقية التنسيقات.
+        if let existing = styleRuns.last(where: { $0.range.intersection(range) != nil }) {
+            run.isBold = existing.isBold
+            run.isItalic = existing.isItalic
+            run.isUnderlined = existing.isUnderlined
+            run.isStrikethrough = existing.isStrikethrough
+            run.colorHex = existing.colorHex
+            run.fontName = existing.fontName
+            run.fontSize = existing.fontSize
+        }
+        mutate(&run)
+        styleRuns.append(run)
+        restyle()
+        onStyleRunsChange?(styleRuns)
+    }
+
+    func toggleBold() { mutateRuns { $0.isBold = !($0.isBold ?? false) } }
+    func toggleItalic() { mutateRuns { $0.isItalic = !($0.isItalic ?? false) } }
+    func toggleUnderline() { mutateRuns { $0.isUnderlined = !($0.isUnderlined ?? false) } }
+    func toggleStrikethrough() { mutateRuns { $0.isStrikethrough = !($0.isStrikethrough ?? false) } }
+    func applyTextColor(_ color: UIColor) { mutateRuns { $0.colorHex = color.hexString } }
+    func applyFontName(_ name: String?) { mutateRuns { $0.fontName = name } }
+    func adjustFontSize(by delta: CGFloat) {
+        mutateRuns { run in
+            let current = run.fontSize ?? baseFont.pointSize
+            run.fontSize = min(max(current + delta, 8), 48)
+        }
+    }
+    func clearFormatting() {
+        let range = formattingRange
+        guard range.length > 0 else { return }
+        pushUndo(text)
+        styleRuns.removeAll { $0.range.intersection(range) != nil }
+        restyle()
+        onStyleRunsChange?(styleRuns)
+    }
+
+    /// قائمة نقطية/مرقمة على أسطر التحديد (تبديل: إضافتها أو إزالتها).
+    func toggleList(numbered: Bool) {
+        let source = text as NSString
+        guard source.length > 0 else { return }
+        let paragraph = source.paragraphRange(for: formattingRange)
+        let block = source.substring(with: paragraph)
+        var lines = block.components(separatedBy: "\n")
+        let bulletPrefix = "• "
+        func numberPrefix(_ line: String) -> String? {
+            let trimmed = line
+            var digits = ""
+            for character in trimmed {
+                if character.isNumber { digits.append(character) } else { break }
+            }
+            guard !digits.isEmpty, trimmed.dropFirst(digits.count).hasPrefix(". ") else { return nil }
+            return digits + ". "
+        }
+        let alreadyListed = lines.contains { $0.hasPrefix(bulletPrefix) || numberPrefix($0) != nil }
+        if alreadyListed {
+            lines = lines.map { line in
+                if line.hasPrefix(bulletPrefix) { return String(line.dropFirst(bulletPrefix.count)) }
+                if let prefix = numberPrefix(line) { return String(line.dropFirst(prefix.count)) }
+                return line
+            }
+        } else {
+            var number = 1
+            lines = lines.map { line in
+                guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { return line }
+                defer { number += 1 }
+                return numbered ? "\(number). \(line)" : bulletPrefix + line
+            }
+        }
+        let replacement = lines.joined(separator: "\n")
+        pushUndo(text)
+        redoStack.removeAll()
+        styleRuns = TextStyleRun.adjusted(styleRuns, replacing: paragraph, withLength: (replacement as NSString).length)
+        text = source.replacingCharacters(in: paragraph, with: replacement)
+        selectedRange = NSRange(location: paragraph.location, length: (replacement as NSString).length)
+        restyle()
+        onTextChange?(text)
+        onStyleRunsChange?(styleRuns)
+    }
+
+    /// إدراج جدول قابل للتحرير كنص منسّق عند المؤشر.
+    func insertTable(rows: Int = 3, columns: Int = 3) {
+        let cell = "        "
+        let separator = "+" + Array(repeating: "--------", count: columns).joined(separator: "+") + "+"
+        var lines: [String] = [separator]
+        for _ in 0..<rows {
+            lines.append("|" + Array(repeating: cell, count: columns).joined(separator: "|") + "|")
+            lines.append(separator)
+        }
+        insertText("\n" + lines.joined(separator: "\n") + "\n")
     }
 }

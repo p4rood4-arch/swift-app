@@ -23,6 +23,7 @@ final class BackgroundView: UIView {
     var guides = PageGuides.default { didSet { if oldValue != guides { setNeedsDisplay() } } }
     var lineSpacing: CGFloat = 1.5 { didSet { if oldValue != lineSpacing { setNeedsDisplay() } } }
     var showsMarginGuides = false { didSet { if oldValue != showsMarginGuides { setNeedsDisplay() } } }
+    var template: PageTemplate? { didSet { if oldValue != template { setNeedsDisplay() } } }
     
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -52,6 +53,7 @@ final class BackgroundView: UIView {
             drawMarginBoundaries(in: context)
         }
         
+        if let template, pageBackgroundKind == .plain { drawTemplate(template, in: context) }
         drawHighlights(in: context)
         drawTypedTexts(in: context)
         drawPageNumber(in: context)
@@ -94,6 +96,48 @@ final class BackgroundView: UIView {
         context.restoreGState()
     }
     
+    private func drawTemplate(_ template: PageTemplate, in context: CGContext) {
+        let writable = PageMetrics.writableRect(for: pageSize, margins: margins)
+        context.saveGState()
+        context.clip(to: writable)
+        context.setStrokeColor(UIColor.systemBlue.withAlphaComponent(0.14).cgColor)
+        context.setLineWidth(0.6)
+        let step: CGFloat = PageMetrics.fontSize * lineSpacing
+        switch template {
+        case .grid:
+            var x = writable.minX
+            while x <= writable.maxX { context.move(to: CGPoint(x: x, y: writable.minY)); context.addLine(to: CGPoint(x: x, y: writable.maxY)); x += step }
+            var y = writable.minY
+            while y <= writable.maxY { context.move(to: CGPoint(x: writable.minX, y: y)); context.addLine(to: CGPoint(x: writable.maxX, y: y)); y += step }
+            context.strokePath()
+        case .dotted:
+            context.setFillColor(UIColor.systemBlue.withAlphaComponent(0.25).cgColor)
+            var y = writable.minY
+            while y <= writable.maxY {
+                var x = writable.minX
+                while x <= writable.maxX { context.fillEllipse(in: CGRect(x: x - 1, y: y - 1, width: 2, height: 2)); x += step }
+                y += step
+            }
+        case .cornell:
+            let dividerX = writable.minX + writable.width * 0.3
+            context.move(to: CGPoint(x: dividerX, y: writable.minY)); context.addLine(to: CGPoint(x: dividerX, y: writable.maxY - step * 4))
+            context.move(to: CGPoint(x: writable.minX, y: writable.maxY - step * 4)); context.addLine(to: CGPoint(x: writable.maxX, y: writable.maxY - step * 4))
+            context.strokePath()
+        case .planner:
+            context.move(to: CGPoint(x: writable.midX, y: writable.minY)); context.addLine(to: CGPoint(x: writable.midX, y: writable.maxY))
+            context.strokePath()
+        case .todo:
+            var y = writable.minY + step
+            while y <= writable.maxY {
+                context.stroke(CGRect(x: writable.maxX - step * 0.7, y: y - step * 0.75, width: step * 0.55, height: step * 0.55))
+                y += step
+            }
+        case .blank, .lined, .lecture, .meeting, .diary:
+            break
+        }
+        context.restoreGState()
+    }
+
     private func drawHighlights(in context: CGContext) {
         let pageRect = pageSize.rect
         context.saveGState()
@@ -534,6 +578,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
     let lineSpacing: CGFloat
     let showsMarginGuides: Bool
     let displayScale: CGFloat
+    var template: PageTemplate? = nil
     
     let tool: BoardTool
     let inkColor: UIColor
@@ -604,6 +649,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         host.backgroundView.guides = guides
         host.backgroundView.lineSpacing = lineSpacing
         host.backgroundView.showsMarginGuides = showsMarginGuides
+        host.backgroundView.template = template
         host.backgroundView.extras = backgroundExtras
         host.backgroundView.pageNumber = extras.pageNumber
         
@@ -1107,6 +1153,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             isApplyingChange = true
             host.canvasView.drawing = drawing
             isApplyingChange = false
+            host.canvasView.setNeedsDisplay()
             
             let corners = [CGPoint(x: o.minX, y: o.minY), CGPoint(x: o.maxX, y: o.maxY)].map {
                 CGPoint(x: ax + ($0.x - ax) * sx, y: ay + ($0.y - ay) * sy)
@@ -1121,14 +1168,27 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             let area = PageMetrics.writableRect(for: parent.pageSize, margins: parent.margins)
             let dx = min(max(delta.width, area.minX - o.minX), area.maxX - o.maxX)
             let dy = min(max(delta.height, area.minY - o.minY), area.maxY - o.maxY)
-            var moved = original
-            moved.transform = original.transform.concatenating(CGAffineTransform(translationX: dx, y: dy))
+            // نبني نقاطاً منقولة فعلياً (لا transform فقط) ونفرض إعادة الرسم،
+            // حتى يتحرك الشكل نفسه مباشرة مع الإطار لا الإطار وحده.
+            let path = original.path
+            var points: [PKStrokePoint] = []
+            points.reserveCapacity(path.count)
+            for i in 0..<path.count {
+                let point = path[i]
+                let loc = point.location.applying(original.transform)
+                points.append(PKStrokePoint(location: CGPoint(x: loc.x + dx, y: loc.y + dy),
+                                            timeOffset: point.timeOffset, size: point.size,
+                                            opacity: point.opacity, force: point.force,
+                                            azimuth: point.azimuth, altitude: point.altitude))
+            }
+            guard points.count >= 2 else { return }
             var drawing = host.canvasView.drawing
             guard drawing.strokes.indices.contains(index) else { return }
-            drawing.strokes[index] = moved
+            drawing.strokes[index] = PKStroke(ink: original.ink, path: PKStrokePath(controlPoints: points, creationDate: path.creationDate))
             isApplyingChange = true
             host.canvasView.drawing = drawing
             isApplyingChange = false
+            host.canvasView.setNeedsDisplay()
             host.shapeHandles.show(rect: o.offsetBy(dx: dx, dy: dy))
         }
         

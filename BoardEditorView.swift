@@ -2,10 +2,10 @@ import SwiftUI
 import UIKit
 
 enum ToolbarItemID: String, CaseIterable, Identifiable {
-    case pages, split, record, camera, select, pen, highlighter, pointer, prev, next, settings
+    case pages, split, record, audioRecord, camera, select, pen, highlighter, pointer, prev, next, settings, search
     var id: String { rawValue }
-    var systemImage: String { switch self { case .pages: return "square.grid.2x2"; case .split: return "rectangle.split.1x2"; case .record: return "record.circle"; case .camera: return "camera"; case .select: return "cursorarrow.rays"; case .pen: return "pencil.tip"; case .highlighter: return "highlighter"; case .pointer: return "cursorarrow"; case .prev: return "chevron.backward"; case .next: return "chevron.forward"; case .settings: return "slider.horizontal.3" } }
-    var displayName: String { switch self { case .pages: return "قائمة الصفحات"; case .split: return "تقسيم الشاشة"; case .record: return "التسجيل"; case .camera: return "الكاميرا"; case .select: return "التحديد/الكتابة"; case .pen: return "القلم"; case .highlighter: return "الهايلايتر"; case .pointer: return "الماوس"; case .prev: return "السابق"; case .next: return "التالي"; case .settings: return "إعدادات الصفحة" } }
+    var systemImage: String { switch self { case .pages: return "square.grid.2x2"; case .split: return "rectangle.split.1x2"; case .record: return "record.circle"; case .audioRecord: return AudioAnchorIcon.systemName; case .camera: return "camera"; case .search: return "magnifyingglass"; case .select: return "cursorarrow.rays"; case .pen: return "pencil.tip"; case .highlighter: return "highlighter"; case .pointer: return "cursorarrow"; case .prev: return "chevron.backward"; case .next: return "chevron.forward"; case .settings: return "slider.horizontal.3" } }
+    var displayName: String { switch self { case .pages: return "قائمة الصفحات"; case .split: return "تقسيم الشاشة"; case .record: return "تسجيل فيديو وصوت"; case .audioRecord: return "تسجيل صوتي"; case .camera: return "الكاميرا"; case .search: return "بحث"; case .select: return "التحديد/الكتابة"; case .pen: return "القلم"; case .highlighter: return "الهايلايتر"; case .pointer: return "الماوس"; case .prev: return "السابق"; case .next: return "التالي"; case .settings: return "إعدادات الصفحة" } }
 }
 
 struct BoardEditorView: View {
@@ -39,7 +39,9 @@ struct BoardEditorView: View {
     @State private var showPenSettings = false
     @State private var showHighlighterSettings = false
     @State private var showPageSettings = false
-    @AppStorage("CivilBoard.ToolbarOrder") private var toolbarOrderString: String = "pages,split,record,select,pen,highlighter,pointer,prev,next,settings"
+    @State private var showSearch = false
+    @StateObject private var audioRecorder = AudioAnchorRecorder.shared
+    @AppStorage("CivilBoard.ToolbarOrder") private var toolbarOrderString: String = "pages,split,record,audioRecord,camera,select,pen,highlighter,pointer,search,settings"
     @State private var deleteSelectionRequest = 0
     @State private var activePane = 0
     @State private var message: String?
@@ -53,9 +55,10 @@ struct BoardEditorView: View {
     @StateObject private var pointerController = PointerController()
     
     private var toolbarOrder: [ToolbarItemID] {
-        let ids = toolbarOrderString.split(separator: ",").compactMap { ToolbarItemID(rawValue: String($0)) }
-        let missing = ToolbarItemID.allCases.filter { !ids.contains($0) }
-        return ids + missing
+        // ترتيب ثابت: تسجيل فيديو وصوت، ثم التسجيل الصوتي يمينه، ثم الكاميرا يمين الصوتي.
+        // أسهم الصفحات والتراجع/الإعادة في مجموعة عمودية منفصلة أسفل الشريط.
+        _ = toolbarOrderString
+        return [.pages, .split, .record, .audioRecord, .camera, .select, .pen, .highlighter, .pointer, .search, .settings]
     }
     
     private var firstDocumentID: UUID? { session.activeDocumentID ?? session.documents.first?.id }
@@ -116,6 +119,15 @@ struct BoardEditorView: View {
             }, onClose: { showSecondDocPicker = false })
         }
         .sheet(isPresented: $showRecordings) { RecordingLibraryView(recorder: recorder) }
+        .sheet(isPresented: $showSearch) {
+            LibrarySearchView(session: session) { documentID, pageIndex in
+                session.openDocument(documentID)
+                session.activePageIndex = pageIndex
+                activePane = 0
+                showSearch = false
+            }
+        }
+        .alert("Board", isPresented: Binding(get: { audioRecorder.errorMessage != nil }, set: { if !$0 { audioRecorder.errorMessage = nil } })) { Button("حسناً", role: .cancel) {} } message: { Text(audioRecorder.errorMessage ?? "") }
         .sheet(isPresented: $showPhotos) {
             BoardPhotoImporter(onPick: { image in
                 showPhotos = false
@@ -175,7 +187,21 @@ struct BoardEditorView: View {
         HStack(spacing: 8) {
             if showPageList { pageListTrashButton } else { ForEach(toolbarOrder) { item in toolbarItemView(item) } }
             Spacer(minLength: 0)
+            if !showPageList { pageNavigationCluster }
         }.padding(.horizontal, 16).frame(maxWidth: .infinity, minHeight: 50).background(.bar).environment(\.layoutDirection, .leftToRight)
+    }
+
+    /// تراجع يساراً، ثم سهما الصفحات عمودياً (السابق ↑ فوق التالي ↓ مباشرة)، ثم إعادة يميناً.
+    /// لا ضغط مطوّل لتقليب الصفحات.
+    private var pageNavigationCluster: some View {
+        HStack(spacing: 6) {
+            NavigationButtonView(icon: "arrow.uturn.backward", tap: { undoActivePage() })
+            VStack(spacing: 2) {
+                NavigationButtonView(icon: "chevron.up", compact: true, tap: { previousPage() })
+                NavigationButtonView(icon: "chevron.down", compact: true, tap: { nextPageOrCreate() })
+            }
+            NavigationButtonView(icon: "arrow.uturn.forward", tap: { redoActivePage() })
+        }
     }
     
     private var pageListTrashButton: some View { Button { withAnimation { showDeletedPages.toggle() } } label: { Image(systemName: showDeletedPages ? "doc.text" : "trash").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40).background(showDeletedPages ? Color.accentColor : Color(uiColor: .secondarySystemBackground)).foregroundStyle(showDeletedPages ? Color.white : Color.primary).clipShape(Circle()) } }
@@ -184,13 +210,15 @@ struct BoardEditorView: View {
         case .pages: editorToolbarButton(selected: showPageList, icon: "square.grid.2x2", action: { withAnimation { showPageList = true } }, longPress: { session.save(); library.syncDocuments(session.documents); onBackToLibrary() })
         case .split: editorToolbarButton(selected: splitEnabled, icon: "rectangle.split.1x2", action: { showSplitOptions = true }, longPress: { sameDocumentInSplit.toggle() })
         case .record: editorToolbarButton(selected: recorder.isRecording, icon: recorder.isRecording ? "stop.circle.fill" : "record.circle", action: { recorder.toggleRecording() }, longPress: { showRecordings = true })
+        case .audioRecord: editorToolbarButton(selected: audioRecorder.isRecording, icon: audioRecorder.isRecording ? "stop.circle.fill" : AudioAnchorIcon.systemName, action: { toggleAudioRecording() }, longPress: nil)
         case .camera: editorToolbarButton(selected: false, icon: "camera", action: { openCamera() }, longPress: { commitPageText(); showPhotos = true })
+        case .search: editorToolbarButton(selected: false, icon: "magnifyingglass", action: { commitPageText(); showSearch = true }, longPress: nil)
         case .select: editorToolbarButton(selected: tool == .select, icon: BoardTool.select.systemImage, action: { tool = (tool == .select) ? .none : .select }, longPress: { showYouTube = true })
         case .pen: editorToolbarButton(selected: tool == .pen, icon: BoardTool.pen.systemImage, action: { tool = (tool == .pen) ? .none : .pen }, longPress: { tool = .pen; showPenSettings = true })
         case .highlighter: editorToolbarButton(selected: tool == .highlighter, icon: BoardTool.highlighter.systemImage, action: { tool = (tool == .highlighter) ? .none : .highlighter }, longPress: { tool = .highlighter; showHighlighterSettings = true })
         case .pointer: pointerToolbarButton
-        case .prev: NavigationButtonView(icon: "chevron.backward", tap: { previousPage() }, longPress: { undoActivePage() })
-        case .next: NavigationButtonView(icon: "chevron.forward", tap: { nextPageOrCreate() }, longPress: { redoActivePage() })
+        case .prev: NavigationButtonView(icon: "chevron.up", tap: { previousPage() })
+        case .next: NavigationButtonView(icon: "chevron.down", tap: { nextPageOrCreate() })
         case .settings: editorToolbarButton(selected: false, icon: "slider.horizontal.3", action: { showPageSettings = true }, longPress: nil)
         }
     }
@@ -199,7 +227,7 @@ struct BoardEditorView: View {
 extension BoardEditorView {
 
     private func editorToolbarButton(selected: Bool, icon: String, action: @escaping () -> Void, longPress: (() -> Void)?) -> some View {
-        NavigationButtonView(icon: icon, selected: selected, tap: action, longPress: { longPress?() })
+        NavigationButtonView(icon: icon, selected: selected, tap: action, longPress: longPress)
     }
 
     private var pointerToolbarButton: some View {
@@ -242,6 +270,21 @@ extension BoardEditorView {
         session.addImage(image, documentID: documentID, pageIndex: activeIndex, preferJPEG: true)
     }
 
+    /// تسجيل صوتي فقط؛ عند الإيقاف توضع مرساة على أول سطر في الصفحة الحالية ويمكن سحبها لأي سطر.
+    private func toggleAudioRecording() {
+        commitPageText()
+        audioRecorder.toggleRecording { fileName in
+            guard let documentID = activeDocumentForPane,
+                  let document = session.document(documentID),
+                  document.pages.indices.contains(activeIndex) else { return }
+            let page = document.pages[activeIndex]
+            let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
+            let lineHeight = max(PageMetrics.fontSize * page.lineSpacing, 1)
+            let point = CGPoint(x: writable.minX + 20, y: writable.minY + lineHeight / 2)
+            session.addAudioAnchor(fileName: fileName, documentID: documentID, pageIndex: activeIndex, point: point)
+        }
+    }
+
     private func undoActivePage() { if !session.undoImageEdit() { undoManager?.undo() } }
 
     private func redoActivePage() { if !session.redoImageEdit() { undoManager?.redo() } }
@@ -250,18 +293,19 @@ extension BoardEditorView {
 struct NavigationButtonView: View {
     let icon: String
     var selected = false
+    var compact = false
     let tap: () -> Void
-    let longPress: () -> Void
+    var longPress: (() -> Void)? = nil
 
     var body: some View {
         Image(systemName: icon)
-            .font(.system(size: 17, weight: .medium))
-            .frame(width: 40, height: 40)
+            .font(.system(size: compact ? 13 : 17, weight: .medium))
+            .frame(width: 40, height: compact ? 23 : 40)
             .foregroundStyle(selected ? Color.white : Color.primary)
             .background(selected ? Color.accentColor : Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
             .contentShape(Rectangle())
             .onTapGesture(perform: tap)
-            .onLongPressGesture(perform: longPress)
+            .onLongPressGesture { longPress?() }
     }
 }
 

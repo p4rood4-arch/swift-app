@@ -42,6 +42,8 @@ struct CustomUITextView: UIViewRepresentable {
     var lineSpacing: CGFloat = 1.5
     var passPencil: Bool = false
     var onBlankLongPress: ((CGPoint) -> Void)? = nil
+    var styleRuns: [TextStyleRun] = []
+    var onStyleRunsChange: (([TextStyleRun]) -> Void)? = nil
     @AppStorage("CivilBoard.KeyboardArabic") private var keyboardArabic = true
     
     private static func direction(for alignment: NSTextAlignment) -> UISemanticContentAttribute {
@@ -69,6 +71,8 @@ struct CustomUITextView: UIViewRepresentable {
         tv.textContainer.lineFragmentPadding = 0
         tv.semanticContentAttribute = Self.direction(for: alignment)
         tv.onTextChange = { newText in if text != newText { text = newText } }
+        tv.styleRuns = styleRuns
+        tv.onStyleRunsChange = onStyleRunsChange
         return tv
     }
     
@@ -80,6 +84,8 @@ struct CustomUITextView: UIViewRepresentable {
         }
         uiView.passPencil = passPencil
         uiView.onBlankLongPress = onBlankLongPress
+        uiView.onStyleRunsChange = onStyleRunsChange
+        if uiView.styleRuns != styleRuns { uiView.styleRuns = styleRuns }
         uiView.baseFont = font
         uiView.spacing = lineSpacing
         _ = keyboardArabic

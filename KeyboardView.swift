@@ -42,7 +42,7 @@ struct GlobalKeyboardView: View {
     @State private var savedArabic = true
 
     // أبعاد التصميم (وحدات على عرض 2576). تقليل ارتفاع الأزرار لا يغيّر حجم الحروف.
-    private let normalTopHeight: CGFloat = 60
+    private let normalTopHeight: CGFloat = 118
     private let equationTopHeight: CGFloat = 304
     private let firstRowHeight: CGFloat = 84
     private let otherRowHeight: CGFloat = 118
@@ -141,13 +141,17 @@ struct GlobalKeyboardView: View {
                 if equationMode {
                     equationPanel(s)
                 } else {
-                    ZStack {
-                        Text((dictation.isListening ? "🎙 " : "") + title).lineLimit(1).font(.system(size: 36 * s))
-                        HStack {
-                            EquationKeyButton(scale: s, action: { startEquation() })
-                            Spacer(minLength: 0)
+                    VStack(spacing: 4 * s) {
+                        ZStack {
+                            Text((dictation.isListening ? "🎙 " : "") + title).lineLimit(1).font(.system(size: 36 * s))
+                            HStack {
+                                EquationKeyButton(scale: s, action: { startEquation() })
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 10 * s)
                         }
-                        .padding(.horizontal, 10 * s)
+                        .frame(height: 60 * s)
+                        formatBar(s)
                     }
                     .frame(height: normalTopHeight * s)
                 }
@@ -172,6 +176,55 @@ struct GlobalKeyboardView: View {
         .environment(\.layoutDirection, .leftToRight)
         .layoutPriority(1)
         .onDisappear { dictation.stop() }
+    }
+
+    /// شريط تنسيق مثل Pages: يُطبَّق على الجزء المحدد من النص فقط.
+    private func formatBar(_ s: CGFloat) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 14 * s) {
+                formatButton("bold", s) { CustomTextView.current?.toggleBold() }
+                formatButton("italic", s) { CustomTextView.current?.toggleItalic() }
+                formatButton("underline", s) { CustomTextView.current?.toggleUnderline() }
+                formatButton("strikethrough", s) { CustomTextView.current?.toggleStrikethrough() }
+                Menu {
+                    Button("أسود") { CustomTextView.current?.applyTextColor(.black) }
+                    Button("أحمر") { CustomTextView.current?.applyTextColor(.systemRed) }
+                    Button("أزرق") { CustomTextView.current?.applyTextColor(.systemBlue) }
+                    Button("أخضر") { CustomTextView.current?.applyTextColor(.systemGreen) }
+                    Button("برتقالي") { CustomTextView.current?.applyTextColor(.systemOrange) }
+                    Button("بنفسجي") { CustomTextView.current?.applyTextColor(.systemPurple) }
+                } label: {
+                    Image(systemName: "paintpalette").font(.system(size: 34 * s, weight: .medium))
+                }
+                Menu {
+                    Button("Times") { CustomTextView.current?.applyFontName("TimesNewRomanPSMT") }
+                    Button("Arial") { CustomTextView.current?.applyFontName("ArialMT") }
+                    Button("Georgia") { CustomTextView.current?.applyFontName("Georgia") }
+                    Button("Courier") { CustomTextView.current?.applyFontName("CourierNewPSMT") }
+                    Button("Helvetica") { CustomTextView.current?.applyFontName("HelveticaNeue") }
+                    Button("الافتراضي") { CustomTextView.current?.applyFontName(nil) }
+                } label: {
+                    Image(systemName: "textformat").font(.system(size: 34 * s, weight: .medium))
+                }
+                formatButton("textformat.size.smaller", s) { CustomTextView.current?.adjustFontSize(by: -2) }
+                formatButton("textformat.size.larger", s) { CustomTextView.current?.adjustFontSize(by: 2) }
+                formatButton("list.bullet", s) { CustomTextView.current?.toggleList(numbered: false) }
+                formatButton("list.number", s) { CustomTextView.current?.toggleList(numbered: true) }
+                formatButton("tablecells", s) { CustomTextView.current?.insertTable() }
+                formatButton("eraser", s) { CustomTextView.current?.clearFormatting() }
+            }
+            .padding(.horizontal, 16 * s)
+            .foregroundStyle(Color.primary)
+        }
+        .frame(height: 52 * s)
+        .environment(\.layoutDirection, .rightToLeft)
+    }
+
+    private func formatButton(_ icon: String, _ s: CGFloat, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon).font(.system(size: 34 * s, weight: .medium)).frame(width: 64 * s, height: 48 * s).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func rowHeight(_ index: Int, _ scale: CGFloat) -> CGFloat {

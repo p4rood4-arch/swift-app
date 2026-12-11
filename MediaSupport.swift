@@ -40,8 +40,9 @@ struct YouTubeContainerView: UIViewRepresentable {
       function force(n) { if (!n || !n.style) return; var s = n.style; ['position:absolute', 'top:0', 'left:0', 'right:auto', 'bottom:auto', 'width:100%', 'height:100%', 'max-width:none', 'max-height:none', 'min-width:0', 'min-height:0', 'margin:0', 'transform:none', 'object-fit:cover'].forEach(function (d) { var p = d.split(':'); s.setProperty(p[0], p[1], 'important'); }); if (touched.indexOf(n) < 0) touched.push(n); }
       function fit() { if (!cur) return; var list = cur.querySelectorAll('video, .html5-video-container'); for (var i = 0; i < list.length; i++) force(list[i]); }
       function unfit() { for (var i = 0; i < touched.length; i++) { var s = touched[i].style; ['position', 'top', 'left', 'right', 'bottom', 'width', 'height', 'max-width', 'max-height', 'min-width', 'min-height', 'margin', 'transform', 'object-fit'].forEach(function (p) { s.removeProperty(p); }); } touched = []; if (fitTimer) { clearInterval(fitTimer); fitTimer = null; } }
-      window.addEventListener('resize', function () { fit(); });
-      if (window.visualViewport) window.visualViewport.addEventListener('resize', function () { fit(); });
+      window.__cbFit = function () { fit(); var v = document.querySelector('video'); if (v && !cur) { v.style.setProperty('width', '100%', 'important'); v.style.setProperty('height', '100%', 'important'); v.style.setProperty('object-fit', 'cover', 'important'); } };
+      window.addEventListener('resize', function () { window.__cbFit(); });
+      if (window.visualViewport) window.visualViewport.addEventListener('resize', function () { window.__cbFit(); });
       function enter(el) { if (cur) exit(); cur = el; el.classList.add('__cb_fs'); fit(); if (!fitTimer) fitTimer = setInterval(fit, 250); for (var a = el.parentElement; a; a = a.parentElement) a.classList.add('__cb_anc'); document.documentElement.classList.add('__cb_root'); fire(el); return Promise.resolve(); }
       function exit() { if (!cur) return Promise.resolve(); var el = cur; cur = null; unfit(); el.classList.remove('__cb_fs'); var anc = document.querySelectorAll('.__cb_anc'); for (var i = 0; i < anc.length; i++) anc[i].classList.remove('__cb_anc'); document.documentElement.classList.remove('__cb_root'); fire(el); return Promise.resolve(); }
       function def(obj, name, getter) { try { Object.defineProperty(obj, name, { get: getter, configurable: true }); } catch (e) {} }
@@ -57,7 +58,18 @@ struct YouTubeContainerView: UIViewRepresentable {
     })();
     """#
     func makeUIView(context: Context) -> WKWebView { YouTubeSession.shared.webView }
-    func updateUIView(_ webView: WKWebView, context: Context) {}
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        // الفيديو يملأ النافذة دائماً: نثبّت حجم الـ WebView على حجم الحاوية الحالي.
+        if let superview = webView.superview, superview.bounds.size != .zero, webView.frame != superview.bounds {
+            webView.frame = superview.bounds
+        }
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    }
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: WKWebView, context: Context) -> CGSize? {
+        let size = CGSize(width: proposal.width ?? 350, height: proposal.height ?? 197)
+        if uiView.frame.size != size { uiView.frame = CGRect(origin: .zero, size: size) }
+        return size
+    }
 }
 
 @MainActor
@@ -90,7 +102,7 @@ final class YouTubeSession: NSObject, WKScriptMessageHandler {
         let t = Int(d.double(forKey: Key.time)); if t > 2, (comps.path.hasPrefix("/watch")) { var items = (comps.queryItems ?? []).filter { $0.name != "t" && $0.name != "start" }; items.append(URLQueryItem(name: "t", value: "\(t)s")); comps.queryItems = items }
         return comps.url ?? YouTubeLink.homeURL
     }
-    func refreshLayout() { webView.evaluateJavaScript("window.dispatchEvent(new Event('resize'));", completionHandler: nil) }
+    func refreshLayout() { webView.setNeedsLayout(); webView.layoutIfNeeded(); webView.evaluateJavaScript("window.dispatchEvent(new Event('resize')); if (window.__cbFit) window.__cbFit();", completionHandler: nil) }
     func pause() { webView.evaluateJavaScript("var v=document.querySelector('video'); if(v){v.pause();}", completionHandler: nil) }
     func search(query: String) { if let url = YouTubeLink.searchURL(for: query) { webView.load(URLRequest(url: url)) } }
     nonisolated static func loadOffset() -> CGSize { let d = UserDefaults.standard; return CGSize(width: d.double(forKey: Key.offX), height: d.double(forKey: Key.offY)) }
@@ -115,16 +127,28 @@ struct FloatingYouTubeView: View {
     @State private var searchQuery = ""
     private let baseWidth: CGFloat = 350
     private let topBarHeight: CGFloat = 32
-    
+
     var body: some View {
         if isPresented {
             GeometryReader { geo in
-                let width = baseWidth * min(scale, max(0.5, geo.size.width / baseWidth))
+                // العرض محصور داخل الشاشة، والفيديو يملأ هذا العرض بالكامل دائماً.
+                let maxScale = max(geo.size.width / baseWidth, 0.5)
+                let width = baseWidth * min(max(scale, 0.5), maxScale)
                 let height = (width * 9 / 16) + topBarHeight
                 VStack(spacing: 0) {
                     HStack(spacing: 8) {
                         Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 10, weight: .bold)).foregroundStyle(.gray).padding(.leading, 8).contentShape(Rectangle())
-                            .gesture(DragGesture().onChanged { value in let dragAmount = -value.translation.width; let newScale = lastScale + (dragAmount / 200); let maxScale = geo.size.width / baseWidth; scale = max(0.5, min(newScale, maxScale)) }.onEnded { _ in lastScale = scale })
+                            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                                // تكبير/تصغير مباشر من موضع البداية دون إعادة تخطيط أو حفظ أثناء السحب.
+                                let newScale = lastScale + (-value.translation.width / 200)
+                                scale = max(0.5, min(newScale, maxScale))
+                            }.onEnded { _ in
+                                lastScale = scale
+                                offset = clamped(offset, containerSize: geo.size, windowSize: CGSize(width: width, height: height))
+                                dragOffset = offset
+                                YouTubeSession.saveWindow(offset: offset, scale: scale)
+                                YouTubeSession.shared.refreshLayout()
+                            })
                         Spacer()
                         Button { showSearch = true } label: { Image(systemName: "magnifyingglass").font(.system(size: 14)).foregroundStyle(.gray) }
                         Capsule().fill(Color.gray.opacity(0.5)).frame(width: 40, height: 4)
@@ -132,14 +156,27 @@ struct FloatingYouTubeView: View {
                         Button { YouTubeSession.shared.pause(); isPresented = false } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 14)).foregroundStyle(.gray) }.padding(.trailing, 8)
                     }
                     .frame(height: topBarHeight).background(Color(uiColor: .secondarySystemBackground)).contentShape(Rectangle())
-                    .gesture(DragGesture().onChanged { value in offset = CGSize(width: dragOffset.width + value.translation.width, height: dragOffset.height + value.translation.height) }.onEnded { _ in dragOffset = offset })
-                    YouTubeContainerView(url: YouTubeLink.homeURL).frame(width: width, height: width * 9 / 16).background(Color.black)
+                    .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                        // تتبّع الإصبع 1:1 من موضع بداية السحب، بلا حفظ/قصّ أثناء الحركة (كانا يسببان الارتجاف).
+                        offset = CGSize(width: dragOffset.width + value.translation.width, height: dragOffset.height + value.translation.height)
+                    }.onEnded { _ in
+                        offset = clamped(offset, containerSize: geo.size, windowSize: CGSize(width: width, height: height))
+                        dragOffset = offset
+                        YouTubeSession.saveWindow(offset: offset, scale: scale)
+                    })
+                    YouTubeContainerView(url: YouTubeLink.homeURL)
+                        .frame(width: width, height: width * 9 / 16)
+                        .clipped()
+                        .background(Color.black)
                 }
                 .frame(width: width, height: height).clipShape(RoundedRectangle(cornerRadius: 12))
                 .background(RoundedRectangle(cornerRadius: 12).fill(Color.black).shadow(color: .black.opacity(0.3), radius: 10, y: 5))
                 .position(x: (geo.size.width / 2) + offset.width, y: (geo.size.height / 2) + offset.height)
-                .onChange(of: offset) { _, newOffset in YouTubeSession.saveWindow(offset: newOffset, scale: scale); clampOffset(newOffset, containerSize: geo.size, windowSize: CGSize(width: width, height: height)) }
-                .onChange(of: scale) { _, _ in YouTubeSession.saveWindow(offset: offset, scale: scale); YouTubeSession.shared.refreshLayout(); clampOffset(offset, containerSize: geo.size, windowSize: CGSize(width: width, height: height)) }
+                .onAppear {
+                    offset = clamped(offset, containerSize: geo.size, windowSize: CGSize(width: width, height: height))
+                    dragOffset = offset
+                    YouTubeSession.shared.refreshLayout()
+                }
             }
             .environment(\.layoutDirection, .leftToRight).transition(.opacity)
             .overlay {
@@ -156,10 +193,10 @@ struct FloatingYouTubeView: View {
             }
         }
     }
-    private func clampOffset(_ proposed: CGSize, containerSize: CGSize, windowSize: CGSize) {
-        let maxX = max(0, (containerSize.width - windowSize.width) / 2); let maxY = max(0, (containerSize.height - windowSize.height) / 2)
-        let clamped = CGSize(width: min(max(proposed.width, -maxX), maxX), height: min(max(proposed.height, -maxY), maxY))
-        if clamped != proposed { offset = clamped; dragOffset = clamped }
+    private func clamped(_ proposed: CGSize, containerSize: CGSize, windowSize: CGSize) -> CGSize {
+        let maxX = max(0, (containerSize.width - windowSize.width) / 2)
+        let maxY = max(0, (containerSize.height - windowSize.height) / 2)
+        return CGSize(width: min(max(proposed.width, -maxX), maxX), height: min(max(proposed.height, -maxY), maxY))
     }
 }
 
@@ -458,5 +495,111 @@ struct RecordingPlayerView: View {
     private func removeSelection() {
         let (a, b) = selection()
         run("تم حفظ المقطع بعد حذف الجزء المحدد.") { await $0.exportClip(from: url, ranges: [range(0, a), range(b, duration)], suffix: "edit") != nil }
+    }
+}
+
+// MARK: - Audio anchors (تسجيل صوتي على سطر)
+
+/// أيقونة التسجيل الصوتي في الشريط هي نفسها أيقونة المرساة على السطر.
+enum AudioAnchorIcon {
+    static let systemName = "mic.circle.fill"
+}
+
+@MainActor
+final class AudioAnchorRecorder: ObservableObject {
+    static let shared = AudioAnchorRecorder()
+    @Published private(set) var isRecording = false
+    @Published private(set) var playingFileName: String?
+    @Published var errorMessage: String?
+
+    private var recorder: AVAudioRecorder?
+    private var player: AVAudioPlayer?
+    private var pendingFileName: String?
+
+    private var folderURL: URL {
+        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let folder = base.appendingPathComponent("CivilBoard/AudioAnchors", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+
+    func fileURL(for fileName: String) -> URL { folderURL.appendingPathComponent(fileName) }
+
+    /// يبدأ التسجيل أو يوقفه؛ عند الإيقاف يعيد اسم الملف لوضعه مرساةً على سطر.
+    func toggleRecording(onFinished: @escaping (String) -> Void) {
+        if isRecording {
+            recorder?.stop()
+            recorder = nil
+            isRecording = false
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            if let pendingFileName { onFinished(pendingFileName) }
+            pendingFileName = nil
+            return
+        }
+        Task { @MainActor in
+            let granted = await withCheckedContinuation { cont in
+                AVAudioApplication.requestRecordPermission { cont.resume(returning: $0) }
+            }
+            guard granted else {
+                errorMessage = "إذن المايكروفون مرفوض. فعّله من الإعدادات > الخصوصية > المايكروفون."
+                return
+            }
+            do {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP])
+                try session.setActive(true)
+                let fileName = "anchor-\(UUID().uuidString).m4a"
+                let settings: [String: Any] = [
+                    AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+                    AVSampleRateKey: 44100,
+                    AVNumberOfChannelsKey: 1,
+                    AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
+                ]
+                let newRecorder = try AVAudioRecorder(url: fileURL(for: fileName), settings: settings)
+                newRecorder.prepareToRecord()
+                guard newRecorder.record() else {
+                    errorMessage = "تعذّر بدء التسجيل الصوتي."
+                    return
+                }
+                recorder = newRecorder
+                pendingFileName = fileName
+                isRecording = true
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// النقر على المرساة: تشغيل، والنقر مرة أخرى: إيقاف.
+    func togglePlayback(fileName: String) {
+        if playingFileName == fileName {
+            player?.stop()
+            player = nil
+            playingFileName = nil
+            return
+        }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default)
+            try session.setActive(true)
+            let newPlayer = try AVAudioPlayer(contentsOf: fileURL(for: fileName))
+            newPlayer.prepareToPlay()
+            newPlayer.play()
+            player = newPlayer
+            playingFileName = fileName
+            let duration = newPlayer.duration
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(max(duration, 0.1) * 1_000_000_000))
+                if playingFileName == fileName { playingFileName = nil; player = nil }
+            }
+        } catch {
+            errorMessage = "تعذّر تشغيل التسجيل."
+            playingFileName = nil
+        }
+    }
+
+    func deleteFile(_ fileName: String) {
+        if playingFileName == fileName { player?.stop(); player = nil; playingFileName = nil }
+        try? FileManager.default.removeItem(at: fileURL(for: fileName))
     }
 }

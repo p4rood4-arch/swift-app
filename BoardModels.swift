@@ -225,6 +225,73 @@ enum BoardTextAlignment: String, Codable, CaseIterable {
     }
 }
 
+/// تنسيق جزء محدد من النص (مثل Pages): يُطبَّق على مجال حروف فقط، لا على الصندوق كله.
+struct TextStyleRun: Codable, Equatable {
+    var location: Int
+    var length: Int
+    var isBold: Bool?
+    var isItalic: Bool?
+    var isUnderlined: Bool?
+    var isStrikethrough: Bool?
+    var colorHex: String?
+    var fontName: String?
+    var fontSize: CGFloat?
+
+    var range: NSRange { NSRange(location: max(location, 0), length: max(length, 0)) }
+
+    /// يزيح المجالات بعد استبدال نص (إدراج/حذف) حتى يبقى التنسيق على حروفه.
+    static func adjusted(_ runs: [TextStyleRun], replacing range: NSRange, withLength newLength: Int) -> [TextStyleRun] {
+        let delta = newLength - range.length
+        var result: [TextStyleRun] = []
+        for var run in runs {
+            let start = run.location
+            let end = run.location + run.length
+            if end <= range.location {
+                result.append(run)
+            } else if start >= NSMaxRange(range) {
+                run.location += delta
+                result.append(run)
+            } else {
+                // تداخل مع الجزء المستبدَل: نقصّ ما حُذف ونبقي الباقي.
+                let keepBefore = max(min(end, range.location) - start, 0)
+                let keepAfterStart = max(start, NSMaxRange(range))
+                let keepAfter = max(end - keepAfterStart, 0)
+                if keepBefore > 0 {
+                    var before = run
+                    before.length = keepBefore
+                    result.append(before)
+                }
+                if keepAfter > 0 {
+                    var after = run
+                    after.location = keepAfterStart + delta
+                    after.length = keepAfter
+                    result.append(after)
+                }
+            }
+        }
+        return result.filter { $0.length > 0 }
+    }
+}
+
+/// مرساة تسجيل صوتي موضوعة على سطر معين في الصفحة؛ النقر عليها يشغّل/يوقف التسجيل.
+struct AudioAnchor: Identifiable, Codable, Equatable {
+    var id: UUID
+    var fileName: String
+    var x: CGFloat
+    var y: CGFloat
+    var createdAt: Date
+
+    init(id: UUID = UUID(), fileName: String, x: CGFloat, y: CGFloat, createdAt: Date = Date()) {
+        self.id = id
+        self.fileName = fileName
+        self.x = x
+        self.y = y
+        self.createdAt = createdAt
+    }
+
+    var point: CGPoint { CGPoint(x: x, y: y) }
+}
+
 struct BoardText: Identifiable, Codable, Equatable {
     var id: UUID
     var text: String
@@ -240,10 +307,11 @@ struct BoardText: Identifiable, Codable, Equatable {
     var isStrikethrough: Bool
     var alignment: BoardTextAlignment
     var forceRightToLeft: Bool?
-    
+    var styleRuns: [TextStyleRun] = []
+
     init(id: UUID = UUID(), text: String, rect: CGRect, languageCode: String, fontSize: CGFloat = PageMetrics.fontSize,
          isBold: Bool = false, isItalic: Bool = false, isUnderlined: Bool = false, isStrikethrough: Bool = false,
-         alignment: BoardTextAlignment = .natural, forceRightToLeft: Bool? = nil) {
+         alignment: BoardTextAlignment = .natural, forceRightToLeft: Bool? = nil, styleRuns: [TextStyleRun] = []) {
         let s = rect.standardized
         self.id = id
         self.text = text
@@ -259,6 +327,7 @@ struct BoardText: Identifiable, Codable, Equatable {
         self.isStrikethrough = isStrikethrough
         self.alignment = alignment
         self.forceRightToLeft = forceRightToLeft
+        self.styleRuns = styleRuns
     }
     
     var rect: CGRect { CGRect(x: x, y: y, width: w, height: h).standardized }
@@ -299,6 +368,35 @@ struct BoardText: Identifiable, Codable, Equatable {
         let full = NSRange(location: 0, length: styled.length)
         if isUnderlined { styled.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: full) }
         if isStrikethrough { styled.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: full) }
+        // تنسيق الأجزاء المحددة فقط (ألوان/خطوط/عريض/مائل/تسطير) فوق تنسيق الصندوق.
+        for run in styleRuns {
+            let range = NSIntersectionRange(run.range, full)
+            guard range.length > 0 else { continue }
+            let bold = run.isBold ?? isBold
+            let italic = run.isItalic ?? isItalic
+            let size = (run.fontSize ?? fontSize) * lineSpacing / 1.5
+            if let fontName = run.fontName, let named = UIFont(name: fontName, size: size) {
+                styled.addAttribute(.font, value: named, range: range)
+            } else if run.isBold != nil || run.isItalic != nil || run.fontSize != nil {
+                let name: String
+                switch (bold, italic) {
+                case (true, true): name = "TimesNewRomanPS-BoldItalicMT"
+                case (true, false): name = "TimesNewRomanPS-BoldMT"
+                case (false, true): name = "TimesNewRomanPS-ItalicMT"
+                case (false, false): name = "TimesNewRomanPSMT"
+                }
+                styled.addAttribute(.font, value: UIFont(name: name, size: size) ?? UIFont.systemFont(ofSize: size), range: range)
+            }
+            if let colorHex = run.colorHex, let color = UIColor(hex: colorHex) {
+                styled.addAttribute(.foregroundColor, value: color, range: range)
+            }
+            if let underlined = run.isUnderlined {
+                styled.addAttribute(.underlineStyle, value: underlined ? NSUnderlineStyle.single.rawValue : 0, range: range)
+            }
+            if let strikethrough = run.isStrikethrough {
+                styled.addAttribute(.strikethroughStyle, value: strikethrough ? NSUnderlineStyle.single.rawValue : 0, range: range)
+            }
+        }
         let baselineShift: CGFloat = TextFlow.baselineShift(font: font, spacing: lineSpacing)
         styled.draw(in: rect.offsetBy(dx: 0, dy: baselineShift))
     }
@@ -312,7 +410,7 @@ struct BoardText: Identifiable, Codable, Equatable {
     }
     
     private enum CodingKeys: String, CodingKey {
-        case id, text, x, y, w, h, languageCode, fontSize, isBold, isItalic, isUnderlined, isStrikethrough, alignment, forceRightToLeft
+        case id, text, x, y, w, h, languageCode, fontSize, isBold, isItalic, isUnderlined, isStrikethrough, alignment, forceRightToLeft, styleRuns
     }
     
     init(from decoder: Decoder) throws {
@@ -331,6 +429,7 @@ struct BoardText: Identifiable, Codable, Equatable {
         isStrikethrough = try c.decodeIfPresent(Bool.self, forKey: .isStrikethrough) ?? false
         alignment = try c.decodeIfPresent(BoardTextAlignment.self, forKey: .alignment) ?? .natural
         forceRightToLeft = try c.decodeIfPresent(Bool.self, forKey: .forceRightToLeft)
+        styleRuns = try c.decodeIfPresent([TextStyleRun].self, forKey: .styleRuns) ?? []
     }
     
     func encode(to encoder: Encoder) throws {
@@ -349,6 +448,7 @@ struct BoardText: Identifiable, Codable, Equatable {
         try c.encode(isStrikethrough, forKey: .isStrikethrough)
         try c.encode(alignment, forKey: .alignment)
         try c.encodeIfPresent(forceRightToLeft, forKey: .forceRightToLeft)
+        if !styleRuns.isEmpty { try c.encode(styleRuns, forKey: .styleRuns) }
     }
 }
 
@@ -390,15 +490,93 @@ struct PageExtras: Codable, Equatable {
     var images: [BoardImage]
     var texts: [BoardText]
     var pageNumber: Int
-    
-    init(highlights: [Highlight] = [], images: [BoardImage] = [], texts: [BoardText] = [], pageNumber: Int = 1) {
+    var audioAnchors: [AudioAnchor] = []
+
+    init(highlights: [Highlight] = [], images: [BoardImage] = [], texts: [BoardText] = [], pageNumber: Int = 1, audioAnchors: [AudioAnchor] = []) {
         self.highlights = highlights
         self.images = images
         self.texts = texts
         self.pageNumber = max(pageNumber, 1)
+        self.audioAnchors = audioAnchors
     }
-    
-    var isEmpty: Bool { highlights.isEmpty && images.isEmpty && texts.isEmpty }
+
+    var isEmpty: Bool { highlights.isEmpty && images.isEmpty && texts.isEmpty && audioAnchors.isEmpty }
+
+    private enum CodingKeys: String, CodingKey { case highlights, images, texts, pageNumber, audioAnchors }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        highlights = try c.decodeIfPresent([Highlight].self, forKey: .highlights) ?? []
+        images = try c.decodeIfPresent([BoardImage].self, forKey: .images) ?? []
+        texts = try c.decodeIfPresent([BoardText].self, forKey: .texts) ?? []
+        pageNumber = max(try c.decodeIfPresent(Int.self, forKey: .pageNumber) ?? 1, 1)
+        audioAnchors = try c.decodeIfPresent([AudioAnchor].self, forKey: .audioAnchors) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(highlights, forKey: .highlights)
+        try c.encode(images, forKey: .images)
+        try c.encode(texts, forKey: .texts)
+        try c.encode(pageNumber, forKey: .pageNumber)
+        if !audioAnchors.isEmpty { try c.encode(audioAnchors, forKey: .audioAnchors) }
+    }
+}
+
+/// قوالب جاهزة للصفحات: تصبح خلفية/محتوى عادياً قابلاً للتحرير والبحث والتحديد.
+enum PageTemplate: String, Codable, CaseIterable, Identifiable {
+    case blank, lined, grid, dotted, cornell, lecture, meeting, planner, diary, todo
+    var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .blank: return "فارغة"
+        case .lined: return "مسطّرة"
+        case .grid: return "مربعات"
+        case .dotted: return "منقّطة"
+        case .cornell: return "كورنيل"
+        case .lecture: return "محاضرة"
+        case .meeting: return "اجتماع"
+        case .planner: return "مخطط يومي"
+        case .diary: return "يوميات"
+        case .todo: return "مهام"
+        }
+    }
+    var systemImage: String {
+        switch self {
+        case .blank: return "doc"
+        case .lined: return "line.3.horizontal"
+        case .grid: return "grid"
+        case .dotted: return "circle.grid.3x3"
+        case .cornell: return "rectangle.split.2x1"
+        case .lecture: return "graduationcap"
+        case .meeting: return "person.2"
+        case .planner: return "calendar.day.timeline.left"
+        case .diary: return "book.closed"
+        case .todo: return "checklist"
+        }
+    }
+    var seedText: String {
+        switch self {
+        case .lecture: return "المحاضرة:\nالتاريخ:\n\nالنقاط الرئيسية:\n• \n• \n\nملخص:\n"
+        case .meeting: return "الاجتماع:\nالحضور:\nالتاريخ:\n\nجدول الأعمال:\n1. \n2. \n\nقرارات ومهام:\n• \n"
+        case .planner: return "اليوم:\n\nالأولويات:\n1. \n2. \n3. \n\nالمواعيد:\n\nملاحظات:\n"
+        case .diary: return "التاريخ:\n\nماذا حدث اليوم؟\n\n\nممتن لـ:\n• \n"
+        case .todo: return "مهام اليوم:\n☐ \n☐ \n☐ \n☐ \n☐ \n"
+        case .cornell: return "العنوان:\n\n\n\n\nالملخص:\n"
+        case .blank, .lined, .grid, .dotted: return ""
+        }
+    }
+    func makePage() -> BoardPageData {
+        var page = BoardPageData()
+        page.template = self
+        page.showsWritingGuides = (self != .blank && self != .grid && self != .dotted)
+        let seed = seedText
+        if !seed.isEmpty {
+            let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
+            page.extras.texts = [BoardText(id: page.id, text: seed, rect: writable, languageCode: "ar", fontSize: PageMetrics.fontSize)]
+        }
+        return page
+    }
 }
 
 struct BoardPageData: Identifiable, Codable, Equatable {
@@ -411,6 +589,10 @@ struct BoardPageData: Identifiable, Codable, Equatable {
     var margins: PageMargins
     var guides: PageGuides
     var lineSpacing: CGFloat
+    var template: PageTemplate? = nil
+    /// نص خط اليد المتعرَّف عليه (فهرس للبحث) وبصمة الرسم الذي جاء منه.
+    var recognizedHandwritingText: String? = nil
+    var recognizedHandwritingStamp: String? = nil
     
     init(id: UUID = UUID(), drawing: PKDrawing = PKDrawing(), extras: PageExtras = PageExtras(), pageSize: BoardPageSize = .a4, background: BoardPageBackground = .plain, showsWritingGuides: Bool = true, margins: PageMargins = .default, guides: PageGuides = .default, lineSpacing: CGFloat = 1.5) {
         self.id = id
@@ -438,7 +620,7 @@ struct BoardPageData: Identifiable, Codable, Equatable {
     mutating func replaceDrawing(_ newDrawing: PKDrawing) { drawingData = newDrawing.dataRepresentation() }
     
     private enum CodingKeys: String, CodingKey {
-        case id, drawingData, extras, pageSize, background, showsWritingGuides, margins, guides, lineSpacing
+        case id, drawingData, extras, pageSize, background, showsWritingGuides, margins, guides, lineSpacing, template, recognizedHandwritingText, recognizedHandwritingStamp
     }
     
     init(from decoder: Decoder) throws {
@@ -452,6 +634,9 @@ struct BoardPageData: Identifiable, Codable, Equatable {
         margins = try c.decodeIfPresent(PageMargins.self, forKey: .margins) ?? .default
         guides = try c.decodeIfPresent(PageGuides.self, forKey: .guides) ?? .default
         lineSpacing = try c.decodeIfPresent(CGFloat.self, forKey: .lineSpacing) ?? 1.5
+        template = try c.decodeIfPresent(PageTemplate.self, forKey: .template)
+        recognizedHandwritingText = try c.decodeIfPresent(String.self, forKey: .recognizedHandwritingText)
+        recognizedHandwritingStamp = try c.decodeIfPresent(String.self, forKey: .recognizedHandwritingStamp)
     }
     
     func encode(to encoder: Encoder) throws {
@@ -465,6 +650,9 @@ struct BoardPageData: Identifiable, Codable, Equatable {
         try c.encode(margins, forKey: .margins)
         try c.encode(guides, forKey: .guides)
         try c.encode(lineSpacing, forKey: .lineSpacing)
+        try c.encodeIfPresent(template, forKey: .template)
+        try c.encodeIfPresent(recognizedHandwritingText, forKey: .recognizedHandwritingText)
+        try c.encodeIfPresent(recognizedHandwritingStamp, forKey: .recognizedHandwritingStamp)
     }
 }
 

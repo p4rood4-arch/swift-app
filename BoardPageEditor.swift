@@ -66,6 +66,9 @@ struct BoardPageEditor: View {
     @State private var initialMargins: PageMargins? = nil
     @State private var showMarginGuides = false
     @State private var showPhotoPicker = false
+    @State private var selectionMoveOffset: CGSize = .zero
+    @State private var anchorDragOffsets: [UUID: CGSize] = [:]
+    @StateObject private var audioAnchors = AudioAnchorRecorder.shared
     @State private var pendingImagePoint: CGPoint?
     
     private let horizontalPagePadding: CGFloat = 0
@@ -233,7 +236,7 @@ struct BoardPageEditor: View {
                 drawingData: page.drawingData, extras: page.extras, pageSize: page.pageSize,
                 pageBackground: page.background, showsWritingGuides: page.showsWritingGuides,
                 margins: page.margins, guides: page.guides, lineSpacing: page.lineSpacing,
-                showsMarginGuides: showMarginGuides, displayScale: displayScale,
+                showsMarginGuides: showMarginGuides, displayScale: displayScale, template: page.template,
                 tool: tool, inkColor: penColor, highlighterColor: highlighterColor,
                 highlighterWidth: highlighterWidth, eraserSide: max(highlighterWidth, 18),
                 eraseHighlighterWithEraser: eraseHighlighterWithEraser, fingerDrawing: fingerDrawing,
@@ -249,7 +252,7 @@ struct BoardPageEditor: View {
             
             ForEach(page.extras.texts) { textItem in
                 if activeTextId == textItem.id {
-                    CustomUITextView(text: $activeTextString, font: textItem.font, alignment: textItem.textAlignment, isFirstResponder: true, lineSpacing: page.lineSpacing, passPencil: handwritingEnabled, onBlankLongPress: blankLongPressHandler(for: textItem))
+                    CustomUITextView(text: $activeTextString, font: textItem.font, alignment: textItem.textAlignment, isFirstResponder: true, lineSpacing: page.lineSpacing, passPencil: handwritingEnabled, onBlankLongPress: blankLongPressHandler(for: textItem), styleRuns: textItem.styleRuns, onStyleRunsChange: { runs in session.updateTextStyleRuns(id: textItem.id, runs: runs, documentID: documentID, pageIndex: pageIndex) })
                         .frame(width: textItem.rect.width, height: textItem.rect.height)
                         .position(x: textItem.rect.midX, y: textItem.rect.midY)
                         .onChange(of: activeTextString) { _, newValue in session.updateText(id: textItem.id, text: newValue, documentID: documentID, pageIndex: pageIndex) }
@@ -289,8 +292,57 @@ struct BoardPageEditor: View {
             }
             
             if let rect = committedSelectionRect, tool == .select, liveSelectionRect == nil {
-                Rectangle().fill(Color.accentColor.opacity(0.10)).overlay(Rectangle().stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1.5, dash: [6, 4]))).frame(width: rect.width, height: rect.height).position(x: rect.midX, y: rect.midY).allowsHitTesting(false)
-                regionActionBar(rect: rect, page: page).position(x: min(max(rect.midX, 130), page.pageSize.width - 130), y: rect.minY > 60 ? rect.minY - 30 : min(rect.maxY + 30, page.pageSize.height - 24)).zIndex(1001)
+                // سحب داخل التحديد ينقل كل محتوياته (نص/خط يد/صور/هايلايتر/مراسي) معاً.
+                Rectangle().fill(Color.accentColor.opacity(0.10))
+                    .overlay(Rectangle().stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])))
+                    .frame(width: rect.width, height: rect.height)
+                    .position(x: rect.midX + selectionMoveOffset.width, y: rect.midY + selectionMoveOffset.height)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .named(BoardPageSpace.name))
+                        .onChanged { value in selectionMoveOffset = value.translation }
+                        .onEnded { value in
+                            let delta = value.translation
+                            selectionMoveOffset = .zero
+                            if abs(delta.width) > 2 || abs(delta.height) > 2 {
+                                session.moveSelection(rect: rect, by: delta, documentID: documentID, pageIndex: pageIndex)
+                                committedSelectionRect = rect.offsetBy(dx: delta.width, dy: delta.height)
+                            }
+                        })
+                    .zIndex(900)
+                regionActionBar(rect: rect, page: page).position(x: min(max(rect.midX, 220), page.pageSize.width - 220), y: rect.minY > 60 ? rect.minY - 30 : min(rect.maxY + 30, page.pageSize.height - 24)).zIndex(1001)
+            }
+
+            // مراسي التسجيل الصوتي على الأسطر: سحب للنقل، نقر للتشغيل/الإيقاف.
+            ForEach(page.extras.audioAnchors) { anchor in
+                let drag = anchorDragOffsets[anchor.id] ?? .zero
+                let playing = audioAnchors.playingFileName == anchor.fileName
+                Image(systemName: playing ? "stop.circle.fill" : AudioAnchorIcon.systemName)
+                    .font(.system(size: 26))
+                    .foregroundStyle(playing ? Color.red : Color.accentColor)
+                    .background(Circle().fill(Color.white.opacity(0.9)))
+                    .position(x: anchor.x + drag.width, y: anchor.y + drag.height)
+                    .contentShape(Circle())
+                    .onTapGesture { audioAnchors.togglePlayback(fileName: anchor.fileName) }
+                    .gesture(DragGesture(minimumDistance: 6, coordinateSpace: .named(BoardPageSpace.name))
+                        .onChanged { value in anchorDragOffsets[anchor.id] = value.translation }
+                        .onEnded { value in
+                            anchorDragOffsets[anchor.id] = nil
+                            let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
+                            let raw = CGPoint(x: anchor.x + value.translation.width, y: anchor.y + value.translation.height)
+                            // تثبيت على أقرب سطر كتابة.
+                            let lineHeight = max(PageMetrics.fontSize * page.lineSpacing, 1)
+                            let row = round((raw.y - writable.minY) / lineHeight)
+                            let snappedY = writable.minY + row * lineHeight + lineHeight / 2
+                            let point = CGPoint(x: min(max(raw.x, writable.minX), writable.maxX),
+                                                y: min(max(snappedY, writable.minY), writable.maxY))
+                            session.moveAudioAnchor(id: anchor.id, to: point, documentID: documentID, pageIndex: pageIndex)
+                        })
+                    .contextMenu {
+                        Button(role: .destructive) {
+                            session.deleteAudioAnchor(id: anchor.id, documentID: documentID, pageIndex: pageIndex)
+                        } label: { Label("حذف التسجيل", systemImage: "trash") }
+                    }
+                    .zIndex(950)
             }
             
             if !currentAlignmentGuides.isEmpty {
@@ -358,11 +410,31 @@ struct BoardPageEditor: View {
     }
     
     private func regionActionBar(rect: CGRect, page: BoardPageData) -> some View {
-        HStack(spacing: 4) {
+        let summary = session.selectionSummary(rect: rect, documentID: documentID, pageIndex: pageIndex)
+        let total = summary.texts + summary.strokes + summary.images + summary.highlights + summary.anchors
+        return HStack(spacing: 4) {
+            if total > 0 {
+                Text("\(total)").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.horizontal, 4)
+                regionButton(systemName: "scissors", title: "قص") {
+                    session.cutSelection(rect: rect, documentID: documentID, pageIndex: pageIndex)
+                    committedSelectionRect = nil; selectedImageIDs.removeAll()
+                }
+                regionButton(systemName: "doc.on.doc", title: "نسخ") {
+                    _ = session.copySelection(rect: rect, documentID: documentID, pageIndex: pageIndex)
+                }
+                regionButton(systemName: "trash", title: "حذف") {
+                    session.deleteSelection(rect: rect, documentID: documentID, pageIndex: pageIndex)
+                    committedSelectionRect = nil; selectedImageIDs.removeAll()
+                }
+                Divider().frame(height: 22)
+            }
+            if session.selectionClipboard != nil {
+                regionButton(systemName: "doc.on.clipboard", title: "لصق") {
+                    _ = session.pasteSelection(documentID: documentID, pageIndex: pageIndex)
+                }
+                Divider().frame(height: 22)
+            }
             regionButton(systemName: "camera.viewfinder", title: "صورة") { captureRegion(rect, action: .share) }
-            Divider().frame(height: 22)
-            regionButton(systemName: "doc.on.doc", title: "نسخ") { captureRegion(rect, action: .copy) }
-            Divider().frame(height: 22)
             regionButton(systemName: "plus.square.on.square", title: "إدراج") { captureRegion(rect, action: .insert) }
             Divider().frame(height: 22)
             regionButton(systemName: "xmark", title: "إلغاء") { committedSelectionRect = nil; selectedImageIDs.removeAll() }
@@ -429,7 +501,7 @@ struct BoardPageEditor: View {
     }
     
     private func normalizePageIndex() { guard let document = session.document(documentID), !document.pages.isEmpty else { return }; let normalized = min(max(pageIndex, 0), document.pages.count - 1); if pageIndex != normalized { pageIndex = normalized } }
-    private func handleDeleteSelectionRequest() { guard deleteSelectionRequest != lastDeleteSelectionRequest else { return }; lastDeleteSelectionRequest = deleteSelectionRequest; guard tool == .select, !selectedImageIDs.isEmpty else { return }; for id in selectedImageIDs { session.deleteImage(id, documentID: documentID, pageIndex: pageIndex) }; selectedImageIDs.removeAll() }
+    private func handleDeleteSelectionRequest() { guard deleteSelectionRequest != lastDeleteSelectionRequest else { return }; lastDeleteSelectionRequest = deleteSelectionRequest; guard tool == .select else { return }; if let rect = committedSelectionRect { session.deleteSelection(rect: rect, documentID: documentID, pageIndex: pageIndex); committedSelectionRect = nil }; for id in selectedImageIDs { session.deleteImage(id, documentID: documentID, pageIndex: pageIndex) }; selectedImageIDs.removeAll() }
 }
 
 struct CapturedImage: Identifiable { let id = UUID(); let image: UIImage; let url: URL }

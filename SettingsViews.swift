@@ -72,6 +72,24 @@ struct PageSettingsView: View {
                     Stepper("تباعد الأسطر: \(page.wrappedValue.lineSpacing, specifier: "%.2f")",
                             value: page.lineSpacing, in: 1...3, step: 0.25)
                     Toggle("إظهار خطوط الكتابة", isOn: page.showsWritingGuides)
+                    Section("قالب الصفحة") {
+                        ForEach(PageTemplate.allCases) { template in
+                            Button {
+                                session.applyTemplate(template, documentID: documentID, pageIndex: pageIndex)
+                            } label: {
+                                HStack {
+                                    Label(template.displayName, systemImage: template.systemImage)
+                                        .foregroundStyle(Color.primary)
+                                    Spacer()
+                                    if page.wrappedValue.template == template {
+                                        Image(systemName: "checkmark").foregroundStyle(Color.orange)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
                 .navigationTitle("إعدادات الصفحة")
                 .navigationBarTitleDisplayMode(.inline)
