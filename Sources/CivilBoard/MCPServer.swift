@@ -280,7 +280,12 @@ final class ClaudePointerState: ObservableObject {
         self.rightToLeft = rightToLeft
         dwellSeconds = max(seconds, 1)
         freePoint = nil
-        lastPoint = startPoint(for: rects, rtl: rightToLeft)
+        // آخر موضع هو نهاية التتبّع، فينزلق المؤشر التالي منه بلا قفزة للخلف.
+        if let last = rects.last {
+            lastPoint = CGPoint(x: rightToLeft ? last.minX : last.maxX, y: last.midY)
+        } else {
+            lastPoint = startPoint(for: rects, rtl: rightToLeft)
+        }
         scheduleClear(id: id, persistent: persistent, seconds: seconds)
     }
 
@@ -332,14 +337,12 @@ struct ClaudePointerOverlay: View {
     let pageIndex: Int
     let pageSize: BoardPageSize
 
-    /// موضع المؤشر عند زمن معيّن: انزلاق ناعم 0.8s ثم تتبّع السطر ذهاباً وإياباً.
+    /// موضع المؤشر عند زمن معيّن: انزلاق ناعم ثم تتبّع كل سطور النص
+    /// بترتيب القراءة وبسرعة ثابتة تمتد مدة الكلام كاملة، بلا اهتزاز.
     private func cursorPoint(at date: Date) -> CGPoint? {
         let elapsed = max(date.timeIntervalSince(state.startedAt), 0)
-        let bob = CGFloat(sin(elapsed * 5.2)) * 3.5
         let target: CGPoint
-        var traceRect: CGRect?
         if let first = state.rects.first {
-            traceRect = first
             target = CGPoint(x: state.rightToLeft ? first.maxX : first.minX, y: first.midY)
         } else if let free = state.freePoint {
             target = free
@@ -347,31 +350,50 @@ struct ClaudePointerOverlay: View {
             return nil
         }
         // مرحلة الانزلاق من الموضع السابق إلى بداية الهدف
-        let glideDuration = 1.1
+        let glideDuration = 0.9
         if elapsed < glideDuration, let from = state.glideFrom {
             let t = elapsed / glideDuration
-            let eased = CGFloat(1 - pow(1 - t, 3)) // easeOutCubic
-            // قوس خفيف أثناء الانزلاق حتى تبدو الحركة طبيعية
-            let arc = CGFloat(sin(t * .pi)) * -14
+            // smootherstep: بلا نفضة عند الانطلاق أو الوصول.
+            let eased = CGFloat(t * t * t * (t * (t * 6 - 15) + 10))
+            let lift = min(abs(target.y - from.y) * 0.25, 12)
+            let arc = CGFloat(sin(t * .pi)) * -lift
             return CGPoint(x: from.x + (target.x - from.x) * eased,
-                           y: from.y + (target.y - from.y) * eased + arc + bob * 0.4)
+                           y: from.y + (target.y - from.y) * eased + arc)
         }
-        // مرحلة التتبّع: يمشي على السطر بسرعة ثابتة ويرجع، كقلم المعلّم
-        if let rect = traceRect, rect.width > 24 {
-            // مرور واحد بطيء على السطر يمتد مدة الكلام كاملة، لا ذهاب وإياب سريع يسبق الصوت.
+        // مرحلة التتبّع: يمشي على كل السطور (لا الأول فقط) بسرعة قراءة
+        // ثابتة موزّعة على مدة الكلام، فلا يسبق الصوت ولا يقف جامداً.
+        if !state.rects.isEmpty {
             let travel = max(state.dwellSeconds - glideDuration, 1.5)
             let raw = (elapsed - glideDuration) / travel
-            let progress = state.persistent ? (raw.truncatingRemainder(dividingBy: 2) < 1 ? raw.truncatingRemainder(dividingBy: 2) : 2 - raw.truncatingRemainder(dividingBy: 2)) : min(max(raw, 0), 1)
-            // تنعيم عند طرفي السطر حتى لا ينعكس فجأة
-            let smooth = CGFloat(0.5 - 0.5 * cos(progress * .pi))
-            let x = state.rightToLeft
-                ? rect.maxX - rect.width * smooth
-                : rect.minX + rect.width * smooth
-            return CGPoint(x: x, y: rect.midY + bob)
+            let progress: Double
+            if state.persistent {
+                let cycle = raw.truncatingRemainder(dividingBy: 2)
+                progress = cycle < 1 ? cycle : 2 - cycle
+            } else {
+                progress = min(max(raw, 0), 1)
+            }
+            return tracePoint(progress: CGFloat(progress))
         }
-        // نقطة حرّة: اهتزاز دائري خفيف حتى يبقى حياً
-        return CGPoint(x: target.x + CGFloat(cos(elapsed * 3.4)) * 4,
-                       y: target.y + bob)
+        // نقطة حرّة: يقف ثابتاً كيد المعلّم، بلا اهتزاز دائري.
+        return target
+    }
+
+    /// نقطة عند كسر progress من مجموع أطوال السطور، بترتيب القراءة.
+    private func tracePoint(progress: CGFloat) -> CGPoint? {
+        let rects = state.rects
+        guard !rects.isEmpty else { return nil }
+        let total = rects.reduce(CGFloat(0)) { $0 + max($1.width, 1) }
+        var remaining = progress * total
+        for rect in rects {
+            let width = max(rect.width, 1)
+            if remaining <= width {
+                let x = state.rightToLeft ? rect.maxX - remaining : rect.minX + remaining
+                return CGPoint(x: x, y: rect.midY)
+            }
+            remaining -= width
+        }
+        let last = rects[rects.count - 1]
+        return CGPoint(x: state.rightToLeft ? last.minX : last.maxX, y: last.midY)
     }
 
     var body: some View {
@@ -392,25 +414,24 @@ struct ClaudePointerOverlay: View {
     }
 
     private func overlayContent(date: Date) -> some View {
-        let elapsed = max(date.timeIntervalSince(state.startedAt), 0)
-        let pulse = 0.5 + 0.5 * sin(elapsed * 4.4)
         let cursor = cursorPoint(at: date)
         return ZStack {
-            highlightRects(pulse: pulse)
+            highlightRects
             cursorGlow(cursor: cursor)
-            cursorArrow(cursor: cursor, pulse: pulse, elapsed: elapsed)
+            cursorArrow(cursor: cursor)
             labelBubble
         }
         .frame(width: pageSize.width, height: pageSize.height)
     }
 
-    private func highlightRects(pulse: Double) -> some View {
+    // تظليل ثابت بلا نبض كل إطار (النبض كان يبدو اهتزازاً ويعيد الرسم).
+    private var highlightRects: some View {
         ForEach(Array(state.rects.enumerated()), id: \.offset) { _, rect in
             RoundedRectangle(cornerRadius: 4)
-                .fill(Color.yellow.opacity(0.22 + 0.20 * pulse))
+                .fill(Color.yellow.opacity(0.34))
                 .overlay(
                     RoundedRectangle(cornerRadius: 4)
-                        .stroke(Color.orange, lineWidth: CGFloat(1.5 + 1.2 * pulse))
+                        .stroke(Color.orange, lineWidth: 2)
                 )
                 .frame(width: rect.width, height: rect.height)
                 .position(x: rect.midX, y: rect.midY)
@@ -419,22 +440,22 @@ struct ClaudePointerOverlay: View {
 
     @ViewBuilder
     private func cursorGlow(cursor: CGPoint?) -> some View {
-        if let cursor, let first = state.rects.first {
-            let x = min(max(cursor.x, first.minX + 20), max(first.maxX - 20, first.minX + 20))
+        // توهّج خفيف بلا blur: الـblur كل إطار عند 120Hz يثقل الرسم.
+        if let cursor, let line = state.rects.first(where: { abs($0.midY - cursor.y) < 2 }) {
+            let x = min(max(cursor.x, line.minX + 20), max(line.maxX - 20, line.minX + 20))
             RoundedRectangle(cornerRadius: 5)
-                .fill(Color.orange.opacity(0.38))
-                .frame(width: 64, height: first.height + 8)
-                .position(x: x, y: first.midY)
-                .blur(radius: 6)
+                .fill(Color.orange.opacity(0.26))
+                .frame(width: 56, height: line.height + 8)
+                .position(x: x, y: line.midY)
         }
     }
 
     @ViewBuilder
-    private func cursorArrow(cursor: CGPoint?, pulse: Double, elapsed: TimeInterval) -> some View {
+    private func cursorArrow(cursor: CGPoint?) -> some View {
         if let cursor {
             Circle()
-                .stroke(Color.orange.opacity(0.35 + 0.55 * pulse), lineWidth: 2)
-                .frame(width: CGFloat(20 + 16 * pulse), height: CGFloat(20 + 16 * pulse))
+                .stroke(Color.orange.opacity(0.65), lineWidth: 2)
+                .frame(width: 26, height: 26)
                 .position(x: cursor.x, y: cursor.y)
             Image(systemName: "cursorarrow.fill")
                 .font(.system(size: 32))
@@ -445,7 +466,7 @@ struct ClaudePointerOverlay: View {
                         .font(.system(size: 32))
                         .foregroundStyle(Color.black)
                 )
-                .rotationEffect(.degrees(-8 + 4 * sin(elapsed * 3.1)))
+                .rotationEffect(.degrees(-6))
                 .position(x: cursor.x - 4, y: cursor.y + 16)
         }
     }
@@ -1898,13 +1919,21 @@ enum MCPTools {
         let total = steps.reduce(0) { $0 + $1.seconds }
         sequenceTask = Task { @MainActor in
             if startDelay > 0 { try? await Task.sleep(nanoseconds: UInt64(startDelay * 1_000_000_000)) }
+            // مواعيد مطلقة: تأخّر خطوة لا يتراكم على بقية الشرح.
+            let sequenceStart = Date()
+            var cumulative = 0.0
             for step in steps {
                 if Task.isCancelled { return }
                 ClaudePointerState.shared.show(rects: step.rects, label: step.label,
                                                documentID: step.documentID, pageIndex: step.pageIndex,
                                                persistent: false, seconds: step.seconds + 0.4,
                                                rightToLeft: step.rtl)
-                try? await Task.sleep(nanoseconds: UInt64(step.seconds * 1_000_000_000))
+                cumulative += step.seconds
+                let wait = sequenceStart.addingTimeInterval(cumulative)
+                    .timeIntervalSinceNow
+                if wait > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                }
             }
         }
         var out = "بدأ تتابع الشرح: \(steps.count) خطوة، المؤشر ينزلق ويتتبّع كل سطر، المدة الكلية ~\(Int(total.rounded())) ثانية. الخطوات: "

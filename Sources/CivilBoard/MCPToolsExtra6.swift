@@ -45,6 +45,17 @@ final class WordPointerState: ObservableObject {
         return CGPoint(x: rtl ? rect.maxX - inset : rect.minX + inset, y: rect.midY)
     }
 
+    /// أين ينتهي المؤشر فعلياً بعد انجرافه داخل الكلمة (72% من عرضها).
+    /// الانزلاق للكلمة التالية يبدأ من هنا، لا من بداية الكلمة السابقة،
+    /// فلا يقفز المؤشر للخلف عند كل حدّ كلمة (كان هذا مصدر الاهتزاز).
+    static func endAnchor(for rect: CGRect, rtl: Bool) -> CGPoint {
+        let start = anchor(for: rect, rtl: rtl)
+        let drift = rect.width * 0.72
+        let x = rtl ? start.x - drift : start.x + drift
+        return CGPoint(x: min(max(x, rect.minX + 2), max(rect.maxX - 2, rect.minX + 2)),
+                       y: rect.midY)
+    }
+
     func play(segments: [WordPointerSegment], documentID: UUID, pageIndex: Int,
               startDelay: Double = 0) {
         task?.cancel()
@@ -61,13 +72,23 @@ final class WordPointerState: ObservableObject {
                     items = wordItems
                     label = segLabel
                     rightToLeft = rtl
+                    // جدولة بمواعيد مطلقة من بداية المقطع: تأخّر استيقاظ
+                    // مهمة واحدة لا يتراكم فيسبق المؤشرُ الكلامَ أو يتأخر عنه.
+                    let segmentStart = Date()
+                    var cumulative = 0.0
                     for (i, item) in wordItems.enumerated() {
                         if Task.isCancelled { return }
                         glideFrom = lastPoint
                         currentIndex = i
-                        wordStartedAt = Date()
-                        lastPoint = Self.anchor(for: item.rect, rtl: rtl)
-                        try? await Task.sleep(nanoseconds: UInt64(item.dwell * 1e9))
+                        wordStartedAt = segmentStart.addingTimeInterval(cumulative)
+                        lastPoint = Self.endAnchor(for: item.rect, rtl: rtl)
+                        cumulative += item.dwell
+                        let wait = segmentStart.addingTimeInterval(cumulative)
+                            .timeIntervalSinceNow
+                        if wait > 0 {
+                            try? await Task.sleep(
+                                nanoseconds: UInt64(wait * 1e9))
+                        }
                     }
                     // وقفة قصيرة على آخر كلمة قبل الانتقال/الاختفاء
                     try? await Task.sleep(nanoseconds: 450_000_000)
@@ -82,8 +103,8 @@ final class WordPointerState: ObservableObject {
                                                    documentID: documentID, pageIndex: pageIndex,
                                                    persistent: false, seconds: seconds + 0.4,
                                                    rightToLeft: rtl)
-                    if let first = rects.first {
-                        lastPoint = CGPoint(x: rtl ? first.maxX : first.minX, y: first.midY)
+                    if let last = rects.last {
+                        lastPoint = CGPoint(x: rtl ? last.minX : last.maxX, y: last.midY)
                     }
                     try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
                 }
@@ -139,47 +160,56 @@ struct WordPointerOverlay: View {
         let item = state.items[state.currentIndex]
         let rect = item.rect
         let elapsed = max(date.timeIntervalSince(state.wordStartedAt), 0)
-        let bob = CGFloat(sin(elapsed * 5.2)) * 2.5
         let start = WordPointerState.anchor(for: rect, rtl: state.rightToLeft)
-        let glide = min(0.30, item.dwell * 0.45)
+        // مدة الانزلاق بحسب المسافة: كلمة مجاورة انزلاق قصير، وانتقال
+        // لسطر جديد أطول قليلاً، وبسقف من مدة نطق الكلمة حتى لا يسبق الصوت.
+        var glide = min(0.30, item.dwell * 0.45)
+        if let from = state.glideFrom {
+            let distance = hypot(start.x - from.x, start.y - from.y)
+            glide = min(glide, max(0.12, Double(distance) / 1400))
+        }
         if elapsed < glide, let from = state.glideFrom {
             let t = elapsed / max(glide, 0.01)
-            let eased = CGFloat(t * t * (3 - 2 * t)) // smoothstep
-            let arc = CGFloat(sin(t * .pi)) * -8
+            // smootherstep: سرعة وتسارع صفريان عند الطرفين، بلا نفضة.
+            let eased = CGFloat(t * t * t * (t * (t * 6 - 15) + 10))
+            // قوس فقط عند تغيير السطر؛ على نفس السطر يمشي مستقيماً كالقلم.
+            let lift = min(abs(start.y - from.y) * 0.25, 10)
+            let arc = CGFloat(sin(t * .pi)) * -lift
             return CGPoint(x: from.x + (start.x - from.x) * eased,
-                           y: from.y + (start.y - from.y) * eased + arc + bob * 0.4)
+                           y: from.y + (start.y - from.y) * eased + arc)
         }
         let span = max(item.dwell - glide, 0.1)
-        let progress = min(max((elapsed - glide) / span, 0), 1)
+        let raw = min(max((elapsed - glide) / span, 0), 1)
+        // انجراف داخل الكلمة بتسارع وتباطؤ ناعمين لا سرعة ثابتة تنقطع فجأة.
+        let progress = raw * raw * (3 - 2 * raw)
         let drift = rect.width * 0.72 * CGFloat(progress)
         let x = state.rightToLeft ? start.x - drift : start.x + drift
-        return CGPoint(x: x, y: rect.midY + bob)
+        return CGPoint(x: x, y: rect.midY)
     }
 
     private func content(date: Date) -> some View {
-        let elapsed = max(date.timeIntervalSince(state.wordStartedAt), 0)
-        let pulse = 0.5 + 0.5 * sin(elapsed * 4.4)
         let cursor = cursorPoint(at: date)
         return ZStack {
-            wordHighlights(pulse: pulse)
-            cursorArrow(cursor: cursor, pulse: pulse, elapsed: elapsed)
+            wordHighlights
+            cursorArrow(cursor: cursor)
             wordBubble
             labelBubble
         }
         .frame(width: pageSize.width, height: pageSize.height)
     }
 
-    private func wordHighlights(pulse: Double) -> some View {
+    // تظليل ثابت بلا نبض: النبض كل إطار كان يعيد رسم الطبقة ويبدو اهتزازاً.
+    private var wordHighlights: some View {
         ForEach(Array(state.items.enumerated()), id: \.offset) { index, item in
             let isCurrent = index == state.currentIndex
             let isPast = index < state.currentIndex
             if isCurrent || isPast {
                 RoundedRectangle(cornerRadius: 4)
-                    .fill(Color.yellow.opacity(isCurrent ? 0.38 + 0.18 * pulse : 0.13))
+                    .fill(Color.yellow.opacity(isCurrent ? 0.45 : 0.13))
                     .overlay(
                         RoundedRectangle(cornerRadius: 4)
                             .stroke(Color.orange.opacity(isCurrent ? 1 : 0.35),
-                                    lineWidth: isCurrent ? CGFloat(1.8 + 1.1 * pulse) : 1)
+                                    lineWidth: isCurrent ? 2.2 : 1)
                     )
                     .frame(width: item.rect.width, height: item.rect.height)
                     .position(x: item.rect.midX, y: item.rect.midY)
@@ -188,11 +218,11 @@ struct WordPointerOverlay: View {
     }
 
     @ViewBuilder
-    private func cursorArrow(cursor: CGPoint?, pulse: Double, elapsed: TimeInterval) -> some View {
+    private func cursorArrow(cursor: CGPoint?) -> some View {
         if let cursor {
             Circle()
-                .stroke(Color.orange.opacity(0.35 + 0.55 * pulse), lineWidth: 2)
-                .frame(width: CGFloat(18 + 14 * pulse), height: CGFloat(18 + 14 * pulse))
+                .stroke(Color.orange.opacity(0.65), lineWidth: 2)
+                .frame(width: 26, height: 26)
                 .position(x: cursor.x, y: cursor.y)
             Image(systemName: "cursorarrow.fill")
                 .font(.system(size: 30))
@@ -203,7 +233,7 @@ struct WordPointerOverlay: View {
                         .font(.system(size: 30))
                         .foregroundStyle(Color.black)
                 )
-                .rotationEffect(.degrees(-8 + 4 * sin(elapsed * 3.1)))
+                .rotationEffect(.degrees(-6))
                 .position(x: cursor.x - 4, y: cursor.y + 15)
         }
     }
