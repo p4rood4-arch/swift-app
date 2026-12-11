@@ -111,154 +111,7 @@ struct BoardEditorView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ZStack(alignment: .bottom) {
-                Color(uiColor: .systemGroupedBackground).ignoresSafeArea()
-                if showPageList, let docID = activeDocumentForPane {
-                    PageListView(session: session, documentID: docID, selectedPageIndex: activePane == 0 ? $session.activePageIndex : $session.secondaryPageIndex, showDeletedPages: $showDeletedPages, onClose: { withAnimation { showPageList = false } })
-                } else {
-                    editorArea
-                }
-            }
-            .clipped()
-            
-            // تظهر الكيبورد هنا فوق الشريط السفلي
-            if activeTextId != nil {
-                GlobalKeyboardView(text: $activeTextString) {
-                    commitPageText()
-                }
-                .ignoresSafeArea(.container, edges: .bottom)
-                .transition(.move(edge: .bottom))
-                .zIndex(100)
-            }
-            
-            // الكيبورد يحل مكان الشريط السفلي ويلتصق بأسفل الشاشة؛ يعود الشريط عند إغلاق الكيبورد
-            if activeTextId == nil { bottomToolbar }
-        }
-        .ignoresSafeArea(.keyboard, edges: .bottom)
-        .overlay {
-            if museWindow.isVisible {
-                GeometryReader { geometry in
-                    let W = geometry.size.width, H = geometry.size.height
-                    let mx = Double(8 / max(W, 1))
-                    let my = Double(8 / max(H, 1))
-                    // Render with clamped values so the window is never drawn off-screen,
-                    // even before onAppear validation runs.
-                    let disp = museClampedValues(x: museWindow.x, y: museWindow.y, w: museWindow.w, h: museWindow.h, width: W, height: H)
-                    let panelW = museWindow.minimized ? min(max(W * CGFloat(disp.w), 340), max(W - 16, 200)) : W * CGFloat(disp.w)
-                    let panelH = museWindow.minimized ? min(max(H * CGFloat(disp.h), 360), max(H - 16, 220)) : H * CGFloat(disp.h)
-                    let centerX = min(max(W * CGFloat(disp.x + disp.w / 2), 178), max(W - 178, 178))
-                    let centerY = min(max(H * CGFloat(disp.y + disp.h / 2), 188), max(H - 188, 188))
-                    // السحب الحي داخل اللوحة (offset/scaleEffect)؛ هنا تثبيت واحد في النهاية فقط.
-                    MuseChatPanelView(onClose: { withAnimation { museWindow.isVisible = false } },
-                        onDragEnded: { delta in
-                            let maxH = max(1 - my - disp.y, 0.18)
-                            let newH = min(max(disp.h + Double(delta / max(H, 1)), 0.18), maxH)
-                            applyMuseFrame(x: disp.x, y: disp.y, w: disp.w, h: newH, width: W, height: H)
-                        }, onSnapToHalf: {
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                                resetMuseFrame(width: W, height: H)
-                            }
-                        }, onMoveEnded: { t in
-                            // Fully inside the screen (>= 8pt margins).
-                            let newX = min(max(disp.x + Double(t.width / max(W, 1)), mx), max(mx, 1 - mx - disp.w))
-                            let newY = min(max(disp.y + Double(t.height / max(H, 1)), my), max(my, 1 - my - disp.h))
-                            applyMuseFrame(x: newX, y: newY, w: disp.w, h: disp.h, width: W, height: H)
-                        }, onResizeEnded: { t, leading in
-                            let maxH = max(1 - my - disp.y, 0.18)
-                            let newH = min(max(disp.h + Double(t.height / max(H, 1)), 0.18), maxH)
-                            if leading {
-                                // Right edge stays fixed; left edge never crosses the margin.
-                                let right = disp.x + disp.w
-                                let maxW = max(right - mx, 0.24)
-                                let newW = min(max(disp.w - Double(t.width / max(W, 1)), 0.24), maxW)
-                                applyMuseFrame(x: right - newW, y: disp.y, w: newW, h: newH, width: W, height: H)
-                            } else {
-                                let maxW = max(1 - mx - disp.x, 0.24)
-                                let newW = min(max(disp.w + Double(t.width / max(W, 1)), 0.24), maxW)
-                                applyMuseFrame(x: disp.x, y: disp.y, w: newW, h: newH, width: W, height: H)
-                            }
-                        },
-                        isMinimized: museWindow.minimized,
-                        onToggleMinimize: {
-                            museWindow.screenSize = CGSize(width: W, height: H)
-                            museWindow.toggleMinimize(animated: true)
-                        },
-                        dragLimits: .onScreen(panelSize: CGSize(width: panelW, height: panelH),
-                                              left: centerX - panelW / 2, top: centerY - panelH / 2,
-                                              screen: geometry.size))
-                    .frame(width: panelW, height: panelH)
-                    .position(x: centerX, y: centerY)
-                    .transition(.opacity)
-                    .onAppear {
-                        museWindow.screenSize = geometry.size
-                        validateMuseFrame(width: W, height: H)
-                    }
-                    .onChange(of: geometry.size) { _, newSize in
-                        // Rotation / resize: keep the whole window inside with 8pt margins.
-                        museWindow.screenSize = newSize
-                        clampMuseFrame(width: newSize.width, height: newSize.height)
-                    }
-                }
-                // Physical coordinates always: x=0 is the physical LEFT edge,
-                // even though the app environment is RTL (which flipped .position).
-                // The panel re-applies RTL internally for its Arabic content.
-                .environment(\.layoutDirection, .leftToRight)
-            }
-        }
-        .preferredColorScheme(.light)
-        .environment(\.layoutDirection, .rightToLeft)
-        .onReceive(NotificationCenter.default.publisher(for: .civilBoardSplitControl)) { note in
-            let info = note.userInfo ?? [:]
-            withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
-                if let enabled = info["enabled"] as? Bool { splitEnabled = enabled; if !enabled { activePane = 0 } }
-                if let same = info["sameDocument"] as? Bool { sameDocumentInSplit = same }
-                if let ratio = info["ratio"] as? Double { splitRatio = CGFloat(min(max(ratio, 0.1), 0.9)) }
-            }
-        }
-        .sheet(isPresented: $showPenSettings) { PenSettingsView(penColor: $penColor, fingerDrawing: $fingerDrawing, shapeRecognitionEnabled: $shapeRecognitionEnabled, handwritingEnabled: $handwritingEnabled, recognitionLanguage: $recognitionLanguage, highlighterWidthReadOnly: highlighterWidth, toolbarOrderString: $toolbarOrderString) }
-        .sheet(isPresented: $showHighlighterSettings) { HighlighterSettingsView(highlighterColor: $highlighterColor, highlighterWidth: $highlighterWidth, eraseHighlighterWithEraser: $eraseHighlighterWithEraser) }
-        .sheet(isPresented: $showPageSettings) { if let docID = activeDocumentForPane { PageSettingsView(session: session, documentID: docID, pageIndex: activeIndex) } }
-        .confirmationDialog("تقسيم الشاشة", isPresented: $showSplitOptions, titleVisibility: .visible) {
-            if splitEnabled {
-                Button("إلغاء التقسيم", role: .destructive) { splitEnabled = false; activePane = 0 }
-            } else {
-                Button("تقسيم بنفس الملف") { sameDocumentInSplit = true; splitEnabled = true }
-                Button("تقسيم مع ملف آخر…") { sameDocumentInSplit = false; showSecondDocPicker = true }
-            }
-            Button("إلغاء", role: .cancel) {}
-        }
-        .sheet(isPresented: $showSecondDocPicker) {
-            SecondDocumentPickerView(session: session, onPick: { id in
-                session.secondaryDocumentID = id
-                session.secondaryPageIndex = 0
-                sameDocumentInSplit = false
-                splitEnabled = true
-                showSecondDocPicker = false
-            }, onClose: { showSecondDocPicker = false })
-        }
-        .sheet(isPresented: $showRecordings) { RecordingLibraryView(recorder: recorder) }
-        .sheet(isPresented: $showAudioClips) { AudioClipsLibraryView() }
-        .sheet(isPresented: $showShapeGallery) {
-            BoardShapeGalleryView { kind in
-                commitPageText()
-                if let documentID = activeDocumentForPane { session.addShape(kind: kind, documentID: documentID, pageIndex: activeIndex) }
-            }
-        }
-        .sheet(isPresented: $showTableGallery) {
-            BoardTableGalleryView { rows, cols, style in
-                commitPageText()
-                if let documentID = activeDocumentForPane { session.addTable(rows: rows, columns: cols, style: style, documentID: documentID, pageIndex: activeIndex) }
-            }
-        }
-        .sheet(isPresented: $showSearch) {
-            LibrarySearchView(session: session) { documentID, pageIndex in
-                session.openDocument(documentID)
-                session.activePageIndex = pageIndex
-                activePane = 0
-                showSearch = false
-            }
-        }
+        editorWithSheets
         .alert("Board", isPresented: Binding(get: { audioRecorder.errorMessage != nil }, set: { if !$0 { audioRecorder.errorMessage = nil } })) { Button("حسناً", role: .cancel) {} } message: { Text(audioRecorder.errorMessage ?? "") }
         .sheet(isPresented: $showPhotos) {
             BoardPhotoImporter(onPick: { image in
@@ -332,6 +185,166 @@ struct BoardEditorView: View {
             commitPageText()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { showTableGallery = true }
         }
+    }
+
+    private var editorWithSheets: some View {
+        editorCore
+        .sheet(isPresented: $showPenSettings) { PenSettingsView(penColor: $penColor, fingerDrawing: $fingerDrawing, shapeRecognitionEnabled: $shapeRecognitionEnabled, handwritingEnabled: $handwritingEnabled, recognitionLanguage: $recognitionLanguage, highlighterWidthReadOnly: highlighterWidth, toolbarOrderString: $toolbarOrderString) }
+        .sheet(isPresented: $showHighlighterSettings) { HighlighterSettingsView(highlighterColor: $highlighterColor, highlighterWidth: $highlighterWidth, eraseHighlighterWithEraser: $eraseHighlighterWithEraser) }
+        .sheet(isPresented: $showPageSettings) { if let docID = activeDocumentForPane { PageSettingsView(session: session, documentID: docID, pageIndex: activeIndex) } }
+        .confirmationDialog("تقسيم الشاشة", isPresented: $showSplitOptions, titleVisibility: .visible) {
+            if splitEnabled {
+                Button("إلغاء التقسيم", role: .destructive) { splitEnabled = false; activePane = 0 }
+            } else {
+                Button("تقسيم بنفس الملف") { sameDocumentInSplit = true; splitEnabled = true }
+                Button("تقسيم مع ملف آخر…") { sameDocumentInSplit = false; showSecondDocPicker = true }
+            }
+            Button("إلغاء", role: .cancel) {}
+        }
+        .sheet(isPresented: $showSecondDocPicker) {
+            SecondDocumentPickerView(session: session, onPick: { id in
+                session.secondaryDocumentID = id
+                session.secondaryPageIndex = 0
+                sameDocumentInSplit = false
+                splitEnabled = true
+                showSecondDocPicker = false
+            }, onClose: { showSecondDocPicker = false })
+        }
+        .sheet(isPresented: $showRecordings) { RecordingLibraryView(recorder: recorder) }
+        .sheet(isPresented: $showAudioClips) { AudioClipsLibraryView() }
+        .sheet(isPresented: $showShapeGallery) {
+            BoardShapeGalleryView { kind in
+                commitPageText()
+                if let documentID = activeDocumentForPane { session.addShape(kind: kind, documentID: documentID, pageIndex: activeIndex) }
+            }
+        }
+        .sheet(isPresented: $showTableGallery) {
+            BoardTableGalleryView { rows, cols, style in
+                commitPageText()
+                if let documentID = activeDocumentForPane { session.addTable(rows: rows, columns: cols, style: style, documentID: documentID, pageIndex: activeIndex) }
+            }
+        }
+        .sheet(isPresented: $showSearch) {
+            LibrarySearchView(session: session) { documentID, pageIndex in
+                session.openDocument(documentID)
+                session.activePageIndex = pageIndex
+                activePane = 0
+                showSearch = false
+            }
+        }
+    }
+
+
+    private var editorCore: some View {
+        VStack(spacing: 0) {
+            ZStack(alignment: .bottom) {
+                Color(uiColor: .systemGroupedBackground).ignoresSafeArea()
+                if showPageList, let docID = activeDocumentForPane {
+                    PageListView(session: session, documentID: docID, selectedPageIndex: activePane == 0 ? $session.activePageIndex : $session.secondaryPageIndex, showDeletedPages: $showDeletedPages, onClose: { withAnimation { showPageList = false } })
+                } else {
+                    editorArea
+                }
+            }
+            .clipped()
+            
+            // تظهر الكيبورد هنا فوق الشريط السفلي
+            if activeTextId != nil {
+                GlobalKeyboardView(text: $activeTextString) {
+                    commitPageText()
+                }
+                .ignoresSafeArea(.container, edges: .bottom)
+                .transition(.move(edge: .bottom))
+                .zIndex(100)
+            }
+            
+            // الكيبورد يحل مكان الشريط السفلي ويلتصق بأسفل الشاشة؛ يعود الشريط عند إغلاق الكيبورد
+            if activeTextId == nil { bottomToolbar }
+        }
+        .ignoresSafeArea(.keyboard, edges: .bottom)
+        .overlay { museWindowOverlay }
+        .preferredColorScheme(.light)
+        .environment(\.layoutDirection, .rightToLeft)
+        .onReceive(NotificationCenter.default.publisher(for: .civilBoardSplitControl)) { note in
+            let info = note.userInfo ?? [:]
+            withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+                if let enabled = info["enabled"] as? Bool { splitEnabled = enabled; if !enabled { activePane = 0 } }
+                if let same = info["sameDocument"] as? Bool { sameDocumentInSplit = same }
+                if let ratio = info["ratio"] as? Double { splitRatio = CGFloat(min(max(ratio, 0.1), 0.9)) }
+            }
+        }
+    }
+
+    
+    @ViewBuilder
+    private var museWindowOverlay: some View {
+            if museWindow.isVisible {
+                GeometryReader { geometry in
+                    let W = geometry.size.width, H = geometry.size.height
+                    let mx = Double(8 / max(W, 1))
+                    let my = Double(8 / max(H, 1))
+                    // Render with clamped values so the window is never drawn off-screen,
+                    // even before onAppear validation runs.
+                    let disp = museClampedValues(x: museWindow.x, y: museWindow.y, w: museWindow.w, h: museWindow.h, width: W, height: H)
+                    let panelW = museWindow.minimized ? min(max(W * CGFloat(disp.w), 340), max(W - 16, 200)) : W * CGFloat(disp.w)
+                    let panelH = museWindow.minimized ? min(max(H * CGFloat(disp.h), 360), max(H - 16, 220)) : H * CGFloat(disp.h)
+                    let centerX = min(max(W * CGFloat(disp.x + disp.w / 2), 178), max(W - 178, 178))
+                    let centerY = min(max(H * CGFloat(disp.y + disp.h / 2), 188), max(H - 188, 188))
+                    // السحب الحي داخل اللوحة (offset/scaleEffect)؛ هنا تثبيت واحد في النهاية فقط.
+                    MuseChatPanelView(onClose: { withAnimation { museWindow.isVisible = false } },
+                        onDragEnded: { delta in
+                            let maxH = max(1 - my - disp.y, 0.18)
+                            let newH = min(max(disp.h + Double(delta / max(H, 1)), 0.18), maxH)
+                            applyMuseFrame(x: disp.x, y: disp.y, w: disp.w, h: newH, width: W, height: H)
+                        }, onSnapToHalf: {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                                resetMuseFrame(width: W, height: H)
+                            }
+                        }, onMoveEnded: { t in
+                            // Fully inside the screen (>= 8pt margins).
+                            let newX = min(max(disp.x + Double(t.width / max(W, 1)), mx), max(mx, 1 - mx - disp.w))
+                            let newY = min(max(disp.y + Double(t.height / max(H, 1)), my), max(my, 1 - my - disp.h))
+                            applyMuseFrame(x: newX, y: newY, w: disp.w, h: disp.h, width: W, height: H)
+                        }, onResizeEnded: { t, leading in
+                            let maxH = max(1 - my - disp.y, 0.18)
+                            let newH = min(max(disp.h + Double(t.height / max(H, 1)), 0.18), maxH)
+                            if leading {
+                                // Right edge stays fixed; left edge never crosses the margin.
+                                let right = disp.x + disp.w
+                                let maxW = max(right - mx, 0.24)
+                                let newW = min(max(disp.w - Double(t.width / max(W, 1)), 0.24), maxW)
+                                applyMuseFrame(x: right - newW, y: disp.y, w: newW, h: newH, width: W, height: H)
+                            } else {
+                                let maxW = max(1 - mx - disp.x, 0.24)
+                                let newW = min(max(disp.w + Double(t.width / max(W, 1)), 0.24), maxW)
+                                applyMuseFrame(x: disp.x, y: disp.y, w: newW, h: newH, width: W, height: H)
+                            }
+                        },
+                        isMinimized: museWindow.minimized,
+                        onToggleMinimize: {
+                            museWindow.screenSize = CGSize(width: W, height: H)
+                            museWindow.toggleMinimize(animated: true)
+                        },
+                        dragLimits: .onScreen(panelSize: CGSize(width: panelW, height: panelH),
+                                              left: centerX - panelW / 2, top: centerY - panelH / 2,
+                                              screen: geometry.size))
+                    .frame(width: panelW, height: panelH)
+                    .position(x: centerX, y: centerY)
+                    .transition(.opacity)
+                    .onAppear {
+                        museWindow.screenSize = geometry.size
+                        validateMuseFrame(width: W, height: H)
+                    }
+                    .onChange(of: geometry.size) { _, newSize in
+                        // Rotation / resize: keep the whole window inside with 8pt margins.
+                        museWindow.screenSize = newSize
+                        clampMuseFrame(width: newSize.width, height: newSize.height)
+                    }
+                }
+                // Physical coordinates always: x=0 is the physical LEFT edge,
+                // even though the app environment is RTL (which flipped .position).
+                // The panel re-applies RTL internally for its Arabic content.
+                .environment(\.layoutDirection, .leftToRight)
+            }
     }
     
     private func commitPageText() {

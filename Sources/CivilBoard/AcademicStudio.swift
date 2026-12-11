@@ -388,6 +388,7 @@ final class AcademicStudioStore: ObservableObject {
 extension AcademicBuilder {
     /// ينشئ الملف الأكاديمي ويفتحه في النصف الثاني من الشاشة
     /// المنقسمة بجانب مستند عمر الحالي، فلا يضيع موضعه أبداً.
+    @MainActor
     @discardableResult
     static func createBeside(session: EditorSession, name: String,
                              pages: [BoardPageData],
@@ -558,6 +559,7 @@ struct AcademicStudioView: View {
                     in: RoundedRectangle(cornerRadius: 18))
     }
 
+    @MainActor
     private func create() {
         guard let session = MCPBridge.shared.session else {
             store.lastMessage = "تعذّر الوصول إلى جلسة التحرير."
@@ -587,6 +589,7 @@ extension MCPTools {
         "academic_append", "academic_apply_format",
     ]
 
+    @MainActor
     static func academicTool(name: String, args: [String: Any],
                              session: EditorSession) -> String? {
         guard academicToolNames.contains(name) else { return nil }

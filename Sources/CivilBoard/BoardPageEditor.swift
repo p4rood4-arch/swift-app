@@ -97,26 +97,7 @@ struct BoardPageEditor: View {
         }
         .clipped()
         .ignoresSafeArea(.container, edges: .top)
-        .overlay(alignment: .bottom) {
-            if editingCellTableID != nil {
-                VStack(spacing: 0) {
-                    HStack(spacing: 12) {
-                        Button { moveCellEditing(by: -1) } label: { Label("الخلية السابقة", systemImage: "chevron.up") }
-                        Button { moveCellEditing(by: 1) } label: { Label("الخلية التالية", systemImage: "chevron.down") }
-                        Spacer()
-                        Text("صف \(editingCellRow + 1) · عمود \(editingCellCol + 1)")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Button("تم") { finishCellEditing() }.font(.body.bold())
-                    }
-                    .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(Color(uiColor: .secondarySystemBackground))
-                    GlobalKeyboardView(text: $cellDraft, title: "خلية الجدول", usesBindingOnly: true, showsFormatBar: false) {
-                        finishCellEditing()
-                    }
-                }
-                .transition(.move(edge: .bottom))
-            }
-        }
+        .overlay(alignment: .bottom) { cellEditBar }
         .onChange(of: cellDraft) { _, newValue in
             if let tableID = editingCellTableID {
                 session.updateTableCellLive(tableID: tableID, row: editingCellRow, col: editingCellCol, text: newValue, documentID: documentID, pageIndex: pageIndex)
@@ -154,6 +135,28 @@ struct BoardPageEditor: View {
                 })
             }
         }
+    }
+    
+    @ViewBuilder
+    private var cellEditBar: some View {
+            if editingCellTableID != nil {
+                VStack(spacing: 0) {
+                    HStack(spacing: 12) {
+                        Button { moveCellEditing(by: -1) } label: { Label("الخلية السابقة", systemImage: "chevron.up") }
+                        Button { moveCellEditing(by: 1) } label: { Label("الخلية التالية", systemImage: "chevron.down") }
+                        Spacer()
+                        Text("صف \(editingCellRow + 1) · عمود \(editingCellCol + 1)")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Button("تم") { finishCellEditing() }.font(.body.bold())
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(Color(uiColor: .secondarySystemBackground))
+                    GlobalKeyboardView(text: $cellDraft, title: "خلية الجدول", usesBindingOnly: true, showsFormatBar: false) {
+                        finishCellEditing()
+                    }
+                }
+                .transition(.move(edge: .bottom))
+            }
     }
     
     private func beginCellEditing(table: BoardTableObject, row: Int, col: Int, page: BoardPageData) {
@@ -359,6 +362,22 @@ struct BoardPageEditor: View {
     
     private func pageLayers(page: BoardPageData, displayScale: CGFloat) -> some View {
         ZStack {
+            canvasLayer(page: page, displayScale: displayScale)
+            textsLayer(page: page)
+            imagesLayer(page: page)
+            selectionLayer(page: page)
+            shapesLayer(page: page)
+            tablesLayer(page: page)
+            anchorsLayer(page: page)
+            guidesAndOverlaysLayer(page: page)
+        }
+        .frame(width: page.pageSize.width, height: page.pageSize.height)
+        .coordinateSpace(name: BoardPageSpace.name)
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private func canvasLayer(page: BoardPageData, displayScale: CGFloat) -> some View {
             BoardCanvasRepresentable(
                 drawingData: page.drawingData, extras: page.extras, pageSize: page.pageSize,
                 pageBackground: page.background, showsWritingGuides: page.showsWritingGuides,
@@ -377,6 +396,10 @@ struct BoardPageEditor: View {
                 onSelectionDrag: { start, current, ended in handleSelectionDrag(start: start, current: current, ended: ended, page: page) }
             )
             
+    }
+
+    @ViewBuilder
+    private func textsLayer(page: BoardPageData) -> some View {
             ForEach(page.extras.texts) { textItem in
                 if activeTextId == textItem.id {
                     CustomUITextView(text: $activeTextString, font: textItem.font, alignment: textItem.textAlignment, isFirstResponder: true, lineSpacing: page.lineSpacing, passPencil: handwritingEnabled, onBlankLongPress: blankLongPressHandler(for: textItem), styleRuns: textItem.styleRuns, onStyleRunsChange: { runs in session.updateTextStyleRuns(id: textItem.id, runs: runs, documentID: documentID, pageIndex: pageIndex) })
@@ -397,6 +420,10 @@ struct BoardPageEditor: View {
                 }
             }
             
+    }
+
+    @ViewBuilder
+    private func imagesLayer(page: BoardPageData) -> some View {
             ForEach(page.extras.images) { boardImage in
                 InteractiveBoardImageView(image: boardImage, selected: selectedImageIDs.contains(boardImage.id), editable: imagesInteractive, onSelect: { guard imagesInteractive else { return }; selectedImageIDs = [boardImage.id]; committedSelectionRect = nil }, onCommit: { rect, committing in
                     let area = page.writableRect
@@ -414,6 +441,10 @@ struct BoardPageEditor: View {
                 .allowsHitTesting(imagesInteractive)
             }
             
+    }
+
+    @ViewBuilder
+    private func selectionLayer(page: BoardPageData) -> some View {
             if let rect = liveSelectionRect {
                 Rectangle().fill(Color.accentColor.opacity(0.12)).overlay(Rectangle().stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))).frame(width: rect.width, height: rect.height).position(x: rect.midX, y: rect.midY).allowsHitTesting(false)
             }
@@ -440,6 +471,10 @@ struct BoardPageEditor: View {
             }
 
 
+    }
+
+    @ViewBuilder
+    private func shapesLayer(page: BoardPageData) -> some View {
             // أشكال هندسية مثل Pages: نقرة للتحديد، ٨ مقابض (زوايا +
             // منتصفات أضلاع) للتحجيم الحي، سحب الجسم للتحريك.
             ForEach(page.extras.shapes) { shape in
@@ -510,6 +545,10 @@ struct BoardPageEditor: View {
                     .zIndex(isSelected ? 950 : 940)
             }
             
+    }
+
+    @ViewBuilder
+    private func tablesLayer(page: BoardPageData) -> some View {
             ForEach(page.extras.tables) { table in
                 let drag = objectDragOffsets[table.id] ?? .zero
                 let resize = objectResizeOffsets[table.id] ?? .zero
@@ -564,6 +603,10 @@ struct BoardPageEditor: View {
                     .zIndex(945)
             }
 
+    }
+
+    @ViewBuilder
+    private func anchorsLayer(page: BoardPageData) -> some View {
             // مراسي التسجيل الصوتي على الأسطر: سحب للنقل، نقر للتشغيل/الإيقاف.
             ForEach(page.extras.audioAnchors) { anchor in
                 let drag = anchorDragOffsets[anchor.id] ?? .zero
@@ -599,6 +642,10 @@ struct BoardPageEditor: View {
                     .zIndex(950)
             }
             
+    }
+
+    @ViewBuilder
+    private func guidesAndOverlaysLayer(page: BoardPageData) -> some View {
             if !currentAlignmentGuides.isEmpty {
                 ForEach(currentAlignmentGuides) { guide in
                     switch guide {
@@ -626,11 +673,8 @@ struct BoardPageEditor: View {
             // كتابة Muse الحية: قلم يتحرك والحروف تتشكل بالحبر أمام عمر
             LiveWriteOverlay(documentID: documentID, pageIndex: pageIndex, pageSize: page.pageSize)
                 .zIndex(1102)
-        }
-        .frame(width: page.pageSize.width, height: page.pageSize.height)
-        .coordinateSpace(name: BoardPageSpace.name)
-        .contentShape(Rectangle())
     }
+
     
     /// أثناء أداة التحديد: ضغطة مطوّلة على سطر فارغ داخل حقل الكتابة تفتح اختيار الصورة وتضعها في نفس الموضع.
     private func blankLongPressHandler(for textItem: BoardText) -> ((CGPoint) -> Void)? {
@@ -941,6 +985,16 @@ struct BoardTableView: View {
             let rowY = cumulative(rowFractions, total: geo.size.height)
             let textColor = table.textColorHex.flatMap { UIColor(hex: $0) }.map { Color(uiColor: $0) } ?? Color.black
             ZStack(alignment: .topLeading) {
+                tableCells(rows: rows, cols: cols, colX: colX, rowY: rowY, textColor: textColor)
+                tableHandles(rows: rows, cols: cols, colX: colX, rowY: rowY, size: geo.size)
+            }
+            .background(Color.white)
+            .overlay(Rectangle().stroke(Color.gray, lineWidth: 1.2))
+        }
+    }
+
+    @ViewBuilder
+    private func tableCells(rows: Int, cols: Int, colX: [CGFloat], rowY: [CGFloat], textColor: Color) -> some View {
                 ForEach(0..<rows, id: \.self) { row in
                     ForEach(0..<cols, id: \.self) { col in
                         let isEditing = editingRow == row && editingCol == col
@@ -961,6 +1015,10 @@ struct BoardTableView: View {
                             .position(x: (colX[col] + colX[col + 1]) / 2, y: (rowY[row] + rowY[row + 1]) / 2)
                     }
                 }
+    }
+
+    @ViewBuilder
+    private func tableHandles(rows: Int, cols: Int, colX: [CGFloat], rowY: [CGFloat], size: CGSize) -> some View {
                 if onCommitFractions != nil {
                     // مقابض حدود الأعمدة على الحافة العلوية، والصفوف على الحافة الجانبية.
                     ForEach(0..<max(cols - 1, 0), id: \.self) { col in
@@ -974,7 +1032,7 @@ struct BoardTableView: View {
                                 .onChanged { value in
                                     let sign: CGFloat = layoutDirection == .rightToLeft ? -1 : 1
                                     previewColumns = adjusted(table.resolvedColumnFractions, at: col,
-                                                              delta: sign * value.translation.width / max(geo.size.width, 1))
+                                                              delta: sign * value.translation.width / max(size.width, 1))
                                 }
                                 .onEnded { _ in
                                     if let previewColumns { onCommitFractions?(previewColumns, table.resolvedRowFractions) }
@@ -985,11 +1043,11 @@ struct BoardTableView: View {
                         Capsule().fill(Color.accentColor).frame(width: 26, height: 6)
                             .offset(x: 10)
                             .frame(width: 40, height: 30).contentShape(Rectangle())
-                            .position(x: geo.size.width - 10, y: rowY[row + 1])
+                            .position(x: size.width - 10, y: rowY[row + 1])
                             .highPriorityGesture(DragGesture(minimumDistance: 1)
                                 .onChanged { value in
                                     previewRows = adjusted(table.resolvedRowFractions, at: row,
-                                                           delta: value.translation.height / max(geo.size.height, 1))
+                                                           delta: value.translation.height / max(size.height, 1))
                                 }
                                 .onEnded { _ in
                                     if let previewRows { onCommitFractions?(table.resolvedColumnFractions, previewRows) }
@@ -997,12 +1055,7 @@ struct BoardTableView: View {
                                 })
                     }
                 }
-            }
-            .background(Color.white)
-            .overlay(Rectangle().stroke(Color.gray, lineWidth: 1.2))
-        }
     }
-
     private func cumulative(_ fractions: [CGFloat], total: CGFloat) -> [CGFloat] {
         var points: [CGFloat] = [0]
         for fraction in fractions { points.append(points[points.count - 1] + fraction * total) }
