@@ -2,10 +2,10 @@ import SwiftUI
 import UIKit
 
 enum ToolbarItemID: String, CaseIterable, Identifiable {
-    case pages, split, record, audioRecord, camera, select, pen, highlighter, pointer, prev, next, settings, search
+    case pages, split, record, audioRecord, camera, shapes, tables, select, pen, highlighter, pointer, prev, next, settings, search
     var id: String { rawValue }
-    var systemImage: String { switch self { case .pages: return "square.grid.2x2"; case .split: return "rectangle.split.1x2"; case .record: return "record.circle"; case .audioRecord: return AudioAnchorIcon.systemName; case .camera: return "camera"; case .search: return "magnifyingglass"; case .select: return "cursorarrow.rays"; case .pen: return "pencil.tip"; case .highlighter: return "highlighter"; case .pointer: return "cursorarrow"; case .prev: return "chevron.backward"; case .next: return "chevron.forward"; case .settings: return "slider.horizontal.3" } }
-    var displayName: String { switch self { case .pages: return "قائمة الصفحات"; case .split: return "تقسيم الشاشة"; case .record: return "تسجيل فيديو وصوت"; case .audioRecord: return "تسجيل صوتي"; case .camera: return "الكاميرا"; case .search: return "بحث"; case .select: return "التحديد/الكتابة"; case .pen: return "القلم"; case .highlighter: return "الهايلايتر"; case .pointer: return "الماوس"; case .prev: return "السابق"; case .next: return "التالي"; case .settings: return "إعدادات الصفحة" } }
+    var systemImage: String { switch self { case .pages: return "square.grid.2x2"; case .split: return "rectangle.split.1x2"; case .record: return "record.circle"; case .audioRecord: return AudioAnchorIcon.systemName; case .camera: return "camera"; case .shapes: return "square.on.circle"; case .tables: return "tablecells"; case .search: return "magnifyingglass"; case .select: return "cursorarrow.rays"; case .pen: return "pencil.tip"; case .highlighter: return "highlighter"; case .pointer: return "cursorarrow"; case .prev: return "chevron.backward"; case .next: return "chevron.forward"; case .settings: return "slider.horizontal.3" } }
+    var displayName: String { switch self { case .pages: return "قائمة الصفحات"; case .split: return "تقسيم الشاشة"; case .record: return "تسجيل فيديو وصوت"; case .audioRecord: return "تسجيل صوتي"; case .camera: return "الكاميرا"; case .shapes: return "الأشكال"; case .tables: return "الجداول"; case .search: return "بحث"; case .select: return "التحديد/الكتابة"; case .pen: return "القلم"; case .highlighter: return "الهايلايتر"; case .pointer: return "الماوس"; case .prev: return "السابق"; case .next: return "التالي"; case .settings: return "إعدادات الصفحة" } }
 }
 
 struct BoardEditorView: View {
@@ -40,6 +40,8 @@ struct BoardEditorView: View {
     @State private var showHighlighterSettings = false
     @State private var showPageSettings = false
     @State private var showSearch = false
+    @State private var showShapeGallery = false
+    @State private var showTableGallery = false
     @StateObject private var audioRecorder = AudioAnchorRecorder.shared
     @AppStorage("CivilBoard.ToolbarOrder") private var toolbarOrderString: String = "pages,split,record,audioRecord,camera,select,pen,highlighter,pointer,search,settings"
     @State private var deleteSelectionRequest = 0
@@ -58,7 +60,7 @@ struct BoardEditorView: View {
         // ترتيب ثابت: تسجيل فيديو وصوت، ثم التسجيل الصوتي يمينه، ثم الكاميرا يمين الصوتي.
         // أسهم الصفحات والتراجع/الإعادة في مجموعة عمودية منفصلة أسفل الشريط.
         _ = toolbarOrderString
-        return [.pages, .split, .record, .audioRecord, .camera, .select, .pen, .highlighter, .pointer, .search, .settings]
+        return [.pages, .split, .record, .audioRecord, .camera, .shapes, .tables, .select, .pen, .highlighter, .pointer, .search, .settings]
     }
     
     private var firstDocumentID: UUID? { session.activeDocumentID ?? session.documents.first?.id }
@@ -119,6 +121,18 @@ struct BoardEditorView: View {
             }, onClose: { showSecondDocPicker = false })
         }
         .sheet(isPresented: $showRecordings) { RecordingLibraryView(recorder: recorder) }
+        .sheet(isPresented: $showShapeGallery) {
+            BoardShapeGalleryView { kind in
+                commitPageText()
+                if let documentID = activeDocumentForPane { session.addShape(kind: kind, documentID: documentID, pageIndex: activeIndex) }
+            }
+        }
+        .sheet(isPresented: $showTableGallery) {
+            BoardTableGalleryView { rows, cols, style in
+                commitPageText()
+                if let documentID = activeDocumentForPane { session.addTable(rows: rows, columns: cols, style: style, documentID: documentID, pageIndex: activeIndex) }
+            }
+        }
         .sheet(isPresented: $showSearch) {
             LibrarySearchView(session: session) { documentID, pageIndex in
                 session.openDocument(documentID)
@@ -212,6 +226,8 @@ struct BoardEditorView: View {
         case .record: editorToolbarButton(selected: recorder.isRecording, icon: recorder.isRecording ? "stop.circle.fill" : "record.circle", action: { recorder.toggleRecording() }, longPress: { showRecordings = true })
         case .audioRecord: editorToolbarButton(selected: audioRecorder.isRecording, icon: audioRecorder.isRecording ? "stop.circle.fill" : AudioAnchorIcon.systemName, action: { toggleAudioRecording() }, longPress: nil)
         case .camera: editorToolbarButton(selected: false, icon: "camera", action: { openCamera() }, longPress: { commitPageText(); showPhotos = true })
+        case .shapes: editorToolbarButton(selected: false, icon: "square.on.circle", action: { commitPageText(); showShapeGallery = true }, longPress: nil)
+        case .tables: editorToolbarButton(selected: false, icon: "tablecells", action: { commitPageText(); showTableGallery = true }, longPress: nil)
         case .search: editorToolbarButton(selected: false, icon: "magnifyingglass", action: { commitPageText(); showSearch = true }, longPress: nil)
         case .select: editorToolbarButton(selected: tool == .select, icon: BoardTool.select.systemImage, action: { tool = (tool == .select) ? .none : .select }, longPress: { showYouTube = true })
         case .pen: editorToolbarButton(selected: tool == .pen, icon: BoardTool.pen.systemImage, action: { tool = (tool == .pen) ? .none : .pen }, longPress: { tool = .pen; showPenSettings = true })

@@ -1071,6 +1071,57 @@ extension EditorSession {
         }
     }
 
+
+    // MARK: Pages shapes & tables
+
+    func addShape(kind: BoardShapeKind, documentID: UUID, pageIndex: Int) {
+        performPageEdit(documentID: documentID, pageIndex: pageIndex, actionName: "إضافة شكل") { page in
+            let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
+            let side = min(writable.width, writable.height) * 0.28
+            let offset = CGFloat(page.extras.shapes.count % 5) * 14
+            let rect = CGRect(x: writable.midX - side / 2 + offset, y: writable.minY + 40 + offset, width: side, height: kind == .line ? 30 : side * 0.8)
+            page.extras.shapes.append(BoardShapeObject(kind: kind, rect: rect))
+        }
+    }
+
+    func updateShape(id: UUID, rect: CGRect, documentID: UUID, pageIndex: Int) {
+        performPageEdit(documentID: documentID, pageIndex: pageIndex, actionName: "تحريك شكل") { page in
+            if let i = page.extras.shapes.firstIndex(where: { $0.id == id }) { page.extras.shapes[i].setRect(rect) }
+        }
+    }
+
+    func deleteShape(id: UUID, documentID: UUID, pageIndex: Int) {
+        performPageEdit(documentID: documentID, pageIndex: pageIndex, actionName: "حذف شكل") { page in
+            page.extras.shapes.removeAll { $0.id == id }
+        }
+    }
+
+    func addTable(rows: Int, columns: Int, style: Int, documentID: UUID, pageIndex: Int) {
+        performPageEdit(documentID: documentID, pageIndex: pageIndex, actionName: "إضافة جدول") { page in
+            let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
+            let offset = CGFloat(page.extras.tables.count % 4) * 16
+            let rect = CGRect(x: writable.minX + offset, y: writable.minY + 30 + offset,
+                              width: writable.width, height: max(CGFloat(rows) * PageMetrics.fontSize * PageMetrics.lineSpacingMultiplier * 1.6, 70))
+            page.extras.tables.append(BoardTableObject(rect: rect, rows: rows, columns: columns, style: style))
+        }
+    }
+
+    func updateTable(_ table: BoardTableObject, documentID: UUID, pageIndex: Int) {
+        performPageEdit(documentID: documentID, pageIndex: pageIndex, actionName: "تحرير جدول") { page in
+            if let i = page.extras.tables.firstIndex(where: { $0.id == table.id }) {
+                var updated = table
+                updated.normalizeCells()
+                page.extras.tables[i] = updated
+            }
+        }
+    }
+
+    func deleteTable(id: UUID, documentID: UUID, pageIndex: Int) {
+        performPageEdit(documentID: documentID, pageIndex: pageIndex, actionName: "حذف جدول") { page in
+            page.extras.tables.removeAll { $0.id == id }
+        }
+    }
+
     // MARK: Templates
 
     @discardableResult

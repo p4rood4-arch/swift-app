@@ -70,6 +70,9 @@ struct BoardPageEditor: View {
     @State private var anchorDragOffsets: [UUID: CGSize] = [:]
     @StateObject private var audioAnchors = AudioAnchorRecorder.shared
     @State private var pendingImagePoint: CGPoint?
+    @State private var objectDragOffsets: [UUID: CGSize] = [:]
+    @State private var objectResizeOffsets: [UUID: CGSize] = [:]
+    @State private var editingTable: BoardTableObject?
     
     private let horizontalPagePadding: CGFloat = 0
     private let verticalPagePadding: CGFloat = 0
@@ -103,6 +106,11 @@ struct BoardPageEditor: View {
                 pendingImagePoint = nil
                 showPhotoPicker = false
             }, onReject: { reportMessage("تعذّر تحميل الصورة المحددة."); showPhotoPicker = false })
+        }
+        .sheet(item: $editingTable) { table in
+            BoardTableEditorView(table: table) { updated in
+                session.updateTable(updated, documentID: documentID, pageIndex: pageIndex)
+            }
         }
         .sheet(item: $cropTarget) { target in
             if let uiImage = target.image {
@@ -312,6 +320,75 @@ struct BoardPageEditor: View {
                 regionActionBar(rect: rect, page: page).position(x: min(max(rect.midX, 220), page.pageSize.width - 220), y: rect.minY > 60 ? rect.minY - 30 : min(rect.maxY + 30, page.pageSize.height - 24)).zIndex(1001)
             }
 
+
+            // أشكال هندسية وجداول مثل Pages: سحب للتحريك، مقبض زاوية لتغيير الحجم مباشرة.
+            ForEach(page.extras.shapes) { shape in
+                let drag = objectDragOffsets[shape.id] ?? .zero
+                let resize = objectResizeOffsets[shape.id] ?? .zero
+                let liveRect = CGRect(x: shape.x + drag.width, y: shape.y + drag.height,
+                                      width: max(shape.w + resize.width, 16), height: max(shape.h + resize.height, 16))
+                BoardShapeView(shape: shape)
+                    .frame(width: liveRect.width, height: liveRect.height)
+                    .overlay(Rectangle().stroke(Color.accentColor.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                    .overlay(alignment: .bottomTrailing) {
+                        Circle().fill(Color.white).overlay(Circle().stroke(Color.accentColor, lineWidth: 2))
+                            .frame(width: 22, height: 22).offset(x: 8, y: 8)
+                            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named(BoardPageSpace.name))
+                                .onChanged { objectResizeOffsets[shape.id] = $0.translation }
+                                .onEnded { value in
+                                    objectResizeOffsets[shape.id] = nil
+                                    session.updateShape(id: shape.id, rect: CGRect(x: shape.x, y: shape.y, width: max(shape.w + value.translation.width, 16), height: max(shape.h + value.translation.height, 16)), documentID: documentID, pageIndex: pageIndex)
+                                })
+                    }
+                    .position(x: liveRect.midX, y: liveRect.midY)
+                    .highPriorityGesture(DragGesture(minimumDistance: 4, coordinateSpace: .named(BoardPageSpace.name))
+                        .onChanged { objectDragOffsets[shape.id] = $0.translation }
+                        .onEnded { value in
+                            objectDragOffsets[shape.id] = nil
+                            session.updateShape(id: shape.id, rect: shape.rect.offsetBy(dx: value.translation.width, dy: value.translation.height), documentID: documentID, pageIndex: pageIndex)
+                        })
+                    .contextMenu {
+                        Button(role: .destructive) { session.deleteShape(id: shape.id, documentID: documentID, pageIndex: pageIndex) } label: { Label("حذف الشكل", systemImage: "trash") }
+                    }
+                    .zIndex(940)
+            }
+
+            ForEach(page.extras.tables) { table in
+                let drag = objectDragOffsets[table.id] ?? .zero
+                let resize = objectResizeOffsets[table.id] ?? .zero
+                let liveRect = CGRect(x: table.x + drag.width, y: table.y + drag.height,
+                                      width: max(table.w + resize.width, 80), height: max(table.h + resize.height, 50))
+                BoardTableView(table: table)
+                    .frame(width: liveRect.width, height: liveRect.height)
+                    .overlay(alignment: .bottomTrailing) {
+                        Circle().fill(Color.white).overlay(Circle().stroke(Color.accentColor, lineWidth: 2))
+                            .frame(width: 22, height: 22).offset(x: 8, y: 8)
+                            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named(BoardPageSpace.name))
+                                .onChanged { objectResizeOffsets[table.id] = $0.translation }
+                                .onEnded { value in
+                                    objectResizeOffsets[table.id] = nil
+                                    var updated = table
+                                    updated.setRect(CGRect(x: table.x, y: table.y, width: max(table.w + value.translation.width, 80), height: max(table.h + value.translation.height, 50)))
+                                    session.updateTable(updated, documentID: documentID, pageIndex: pageIndex)
+                                })
+                    }
+                    .position(x: liveRect.midX, y: liveRect.midY)
+                    .onTapGesture { editingTable = table }
+                    .highPriorityGesture(DragGesture(minimumDistance: 8, coordinateSpace: .named(BoardPageSpace.name))
+                        .onChanged { objectDragOffsets[table.id] = $0.translation }
+                        .onEnded { value in
+                            objectDragOffsets[table.id] = nil
+                            var updated = table
+                            updated.setRect(table.rect.offsetBy(dx: value.translation.width, dy: value.translation.height))
+                            session.updateTable(updated, documentID: documentID, pageIndex: pageIndex)
+                        })
+                    .contextMenu {
+                        Button { editingTable = table } label: { Label("تحرير الجدول", systemImage: "tablecells") }
+                        Button(role: .destructive) { session.deleteTable(id: table.id, documentID: documentID, pageIndex: pageIndex) } label: { Label("حذف الجدول", systemImage: "trash") }
+                    }
+                    .zIndex(945)
+            }
+
             // مراسي التسجيل الصوتي على الأسطر: سحب للنقل، نقر للتشغيل/الإيقاف.
             ForEach(page.extras.audioAnchors) { anchor in
                 let drag = anchorDragOffsets[anchor.id] ?? .zero
@@ -514,3 +591,389 @@ struct CapturedImageSheet: View {
 }
 extension TextAlignment { init(_ alignment: BoardTextAlignment) { switch alignment { case .left, .natural: self = .leading; case .center: self = .center; case .right: self = .trailing; case .justified: self = .center } } }
 extension Alignment { init(_ alignment: BoardTextAlignment) { switch alignment { case .left, .natural: self = .leading; case .center: self = .center; case .right: self = .trailing; case .justified: self = .center } } }
+
+// MARK: - Pages shapes & tables views
+
+struct BoardShapeView: View {
+    let shape: BoardShapeObject
+    var body: some View {
+        GeometryReader { geo in
+            let rect = CGRect(origin: .zero, size: geo.size)
+            let stroke = shape.strokeHex.flatMap { UIColor(hex: $0) }.map { Color(uiColor: $0) } ?? Color.black
+            let fill = shape.fillHex.flatMap { UIColor(hex: $0) }.map { Color(uiColor: $0) } ?? Color.gray.opacity(0.18)
+            ZStack {
+                Self.path(kind: shape.kind, in: rect).fill(fill)
+                Self.path(kind: shape.kind, in: rect).stroke(stroke, lineWidth: 2)
+                if shape.kind == .cube || shape.kind == .cylinder || shape.kind == .cone || shape.kind == .sphere || shape.kind == .pyramid {
+                    Self.detailPath(kind: shape.kind, in: rect).stroke(stroke.opacity(0.7), lineWidth: 1.2)
+                }
+            }
+        }
+    }
+
+    static func polygon(_ points: [CGPoint]) -> Path {
+        var path = Path()
+        guard let first = points.first else { return path }
+        path.move(to: first)
+        for point in points.dropFirst() { path.addLine(to: point) }
+        path.closeSubpath()
+        return path
+    }
+
+    static func regularPolygon(sides: Int, in rect: CGRect, rotation: Double = -Double.pi / 2) -> Path {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let radius = min(rect.width, rect.height) / 2
+        let points = (0..<sides).map { i -> CGPoint in
+            let angle = rotation + Double(i) * 2 * Double.pi / Double(sides)
+            return CGPoint(x: center.x + radius * CGFloat(cos(angle)), y: center.y + radius * CGFloat(sin(angle)))
+        }
+        return polygon(points)
+    }
+
+    static func path(kind: BoardShapeKind, in rect: CGRect) -> Path {
+        let r = rect.insetBy(dx: 2, dy: 2)
+        switch kind {
+        case .line:
+            var path = Path()
+            path.move(to: CGPoint(x: r.minX, y: r.maxY))
+            path.addLine(to: CGPoint(x: r.maxX, y: r.minY))
+            return path
+        case .rectangle:
+            return Path(r)
+        case .roundedRectangle:
+            return Path(roundedRect: r, cornerRadius: min(r.width, r.height) * 0.18)
+        case .circle:
+            let side = min(r.width, r.height)
+            return Path(ellipseIn: CGRect(x: r.midX - side / 2, y: r.midY - side / 2, width: side, height: side))
+        case .ellipse, .sphere:
+            return Path(ellipseIn: r)
+        case .triangle, .pyramid:
+            return polygon([CGPoint(x: r.midX, y: r.minY), CGPoint(x: r.maxX, y: r.maxY), CGPoint(x: r.minX, y: r.maxY)])
+        case .rightTriangle:
+            return polygon([CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.minX, y: r.maxY), CGPoint(x: r.maxX, y: r.maxY)])
+        case .diamond:
+            return polygon([CGPoint(x: r.midX, y: r.minY), CGPoint(x: r.maxX, y: r.midY), CGPoint(x: r.midX, y: r.maxY), CGPoint(x: r.minX, y: r.midY)])
+        case .pentagon:
+            return regularPolygon(sides: 5, in: r)
+        case .hexagon:
+            return regularPolygon(sides: 6, in: r, rotation: 0)
+        case .star:
+            let center = CGPoint(x: r.midX, y: r.midY)
+            let outer = min(r.width, r.height) / 2
+            let inner = outer * 0.45
+            let points = (0..<10).map { i -> CGPoint in
+                let radius = i % 2 == 0 ? outer : inner
+                let angle = -Double.pi / 2 + Double(i) * Double.pi / 5
+                return CGPoint(x: center.x + radius * CGFloat(cos(angle)), y: center.y + radius * CGFloat(sin(angle)))
+            }
+            return polygon(points)
+        case .arrowRight, .arrowLeft, .arrowUp, .arrowDown:
+            let w = r.width, h = r.height
+            let points: [CGPoint] = [
+                CGPoint(x: 0, y: 0.35), CGPoint(x: 0.6, y: 0.35), CGPoint(x: 0.6, y: 0.1),
+                CGPoint(x: 1, y: 0.5), CGPoint(x: 0.6, y: 0.9), CGPoint(x: 0.6, y: 0.65), CGPoint(x: 0, y: 0.65)
+            ]
+            let mapped = points.map { point -> CGPoint in
+                switch kind {
+                case .arrowRight: return CGPoint(x: r.minX + point.x * w, y: r.minY + point.y * h)
+                case .arrowLeft: return CGPoint(x: r.maxX - point.x * w, y: r.minY + point.y * h)
+                case .arrowDown: return CGPoint(x: r.minX + point.y * w, y: r.minY + point.x * h)
+                default: return CGPoint(x: r.minX + point.y * w, y: r.maxY - point.x * h)
+                }
+            }
+            return polygon(mapped)
+        case .cube:
+            let dx = r.width * 0.28, dy = r.height * 0.28
+            return polygon([
+                CGPoint(x: r.minX, y: r.minY + dy), CGPoint(x: r.minX + dx, y: r.minY),
+                CGPoint(x: r.maxX, y: r.minY), CGPoint(x: r.maxX, y: r.maxY - dy),
+                CGPoint(x: r.maxX - dx, y: r.maxY), CGPoint(x: r.minX, y: r.maxY)
+            ])
+        case .cylinder:
+            var path = Path()
+            path.move(to: CGPoint(x: r.minX, y: r.minY + r.height * 0.14))
+            path.addLine(to: CGPoint(x: r.minX, y: r.maxY - r.height * 0.14))
+            path.addArc(center: CGPoint(x: r.midX, y: r.maxY - r.height * 0.14), radius: r.width / 2,
+                        startAngle: .degrees(180), endAngle: .degrees(0), clockwise: true)
+            path.addLine(to: CGPoint(x: r.maxX, y: r.minY + r.height * 0.14))
+            path.addArc(center: CGPoint(x: r.midX, y: r.minY + r.height * 0.14), radius: r.width / 2,
+                        startAngle: .degrees(0), endAngle: .degrees(180), clockwise: true)
+            path.closeSubpath()
+            return path
+        case .cone:
+            return polygon([CGPoint(x: r.midX, y: r.minY), CGPoint(x: r.maxX, y: r.maxY - r.height * 0.12), CGPoint(x: r.minX, y: r.maxY - r.height * 0.12)])
+        case .trapezoid:
+            return polygon([CGPoint(x: r.minX + r.width * 0.22, y: r.minY), CGPoint(x: r.maxX - r.width * 0.22, y: r.minY), CGPoint(x: r.maxX, y: r.maxY), CGPoint(x: r.minX, y: r.maxY)])
+        case .parallelogram:
+            return polygon([CGPoint(x: r.minX + r.width * 0.25, y: r.minY), CGPoint(x: r.maxX, y: r.minY), CGPoint(x: r.maxX - r.width * 0.25, y: r.maxY), CGPoint(x: r.minX, y: r.maxY)])
+        }
+    }
+
+    static func detailPath(kind: BoardShapeKind, in rect: CGRect) -> Path {
+        let r = rect.insetBy(dx: 2, dy: 2)
+        var path = Path()
+        switch kind {
+        case .cube:
+            let dx = r.width * 0.28, dy = r.height * 0.28
+            path.move(to: CGPoint(x: r.minX, y: r.minY + dy))
+            path.addLine(to: CGPoint(x: r.maxX - dx, y: r.minY + dy))
+            path.addLine(to: CGPoint(x: r.maxX - dx, y: r.maxY))
+            path.move(to: CGPoint(x: r.maxX - dx, y: r.minY + dy))
+            path.addLine(to: CGPoint(x: r.maxX, y: r.minY))
+        case .cylinder, .cone:
+            let ellipseRect = CGRect(x: r.minX, y: (kind == .cone ? r.maxY - r.height * 0.24 : r.minY), width: r.width, height: r.height * 0.24)
+            path.addEllipse(in: ellipseRect)
+        case .sphere:
+            path.addEllipse(in: CGRect(x: r.minX + r.width * 0.28, y: r.minY, width: r.width * 0.44, height: r.height))
+            path.addEllipse(in: CGRect(x: r.minX, y: r.minY + r.height * 0.3, width: r.width, height: r.height * 0.4))
+        case .pyramid:
+            path.move(to: CGPoint(x: r.midX, y: r.minY))
+            path.addLine(to: CGPoint(x: r.midX, y: r.maxY))
+        default:
+            break
+        }
+        return path
+    }
+}
+
+struct BoardTableView: View {
+    let table: BoardTableObject
+    var body: some View {
+        GeometryReader { geo in
+            let rows = table.rowCount
+            let cols = table.columnCount
+            let cellW = geo.size.width / CGFloat(cols)
+            let cellH = geo.size.height / CGFloat(rows)
+            let textColor = table.textColorHex.flatMap { UIColor(hex: $0) }.map { Color(uiColor: $0) } ?? Color.black
+            ZStack(alignment: .topLeading) {
+                ForEach(0..<rows, id: \.self) { row in
+                    ForEach(0..<cols, id: \.self) { col in
+                        let value = (row < table.cells.count && col < table.cells[row].count) ? table.cells[row][col] : ""
+                        Text(value)
+                            .font(.custom("TimesNewRomanPSMT", size: table.fontSize))
+                            .foregroundStyle(textColor)
+                            .lineSpacing(table.fontSize * (table.lineSpacing - 1))
+                            .multilineTextAlignment(.center)
+                            .frame(width: cellW, height: cellH)
+                            .background(cellBackground(row: row, col: col))
+                            .overlay(Rectangle().stroke(Color.gray.opacity(0.65), lineWidth: 0.8))
+                            .position(x: cellW * (CGFloat(col) + 0.5), y: cellH * (CGFloat(row) + 0.5))
+                    }
+                }
+            }
+            .background(Color.white)
+            .overlay(Rectangle().stroke(Color.gray, lineWidth: 1.2))
+        }
+    }
+
+    private func cellBackground(row: Int, col: Int) -> Color {
+        switch table.style {
+        case 0:
+            return row == 0 ? Color.gray.opacity(0.35) : Color.white
+        case 1:
+            return row % 2 == 1 ? Color.gray.opacity(0.16) : Color.white
+        case 2:
+            if row == 0 || col == table.columnCount - 1 { return Color.gray.opacity(0.35) }
+            return Color.white
+        default:
+            return Color.white
+        }
+    }
+}
+
+struct BoardTableEditorView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var table: BoardTableObject
+    let onSave: (BoardTableObject) -> Void
+
+    init(table: BoardTableObject, onSave: @escaping (BoardTableObject) -> Void) {
+        _table = State(initialValue: table)
+        self.onSave = onSave
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    BoardTableView(table: table)
+                        .frame(height: max(table.h, 120))
+                    HStack(spacing: 12) {
+                        Stepper("حجم الخط: \(Int(table.fontSize))", value: $table.fontSize, in: 8...36, step: 1)
+                    }
+                    HStack(spacing: 12) {
+                        Text("تباعد الأسطر: \(String(format: "%.2f", table.lineSpacing))")
+                        Slider(value: $table.lineSpacing, in: 1.0...2.5, step: 0.25)
+                    }
+                    Picker("نمط الجدول", selection: $table.style) {
+                        Text("صف عنوان").tag(0)
+                        Text("صفوف متناوبة").tag(1)
+                        Text("عنوان وعمود").tag(2)
+                        Text("بسيط").tag(3)
+                    }
+                    .pickerStyle(.segmented)
+                    HStack(spacing: 10) {
+                        Button { addRow() } label: { Label("صف +", systemImage: "plus") }
+                        Button { removeRow() } label: { Label("صف −", systemImage: "minus") }
+                        Button { addColumn() } label: { Label("عمود +", systemImage: "plus") }
+                        Button { removeColumn() } label: { Label("عمود −", systemImage: "minus") }
+                    }
+                    .buttonStyle(.bordered)
+                    Menu {
+                        Button("أسود") { table.textColorHex = UIColor.black.hexString }
+                        Button("أحمر") { table.textColorHex = UIColor.systemRed.hexString }
+                        Button("أزرق") { table.textColorHex = UIColor.systemBlue.hexString }
+                        Button("أخضر") { table.textColorHex = UIColor.systemGreen.hexString }
+                    } label: {
+                        Label("لون نص الجدول", systemImage: "paintpalette")
+                    }
+                    ForEach(0..<table.rowCount, id: \.self) { row in
+                        HStack(spacing: 8) {
+                            Text("\(row + 1)").font(.caption).foregroundStyle(.secondary).frame(width: 22)
+                            ForEach(0..<table.columnCount, id: \.self) { col in
+                                TextField(columnLetter(col), text: cellBinding(row: row, col: col))
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.custom("TimesNewRomanPSMT", size: table.fontSize))
+                                    .multilineTextAlignment(.center)
+                            }
+                        }
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle("تحرير الجدول")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("إلغاء") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("حفظ") { onSave(table); dismiss() }
+                }
+            }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
+    }
+
+    private func columnLetter(_ col: Int) -> String {
+        let letters = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        return col < letters.count ? String(letters[col]) : "\(col + 1)"
+    }
+
+    private func cellBinding(row: Int, col: Int) -> Binding<String> {
+        Binding(
+            get: { (row < table.cells.count && col < table.cells[row].count) ? table.cells[row][col] : "" },
+            set: { newValue in
+                table.normalizeCells()
+                if row < table.cells.count && col < table.cells[row].count {
+                    table.cells[row][col] = newValue
+                }
+            }
+        )
+    }
+
+    private func addRow() {
+        table.normalizeCells()
+        table.cells.append(Array(repeating: "", count: table.columnCount))
+        table.h += max(table.fontSize * table.lineSpacing * 1.6, 24)
+    }
+    private func removeRow() {
+        if table.cells.count > 1 { table.cells.removeLast() }
+    }
+    private func addColumn() {
+        table.normalizeCells()
+        for i in table.cells.indices { table.cells[i].append("") }
+    }
+    private func removeColumn() {
+        table.normalizeCells()
+        if table.columnCount > 1 {
+            for i in table.cells.indices { table.cells[i].removeLast() }
+        }
+    }
+}
+
+struct BoardShapeGalleryView: View {
+    @Environment(\.dismiss) private var dismiss
+    let onPick: (BoardShapeKind) -> Void
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    Text("أساسي").font(.headline)
+                    galleryGrid(kinds: BoardShapeKind.allCases.filter { !$0.isGeometry })
+                    Text("هندسة").font(.headline)
+                    galleryGrid(kinds: BoardShapeKind.allCases.filter { $0.isGeometry })
+                }
+                .padding()
+            }
+            .navigationTitle("أشكال")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("إغلاق") { dismiss() } } }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
+    }
+
+    private func galleryGrid(kinds: [BoardShapeKind]) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 86), spacing: 12)], spacing: 12) {
+            ForEach(kinds) { kind in
+                Button {
+                    onPick(kind)
+                    dismiss()
+                } label: {
+                    VStack(spacing: 6) {
+                        BoardShapeView(shape: BoardShapeObject(kind: kind, rect: CGRect(x: 0, y: 0, width: 56, height: 44)))
+                            .frame(width: 56, height: 44)
+                        Text(kind.displayName).font(.caption).foregroundStyle(.primary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(Color(uiColor: .secondarySystemBackground)))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}
+
+struct BoardTableGalleryView: View {
+    @Environment(\.dismiss) private var dismiss
+    let onPick: (Int, Int, Int) -> Void
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("الجداول").font(.headline)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 14)], spacing: 14) {
+                        preset(title: "عنوان رمادي ٤×٥", rows: 5, cols: 4, style: 0)
+                        preset(title: "عنوان وعمود ٤×٥", rows: 5, cols: 4, style: 2)
+                        preset(title: "صفوف متناوبة ٤×٤", rows: 4, cols: 4, style: 1)
+                        preset(title: "بسيط ٣×٣", rows: 3, cols: 3, style: 3)
+                        preset(title: "كبير ٥×٦", rows: 6, cols: 5, style: 0)
+                        preset(title: "متناوب ٣×٦", rows: 6, cols: 3, style: 1)
+                    }
+                    Text("الافتراضي: Times New Roman، حجم ١٢، تباعد أسطر ١٫٥٠. انقر الجدول بعد إدراجه لتحرير الخلايا والحجم والتباعد واللون.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .padding()
+            }
+            .navigationTitle("إدراج جدول")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("إغلاق") { dismiss() } } }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
+    }
+
+    private func preset(title: String, rows: Int, cols: Int, style: Int) -> some View {
+        Button {
+            onPick(rows, cols, style)
+            dismiss()
+        } label: {
+            VStack(spacing: 8) {
+                BoardTableView(table: BoardTableObject(rect: CGRect(x: 0, y: 0, width: 140, height: 86), rows: rows, columns: cols, style: style))
+                    .frame(width: 140, height: 86)
+                Text(title).font(.caption).foregroundStyle(.primary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .background(RoundedRectangle(cornerRadius: 12).fill(Color(uiColor: .secondarySystemBackground)))
+        }
+        .buttonStyle(.plain)
+    }
+}

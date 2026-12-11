@@ -485,24 +485,152 @@ struct BoardPageBackground: Codable, Equatable {
     }
 }
 
+
+// MARK: - Pages shapes & tables (أشكال هندسية وجداول مثل Pages)
+
+enum BoardShapeKind: String, Codable, CaseIterable, Identifiable {
+    case line, rectangle, roundedRectangle, circle, ellipse, triangle, rightTriangle
+    case diamond, pentagon, hexagon, star, arrowRight, arrowLeft, arrowUp, arrowDown
+    case cube, cylinder, cone, pyramid, sphere, trapezoid, parallelogram
+    var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .line: return "خط"
+        case .rectangle: return "مستطيل"
+        case .roundedRectangle: return "مستطيل مدوّر"
+        case .circle: return "دائرة"
+        case .ellipse: return "بيضاوي"
+        case .triangle: return "مثلث"
+        case .rightTriangle: return "مثلث قائم"
+        case .diamond: return "معيّن"
+        case .pentagon: return "خماسي"
+        case .hexagon: return "سداسي"
+        case .star: return "نجمة"
+        case .arrowRight: return "سهم يمين"
+        case .arrowLeft: return "سهم يسار"
+        case .arrowUp: return "سهم أعلى"
+        case .arrowDown: return "سهم أسفل"
+        case .cube: return "مكعب"
+        case .cylinder: return "أسطوانة"
+        case .cone: return "مخروط"
+        case .pyramid: return "هرم"
+        case .sphere: return "كرة"
+        case .trapezoid: return "شبه منحرف"
+        case .parallelogram: return "متوازي أضلاع"
+        }
+    }
+    var systemImage: String {
+        switch self {
+        case .line: return "line.diagonal"
+        case .rectangle: return "rectangle"
+        case .roundedRectangle: return "rectangle.roundedtop"
+        case .circle: return "circle"
+        case .ellipse: return "oval"
+        case .triangle, .rightTriangle, .pyramid: return "triangle"
+        case .diamond: return "diamond"
+        case .pentagon: return "pentagon"
+        case .hexagon: return "hexagon"
+        case .star: return "star"
+        case .arrowRight: return "arrow.right"
+        case .arrowLeft: return "arrow.left"
+        case .arrowUp: return "arrow.up"
+        case .arrowDown: return "arrow.down"
+        case .cube: return "cube"
+        case .cylinder: return "cylinder"
+        case .cone: return "cone"
+        case .sphere: return "globe"
+        case .trapezoid: return "trapezoid"
+        case .parallelogram: return "parallelogram"
+        }
+    }
+    var isGeometry: Bool {
+        switch self {
+        case .cube, .cylinder, .cone, .pyramid, .sphere, .trapezoid, .parallelogram: return true
+        default: return false
+        }
+    }
+}
+
+struct BoardShapeObject: Identifiable, Codable, Equatable {
+    var id: UUID
+    var kind: BoardShapeKind
+    var x: CGFloat
+    var y: CGFloat
+    var w: CGFloat
+    var h: CGFloat
+    var strokeHex: String?
+    var fillHex: String?
+    init(id: UUID = UUID(), kind: BoardShapeKind, rect: CGRect, strokeHex: String? = nil, fillHex: String? = nil) {
+        self.id = id; self.kind = kind
+        let r = rect.standardized
+        x = r.minX; y = r.minY; w = r.width; h = r.height
+        self.strokeHex = strokeHex; self.fillHex = fillHex
+    }
+    var rect: CGRect { CGRect(x: x, y: y, width: w, height: h).standardized }
+    mutating func setRect(_ rect: CGRect) {
+        let r = rect.standardized
+        x = r.minX; y = r.minY; w = max(r.width, 12); h = max(r.height, 12)
+    }
+}
+
+struct BoardTableObject: Identifiable, Codable, Equatable {
+    var id: UUID
+    var x: CGFloat
+    var y: CGFloat
+    var w: CGFloat
+    var h: CGFloat
+    var cells: [[String]]
+    /// 0 صف عنوان مظلّل، 1 صفوف متناوبة، 2 عنوان+عمود، 3 بسيط
+    var style: Int
+    var fontSize: CGFloat
+    var lineSpacing: CGFloat
+    var textColorHex: String?
+    init(id: UUID = UUID(), rect: CGRect, rows: Int = 4, columns: Int = 4, style: Int = 0) {
+        self.id = id
+        let r = rect.standardized
+        x = r.minX; y = r.minY; w = r.width; h = r.height
+        cells = Array(repeating: Array(repeating: "", count: max(columns, 1)), count: max(rows, 1))
+        self.style = style
+        fontSize = PageMetrics.fontSize
+        lineSpacing = PageMetrics.lineSpacingMultiplier
+        textColorHex = nil
+    }
+    var rect: CGRect { CGRect(x: x, y: y, width: w, height: h).standardized }
+    var rowCount: Int { max(cells.count, 1) }
+    var columnCount: Int { max(cells.map(\.count).max() ?? 1, 1) }
+    mutating func setRect(_ rect: CGRect) {
+        let r = rect.standardized
+        x = r.minX; y = r.minY; w = max(r.width, 60); h = max(r.height, 40)
+    }
+    mutating func normalizeCells() {
+        let cols = columnCount
+        cells = cells.map { row in row + Array(repeating: "", count: max(cols - row.count, 0)) }
+        if cells.isEmpty { cells = [[""]] }
+    }
+}
+
 struct PageExtras: Codable, Equatable {
     var highlights: [Highlight]
     var images: [BoardImage]
     var texts: [BoardText]
     var pageNumber: Int
     var audioAnchors: [AudioAnchor] = []
+    var shapes: [BoardShapeObject] = []
+    var tables: [BoardTableObject] = []
 
-    init(highlights: [Highlight] = [], images: [BoardImage] = [], texts: [BoardText] = [], pageNumber: Int = 1, audioAnchors: [AudioAnchor] = []) {
+    init(highlights: [Highlight] = [], images: [BoardImage] = [], texts: [BoardText] = [], pageNumber: Int = 1, audioAnchors: [AudioAnchor] = [], shapes: [BoardShapeObject] = [], tables: [BoardTableObject] = []) {
         self.highlights = highlights
         self.images = images
         self.texts = texts
         self.pageNumber = max(pageNumber, 1)
         self.audioAnchors = audioAnchors
+        self.shapes = shapes
+        self.tables = tables
     }
 
-    var isEmpty: Bool { highlights.isEmpty && images.isEmpty && texts.isEmpty && audioAnchors.isEmpty }
+    var isEmpty: Bool { highlights.isEmpty && images.isEmpty && texts.isEmpty && audioAnchors.isEmpty && shapes.isEmpty && tables.isEmpty }
 
-    private enum CodingKeys: String, CodingKey { case highlights, images, texts, pageNumber, audioAnchors }
+    private enum CodingKeys: String, CodingKey { case highlights, images, texts, pageNumber, audioAnchors, shapes, tables }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -511,6 +639,8 @@ struct PageExtras: Codable, Equatable {
         texts = try c.decodeIfPresent([BoardText].self, forKey: .texts) ?? []
         pageNumber = max(try c.decodeIfPresent(Int.self, forKey: .pageNumber) ?? 1, 1)
         audioAnchors = try c.decodeIfPresent([AudioAnchor].self, forKey: .audioAnchors) ?? []
+        shapes = try c.decodeIfPresent([BoardShapeObject].self, forKey: .shapes) ?? []
+        tables = try c.decodeIfPresent([BoardTableObject].self, forKey: .tables) ?? []
     }
 
     func encode(to encoder: Encoder) throws {
@@ -520,6 +650,8 @@ struct PageExtras: Codable, Equatable {
         try c.encode(texts, forKey: .texts)
         try c.encode(pageNumber, forKey: .pageNumber)
         if !audioAnchors.isEmpty { try c.encode(audioAnchors, forKey: .audioAnchors) }
+        if !shapes.isEmpty { try c.encode(shapes, forKey: .shapes) }
+        if !tables.isEmpty { try c.encode(tables, forKey: .tables) }
     }
 }
 

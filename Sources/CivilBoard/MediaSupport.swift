@@ -33,14 +33,21 @@ struct YouTubeContainerView: UIViewRepresentable {
         'transform:none!important;object-fit:cover!important;}' +
         '.__cb_anc{transform:none!important;contain:none!important;filter:none!important;overflow:visible!important;' +
         'perspective:none!important;will-change:auto!important;}' +
-        'html.__cb_root,html.__cb_root body{overflow:hidden!important;}';
+        'html.__cb_root,html.__cb_root body{overflow:hidden!important;}' +
+        'html.__cb_watch,html.__cb_watch body{overflow:hidden!important;background:#000!important;margin:0!important;}' +
+        'html.__cb_watch #movie_player,html.__cb_watch .html5-video-player,html.__cb_watch ytm-player,html.__cb_watch #player-container-id{' +
+        'position:fixed!important;top:0!important;left:0!important;right:0!important;bottom:0!important;' +
+        'width:100vw!important;height:100vh!important;max-width:none!important;max-height:none!important;margin:0!important;z-index:2147483646!important;background:#000!important;}' +
+        'html.__cb_watch video,html.__cb_watch .html5-video-container{position:absolute!important;top:0!important;left:0!important;' +
+        'width:100%!important;height:100%!important;max-width:none!important;max-height:none!important;margin:0!important;transform:none!important;object-fit:cover!important;}';
       (document.head || document.documentElement).appendChild(st);
       function fire(el) { ['fullscreenchange', 'webkitfullscreenchange'].forEach(function (n) { document.dispatchEvent(new Event(n, { bubbles: true })); if (el) el.dispatchEvent(new Event(n, { bubbles: true })); }); window.dispatchEvent(new Event('resize')); }
       var touched = []; var fitTimer = null;
       function force(n) { if (!n || !n.style) return; var s = n.style; ['position:absolute', 'top:0', 'left:0', 'right:auto', 'bottom:auto', 'width:100%', 'height:100%', 'max-width:none', 'max-height:none', 'min-width:0', 'min-height:0', 'margin:0', 'transform:none', 'object-fit:cover'].forEach(function (d) { var p = d.split(':'); s.setProperty(p[0], p[1], 'important'); }); if (touched.indexOf(n) < 0) touched.push(n); }
       function fit() { if (!cur) return; var list = cur.querySelectorAll('video, .html5-video-container'); for (var i = 0; i < list.length; i++) force(list[i]); }
       function unfit() { for (var i = 0; i < touched.length; i++) { var s = touched[i].style; ['position', 'top', 'left', 'right', 'bottom', 'width', 'height', 'max-width', 'max-height', 'min-width', 'min-height', 'margin', 'transform', 'object-fit'].forEach(function (p) { s.removeProperty(p); }); } touched = []; if (fitTimer) { clearInterval(fitTimer); fitTimer = null; } }
-      window.__cbFit = function () { fit(); var v = document.querySelector('video'); if (v && !cur) { v.style.setProperty('width', '100%', 'important'); v.style.setProperty('height', '100%', 'important'); v.style.setProperty('object-fit', 'cover', 'important'); } };
+      window.__cbFit = function () { fit(); var isWatch = /\/(watch|shorts|live)/.test(location.pathname) && !!document.querySelector('video'); document.documentElement.classList.toggle('__cb_watch', isWatch); var v = document.querySelector('video'); if (v && !cur) { v.style.setProperty('width', '100%', 'important'); v.style.setProperty('height', '100%', 'important'); v.style.setProperty('object-fit', 'cover', 'important'); } };
+      setInterval(function () { window.__cbFit(); }, 600);
       window.addEventListener('resize', function () { window.__cbFit(); });
       if (window.visualViewport) window.visualViewport.addEventListener('resize', function () { window.__cbFit(); });
       function enter(el) { if (cur) exit(); cur = el; el.classList.add('__cb_fs'); fit(); if (!fitTimer) fitTimer = setInterval(fit, 250); for (var a = el.parentElement; a; a = a.parentElement) a.classList.add('__cb_anc'); document.documentElement.classList.add('__cb_root'); fire(el); return Promise.resolve(); }
@@ -120,9 +127,9 @@ final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
 struct FloatingYouTubeView: View {
     @Binding var isPresented: Bool
     @State private var offset = YouTubeSession.loadOffset()
-    @State private var dragOffset = YouTubeSession.loadOffset()
+    @GestureState private var dragTranslation: CGSize = .zero
     @State private var scale: CGFloat = YouTubeSession.loadScale()
-    @State private var lastScale: CGFloat = YouTubeSession.loadScale()
+    @GestureState private var resizeTranslation: CGFloat = 0
     @State private var showSearch = false
     @State private var searchQuery = ""
     private let baseWidth: CGFloat = 350
@@ -132,23 +139,24 @@ struct FloatingYouTubeView: View {
         if isPresented {
             GeometryReader { geo in
                 // العرض محصور داخل الشاشة، والفيديو يملأ هذا العرض بالكامل دائماً.
-                let maxScale = max(geo.size.width / baseWidth, 0.5)
-                let width = baseWidth * min(max(scale, 0.5), maxScale)
+                let maxScale = max(min(geo.size.width / baseWidth, (geo.size.height - topBarHeight) / (baseWidth * 9 / 16)), 0.5)
+                let liveScale = min(max(scale + resizeTranslation, 0.5), maxScale)
+                let width = baseWidth * liveScale
                 let height = (width * 9 / 16) + topBarHeight
                 VStack(spacing: 0) {
                     HStack(spacing: 8) {
                         Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 10, weight: .bold)).foregroundStyle(.gray).padding(.leading, 8).contentShape(Rectangle())
-                            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                                // تكبير/تصغير مباشر من موضع البداية دون إعادة تخطيط أو حفظ أثناء السحب.
-                                let newScale = lastScale + (-value.translation.width / 200)
-                                scale = max(0.5, min(newScale, maxScale))
-                            }.onEnded { _ in
-                                lastScale = scale
-                                offset = clamped(offset, containerSize: geo.size, windowSize: CGSize(width: width, height: height))
-                                dragOffset = offset
-                                YouTubeSession.saveWindow(offset: offset, scale: scale)
-                                YouTubeSession.shared.refreshLayout()
-                            })
+                            .gesture(DragGesture(minimumDistance: 0)
+                                .updating($resizeTranslation) { value, state, transaction in
+                                    transaction.animation = nil
+                                    state = -value.translation.width / 200
+                                }
+                                .onEnded { value in
+                                    scale = min(max(scale + (-value.translation.width / 200), 0.5), maxScale)
+                                    offset = clamped(offset, containerSize: geo.size, windowSize: CGSize(width: baseWidth * scale, height: baseWidth * scale * 9 / 16 + topBarHeight))
+                                    YouTubeSession.saveWindow(offset: offset, scale: scale)
+                                    YouTubeSession.shared.refreshLayout()
+                                })
                         Spacer()
                         Button { showSearch = true } label: { Image(systemName: "magnifyingglass").font(.system(size: 14)).foregroundStyle(.gray) }
                         Capsule().fill(Color.gray.opacity(0.5)).frame(width: 40, height: 4)
@@ -156,14 +164,16 @@ struct FloatingYouTubeView: View {
                         Button { YouTubeSession.shared.pause(); isPresented = false } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 14)).foregroundStyle(.gray) }.padding(.trailing, 8)
                     }
                     .frame(height: topBarHeight).background(Color(uiColor: .secondarySystemBackground)).contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                        // تتبّع الإصبع 1:1 من موضع بداية السحب، بلا حفظ/قصّ أثناء الحركة (كانا يسببان الارتجاف).
-                        offset = CGSize(width: dragOffset.width + value.translation.width, height: dragOffset.height + value.translation.height)
-                    }.onEnded { _ in
-                        offset = clamped(offset, containerSize: geo.size, windowSize: CGSize(width: width, height: height))
-                        dragOffset = offset
-                        YouTubeSession.saveWindow(offset: offset, scale: scale)
-                    })
+                    .gesture(DragGesture(minimumDistance: 1)
+                        .updating($dragTranslation) { value, state, transaction in
+                            // GestureState + إلغاء الأنيميشن: تتبّع 1:1 بلا اهتزاز ولا إعادة بناء ثقيلة.
+                            transaction.animation = nil
+                            state = value.translation
+                        }
+                        .onEnded { value in
+                            offset = clamped(CGSize(width: offset.width + value.translation.width, height: offset.height + value.translation.height), containerSize: geo.size, windowSize: CGSize(width: width, height: height))
+                            YouTubeSession.saveWindow(offset: offset, scale: scale)
+                        })
                     YouTubeContainerView(url: YouTubeLink.homeURL)
                         .frame(width: width, height: width * 9 / 16)
                         .clipped()
@@ -171,10 +181,11 @@ struct FloatingYouTubeView: View {
                 }
                 .frame(width: width, height: height).clipShape(RoundedRectangle(cornerRadius: 12))
                 .background(RoundedRectangle(cornerRadius: 12).fill(Color.black).shadow(color: .black.opacity(0.3), radius: 10, y: 5))
-                .position(x: (geo.size.width / 2) + offset.width, y: (geo.size.height / 2) + offset.height)
+                .position(x: geo.size.width / 2, y: geo.size.height / 2)
+                .offset(x: offset.width + dragTranslation.width, y: offset.height + dragTranslation.height)
+                .transaction { $0.animation = nil }
                 .onAppear {
                     offset = clamped(offset, containerSize: geo.size, windowSize: CGSize(width: width, height: height))
-                    dragOffset = offset
                     YouTubeSession.shared.refreshLayout()
                 }
             }
@@ -526,14 +537,26 @@ final class AudioAnchorRecorder: ObservableObject {
     func fileURL(for fileName: String) -> URL { folderURL.appendingPathComponent(fileName) }
 
     /// يبدأ التسجيل أو يوقفه؛ عند الإيقاف يعيد اسم الملف لوضعه مرساةً على سطر.
+    /// إصلاح الصوت على iPad: وضع .default (لا قياس خام هادئ)، إيقاف إلغاء الصدى/المعالجة،
+    /// مايك مدمج أمامي شامل الاتجاه، WAV PCM أحادي، وتطبيع مستوى الصوت عند الإيقاف.
     func toggleRecording(onFinished: @escaping (String) -> Void) {
         if isRecording {
-            recorder?.stop()
+            if let active = recorder {
+                active.updateMeters()
+                let peak = active.peakPower(forChannel: 0)
+                active.stop()
+                if peak < -55 {
+                    errorMessage = "التسجيل منخفض جداً؛ قرّب الجهاز وتكلّم بصوت واضح ثم أعد التسجيل."
+                }
+            }
             recorder = nil
             isRecording = false
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            if let pendingFileName { onFinished(pendingFileName) }
+            if let pendingFileName {
+                Self.normalizeWAV(at: fileURL(for: pendingFileName))
+                onFinished(pendingFileName)
+            }
             pendingFileName = nil
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             return
         }
         Task { @MainActor in
@@ -541,28 +564,44 @@ final class AudioAnchorRecorder: ObservableObject {
                 AVAudioApplication.requestRecordPermission { cont.resume(returning: $0) }
             }
             guard granted else {
-                errorMessage = "إذن المايكروفون مرفوض. فعّله من الإعدادات > الخصوصية > المايكروفون."
+                errorMessage = "إذن المايكروفون مرفوض. فعّله من الإعدادات > الخصوصية > المايكروفون، وأضف صلاحية المايكروفون في App Settings داخل Swift Playgrounds."
                 return
             }
             do {
                 let session = AVAudioSession.sharedInstance()
-                // وضع القياس يعطّل معالجة النظام (إلغاء الضوضاء/عزل الصوت)
-                // التي كانت تلتقط طبطبة الجهاز وتحذف صوت الكلام على بعض أجهزة iPad.
-                try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker])
+                try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP])
+                if #available(iOS 17.0, *) {
+                    try? session.setPrefersEchoCancelledInput(false)
+                }
+                try? session.setPreferredSampleRate(48000)
+                try? session.setPreferredIOBufferDuration(0.005)
                 try session.setActive(true)
                 if let builtIn = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
                     try? session.setPreferredInput(builtIn)
+                    let source = builtIn.dataSources?.first(where: { $0.orientation == .front })
+                        ?? builtIn.dataSources?.first(where: { $0.orientation == .bottom })
+                        ?? builtIn.dataSources?.first
+                    if let source {
+                        if source.supportedPolarPatterns?.contains(.omnidirectional) == true {
+                            try? source.setPreferredPolarPattern(.omnidirectional)
+                        }
+                        try? builtIn.setPreferredDataSource(source)
+                    }
                 }
                 if session.isInputGainSettable { try? session.setInputGain(1.0) }
                 try? session.overrideOutputAudioPort(.speaker)
-                let fileName = "anchor-\(UUID().uuidString).m4a"
+                let fileName = "anchor-\(UUID().uuidString).wav"
                 let settings: [String: Any] = [
-                    AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+                    AVFormatIDKey: Int(kAudioFormatLinearPCM),
                     AVSampleRateKey: 48000,
-                    AVNumberOfChannelsKey: 2,
-                    AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
+                    AVNumberOfChannelsKey: 1,
+                    AVLinearPCMBitDepthKey: 16,
+                    AVLinearPCMIsFloatKey: false,
+                    AVLinearPCMIsBigEndianKey: false,
+                    AVLinearPCMIsNonInterleaved: false
                 ]
                 let newRecorder = try AVAudioRecorder(url: fileURL(for: fileName), settings: settings)
+                newRecorder.isMeteringEnabled = true
                 newRecorder.prepareToRecord()
                 guard newRecorder.record() else {
                     errorMessage = "تعذّر بدء التسجيل الصوتي."
@@ -575,6 +614,45 @@ final class AudioAnchorRecorder: ObservableObject {
                 errorMessage = error.localizedDescription
             }
         }
+    }
+
+    /// يرفع مستوى WAV PCM16 إلى ذروة 0.9 حتى يُسمع الصوت بوضوح حتى لو كان التسجيل هادئاً.
+    private static func normalizeWAV(at url: URL) {
+        guard var data = try? Data(contentsOf: url), data.count > 44 else { return }
+        // إيجاد مقطع data داخل ملف WAV
+        var offset = 12
+        var dataStart: Int?
+        var dataLength = 0
+        while offset + 8 <= data.count {
+            let chunkID = String(bytes: data[offset..<(offset + 4)], encoding: .ascii) ?? ""
+            let chunkSize = Int(data[offset + 4]) | (Int(data[offset + 5]) << 8) | (Int(data[offset + 6]) << 16) | (Int(data[offset + 7]) << 24)
+            if chunkID == "data" {
+                dataStart = offset + 8
+                dataLength = min(chunkSize, data.count - (offset + 8))
+                break
+            }
+            offset += 8 + chunkSize + (chunkSize % 2)
+        }
+        guard let start = dataStart, dataLength >= 2 else { return }
+        var peak = 0
+        var index = start
+        while index + 1 < start + dataLength {
+            let sample = Int(Int16(bitPattern: UInt16(data[index]) | (UInt16(data[index + 1]) << 8)))
+            peak = max(peak, abs(sample))
+            index += 2
+        }
+        guard peak > 200, peak < 29000 else { return }
+        let gain = 29000.0 / Double(peak)
+        index = start
+        while index + 1 < start + dataLength {
+            let sample = Double(Int(Int16(bitPattern: UInt16(data[index]) | (UInt16(data[index + 1]) << 8))))
+            let boosted = Int16(max(-32767.0, min(32767.0, sample * gain)))
+            let bits = UInt16(bitPattern: boosted)
+            data[index] = UInt8(bits & 0xFF)
+            data[index + 1] = UInt8(bits >> 8)
+            index += 2
+        }
+        try? data.write(to: url, options: .atomic)
     }
 
     /// النقر على المرساة: تشغيل، والنقر مرة أخرى: إيقاف.

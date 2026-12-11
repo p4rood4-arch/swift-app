@@ -490,6 +490,9 @@ extension CustomTextView {
     func toggleStrikethrough() { mutateRuns { $0.isStrikethrough = !($0.isStrikethrough ?? false) } }
     func applyTextColor(_ color: UIColor) { mutateRuns { $0.colorHex = color.hexString } }
     func applyFontName(_ name: String?) { mutateRuns { $0.fontName = name } }
+    func applyFontSize(_ size: CGFloat) {
+        mutateRuns { $0.fontSize = min(max(size, 8), 48) }
+    }
     func adjustFontSize(by delta: CGFloat) {
         mutateRuns { run in
             let current = run.fontSize ?? baseFont.pointSize

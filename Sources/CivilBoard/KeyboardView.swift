@@ -197,7 +197,7 @@ struct GlobalKeyboardView: View {
                     Image(systemName: "paintpalette").font(.system(size: 34 * s, weight: .medium))
                 }
                 Menu {
-                    Button("Times") { CustomTextView.current?.applyFontName("TimesNewRomanPSMT") }
+                    Button("Times New Roman (الافتراضي)") { CustomTextView.current?.applyFontName("TimesNewRomanPSMT") }
                     Button("Arial") { CustomTextView.current?.applyFontName("ArialMT") }
                     Button("Georgia") { CustomTextView.current?.applyFontName("Georgia") }
                     Button("Courier") { CustomTextView.current?.applyFontName("CourierNewPSMT") }
@@ -205,6 +205,13 @@ struct GlobalKeyboardView: View {
                     Button("الافتراضي") { CustomTextView.current?.applyFontName(nil) }
                 } label: {
                     Image(systemName: "textformat").font(.system(size: 34 * s, weight: .medium))
+                }
+                Menu {
+                    ForEach([8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36], id: \.self) { size in
+                        Button(size == 12 ? "12 (الافتراضي)" : "\(size)") { CustomTextView.current?.applyFontSize(CGFloat(size)) }
+                    }
+                } label: {
+                    Text("12").font(.system(size: 30 * s, weight: .semibold)).frame(width: 64 * s, height: 48 * s).contentShape(Rectangle())
                 }
                 formatButton("textformat.size.smaller", s) { CustomTextView.current?.adjustFontSize(by: -2) }
                 formatButton("textformat.size.larger", s) { CustomTextView.current?.adjustFontSize(by: 2) }
