@@ -810,7 +810,7 @@ enum MCPTools {
         return text
     }
 
-    private final class OCRResumeBox {
+    private final class OCRResumeBox: @unchecked Sendable {
         private let lock = NSLock()
         private var resumed = false
         func claim() -> Bool {

@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import AVFoundation
 import CoreMedia
+import Darwin
 import Photos
 
 // MARK: - Lesson video recorder (تصوير شرح Muse فيديو بصوته والمؤشر)
@@ -200,7 +201,7 @@ final class LessonVideoRecorder: ObservableObject {
 extension LessonVideoRecorder {
     static let sampleRate: Double = 44100
 
-    private final class PCMCollector {
+    private final class PCMCollector: @unchecked Sendable {
         private let lock = NSLock()
         private var samples: [Float] = []
         private var rate: Double = 44100
@@ -366,7 +367,7 @@ extension LessonVideoRecorder {
                 if cancelRequested { return }
                 while !audioInput.isReadyForMoreMediaData {
                     if writer.status == .failed || cancelRequested { return }
-                    Thread.sleep(forTimeInterval: 0.005)
+                    usleep(5000)
                 }
                 let count = min(chunkSamples, target - audioCursor)
                 if let sample = Self.makeAudioSampleBuffer(
@@ -387,7 +388,7 @@ extension LessonVideoRecorder {
                     throw MCPToolError(message: "فشلت كتابة الفيديو: \(writer.error?.localizedDescription ?? "")")
                 }
                 if cancelRequested { writer.cancelWriting(); return }
-                Thread.sleep(forTimeInterval: 0.005)
+                usleep(5000)
             }
             let image = Self.drawFrame(time: time, intro: intro, outro: outro, total: total,
                                        durations: durations, rects: rects, pageRect: pageRect,
@@ -431,7 +432,7 @@ extension LessonVideoRecorder {
         guard copied == kCMBlockBufferNoErr else { return nil }
         var sampleBuffer: CMSampleBuffer?
         let pts = CMTime(value: CMTimeValue(startSample), timescale: CMTimeScale(sampleRate))
-        let status = CMSampleBufferCreateWithPacketDescriptions(
+        let status = CMAudioSampleBufferCreateWithPacketDescriptions(
             allocator: kCFAllocatorDefault, dataBuffer: blockBuffer, dataReady: true,
             makeDataReadyCallback: nil, refcon: nil, formatDescription: formatDescription,
             sampleCount: samples.count, presentationTimeStamp: pts,
