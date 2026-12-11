@@ -22,6 +22,48 @@ struct KeySpec: Identifiable {
     var alternates: [String] = []
 }
 
+
+/// رد فعل بصري ولمسي لأزرار الكيبورد غير الحروف (تنسيق/معادلات):
+/// تكبير خفيف + تظليل بلون التمييز يبقى ~120ms بعد رفع الإصبع + اهتزاز خفيف.
+struct ReactiveKeyButtonStyle: ButtonStyle {
+    var cornerRadius: CGFloat = 12
+    func makeBody(configuration: Configuration) -> some View {
+        ReactiveKeyBody(configuration: configuration, cornerRadius: cornerRadius)
+    }
+    private struct ReactiveKeyBody: View {
+        let configuration: ButtonStyleConfiguration
+        let cornerRadius: CGFloat
+        @State private var lingering = false
+        @State private var releaseTask: Task<Void, Never>?
+        private var active: Bool { configuration.isPressed || lingering }
+        var body: some View {
+            configuration.label
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius)
+                        .fill(Color.accentColor.opacity(active ? 0.45 : 0))
+                        .allowsHitTesting(false)
+                )
+                .scaleEffect(active ? 1.08 : 1)
+                .animation(.easeOut(duration: 0.08), value: active)
+                .onChange(of: configuration.isPressed) { _, isPressed in
+                    if isPressed {
+                        releaseTask?.cancel()
+                        lingering = false
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    } else {
+                        lingering = true
+                        releaseTask?.cancel()
+                        releaseTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(120))
+                            guard !Task.isCancelled else { return }
+                            lingering = false
+                        }
+                    }
+                }
+        }
+    }
+}
+
 struct GlobalKeyboardView: View {
 
     @Binding var text: String
@@ -197,8 +239,9 @@ struct GlobalKeyboardView: View {
                     Button("برتقالي") { CustomTextView.current?.applyTextColor(.systemOrange) }
                     Button("بنفسجي") { CustomTextView.current?.applyTextColor(.systemPurple) }
                 } label: {
-                    Image(systemName: "paintpalette").font(.system(size: 34 * s, weight: .medium))
+                    Image(systemName: "paintpalette").font(.system(size: 34 * s, weight: .medium)).frame(width: 64 * s, height: 48 * s).contentShape(Rectangle())
                 }
+                .buttonStyle(ReactiveKeyButtonStyle())
                 Menu {
                     Button("Times New Roman (الافتراضي)") { CustomTextView.current?.applyFontName("TimesNewRomanPSMT") }
                     Button("Arial") { CustomTextView.current?.applyFontName("ArialMT") }
@@ -207,8 +250,9 @@ struct GlobalKeyboardView: View {
                     Button("Helvetica") { CustomTextView.current?.applyFontName("HelveticaNeue") }
                     Button("الافتراضي") { CustomTextView.current?.applyFontName(nil) }
                 } label: {
-                    Image(systemName: "textformat").font(.system(size: 34 * s, weight: .medium))
+                    Image(systemName: "textformat").font(.system(size: 34 * s, weight: .medium)).frame(width: 64 * s, height: 48 * s).contentShape(Rectangle())
                 }
+                .buttonStyle(ReactiveKeyButtonStyle())
                 Menu {
                     ForEach([8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36], id: \.self) { size in
                         Button(size == 12 ? "12 (الافتراضي)" : "\(size)") { CustomTextView.current?.applyFontSize(CGFloat(size)) }
@@ -216,6 +260,7 @@ struct GlobalKeyboardView: View {
                 } label: {
                     Text("12").font(.system(size: 30 * s, weight: .semibold)).frame(width: 64 * s, height: 48 * s).contentShape(Rectangle())
                 }
+                .buttonStyle(ReactiveKeyButtonStyle())
                 formatButton("textformat.size.smaller", s) { CustomTextView.current?.adjustFontSize(by: -2) }
                 formatButton("textformat.size.larger", s) { CustomTextView.current?.adjustFontSize(by: 2) }
                 formatButton("list.bullet", s) { CustomTextView.current?.toggleList(numbered: false) }
@@ -234,7 +279,7 @@ struct GlobalKeyboardView: View {
         Button(action: action) {
             Image(systemName: icon).font(.system(size: 34 * s, weight: .medium)).frame(width: 64 * s, height: 48 * s).contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ReactiveKeyButtonStyle())
     }
 
     private func rowHeight(_ index: Int, _ scale: CGFloat) -> CGFloat {
@@ -258,7 +303,7 @@ struct GlobalKeyboardView: View {
                         .frame(width: 230 * s, height: 100 * s)
                         .background(RoundedRectangle(cornerRadius: 18 * s).fill(canInsertEquation ? Color.orange : Color.orange.opacity(0.4)))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ReactiveKeyButtonStyle())
 
                 ZStack {
                     RoundedRectangle(cornerRadius: 16 * s).fill(Color.white)
@@ -284,7 +329,7 @@ struct GlobalKeyboardView: View {
                         .frame(width: 130 * s, height: 100 * s)
                         .background(RoundedRectangle(cornerRadius: 18 * s).fill(Color.white))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ReactiveKeyButtonStyle())
             }
             .padding(.horizontal, 10 * s)
 
@@ -315,7 +360,7 @@ struct GlobalKeyboardView: View {
                             .frame(height: 64 * s)
                             .background(RoundedRectangle(cornerRadius: 12 * s).fill(Color.white))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ReactiveKeyButtonStyle())
                 }
             }
             .padding(.horizontal, 10 * s)
@@ -331,7 +376,7 @@ struct GlobalKeyboardView: View {
                 .frame(width: 110 * s, height: 70 * s)
                 .background(RoundedRectangle(cornerRadius: 14 * s).fill(Color.white))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ReactiveKeyButtonStyle())
     }
 
     private var latexDisplay: String {
@@ -462,6 +507,8 @@ struct KeyCap: View {
     let onInput: (String) -> Void
 
     @State private var pressed = false
+    @State private var lingering = false
+    @State private var releaseTask: Task<Void, Never>?
     @State private var showsAlternates = false
     @State private var selection = 0
     @State private var holdTask: Task<Void, Never>?
@@ -477,18 +524,29 @@ struct KeyCap: View {
         return shifted && spec.main.count == 1 ? spec.main.uppercased() : spec.main
     }
 
+    /// التظليل يبقى ظاهراً أثناء الضغط و~120ms بعد رفع الإصبع ليرى عمر أين ضغط.
+    private var isActive: Bool { (pressed || lingering) && spec.main != "gap" && !spec.main.isEmpty }
+
     var body: some View {
         VStack(spacing: 0) {
             if !spec.top.isEmpty { Text(spec.top).font(.system(size: 36 * scale)) }
             if isSymbol { Image(systemName: spec.main).font(.system(size: 44 * scale)) }
             else { Text(spec.top.isEmpty ? spec.main.uppercased() : spec.main).font(.system(size: 46 * scale)) }
         }
+        .foregroundStyle(isActive ? Color.white : Color.primary)
         .frame(maxWidth: keyWidth)
         .frame(height: height)
         .background(fill)
         .clipShape(RoundedRectangle(cornerRadius: corner))
+        .overlay(
+            RoundedRectangle(cornerRadius: corner)
+                .stroke(isActive ? Color.accentColor : Color.clear, lineWidth: 3 * scale)
+        )
+        .scaleEffect(isActive ? 1.07 : 1)
+        .shadow(color: isActive ? Color.accentColor.opacity(0.45) : Color.clear, radius: 10 * scale, y: 3 * scale)
+        .animation(.easeOut(duration: 0.08), value: isActive)
         .overlay(alignment: .top) { popup }
-        .zIndex(pressed ? 1 : 0)
+        .zIndex(isActive ? 2 : 0)
         .gesture(pressGesture)
     }
 
@@ -497,12 +555,46 @@ struct KeyCap: View {
         return spec.width * scale
     }
 
-    private var fill: Color { pressed ? Color.gray : (highlighted ? Color.red.opacity(0.35) : Color.white) }
+    private var fill: Color { isActive ? Color.accentColor : (highlighted ? Color.red.opacity(0.35) : Color.white) }
 
     private var corner: CGFloat { scale * 16 }
 
+    /// بالون معاينة مثل كيبورد iOS: الحرف كبيراً فوق المفتاح أثناء الضغط.
+    @ViewBuilder private var previewBalloon: some View {
+        if pressed && !showsAlternates && !caretMode && spec.main != "gap" && !spec.main.isEmpty {
+            VStack(spacing: 0) {
+                if isSymbol {
+                    Image(systemName: spec.main).font(.system(size: 64 * scale, weight: .medium))
+                } else if isSpace {
+                    Text("مسافة").font(.system(size: 52 * scale, weight: .semibold))
+                } else {
+                    Text(output).font(.system(size: 84 * scale, weight: .semibold))
+                }
+            }
+            .foregroundStyle(Color.primary)
+            .frame(minWidth: 150 * scale)
+            .frame(height: 170 * scale)
+            .padding(.horizontal, 24 * scale)
+            .background(
+                RoundedRectangle(cornerRadius: 28 * scale)
+                    .fill(Color.white)
+                    .shadow(color: .black.opacity(0.28), radius: 10 * scale, y: 4 * scale)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 28 * scale)
+                    .stroke(Color.accentColor, lineWidth: 3 * scale)
+            )
+            .fixedSize()
+            .offset(y: -(height + 14 * scale))
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        }
+    }
+
     @ViewBuilder private var popup: some View {
-        if showsAlternates {
+        ZStack {
+            previewBalloon
+            if showsAlternates {
             HStack(spacing: 0) {
                 ForEach(alternates.indices, id: \.self) { i in
                     Text(alternates[i]).font(.system(size: 56 * scale))
@@ -514,6 +606,7 @@ struct KeyCap: View {
             .shadow(radius: 6)
             .fixedSize()
             .offset(y: -(height + 12 * scale))
+            }
         }
     }
 
@@ -545,10 +638,12 @@ struct KeyCap: View {
             (UIResponder.focused as? CustomTextView)?.endCaretDrag()
             caretMode = false
             pressed = false
+            lingerHighlight()
             return
         }
         if isDelete {
             pressed = false
+            lingerHighlight()
             return
         }
         let flicked: Bool = translation.height > 20 && !spec.top.isEmpty
@@ -557,10 +652,25 @@ struct KeyCap: View {
         else { onInput(output) }
         pressed = false
         showsAlternates = false
+        lingerHighlight()
+    }
+
+    /// يُبقي تظليل المفتاح ~120ms بعد رفع الإصبع.
+    private func lingerHighlight() {
+        lingering = true
+        releaseTask?.cancel()
+        releaseTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            lingering = false
+        }
     }
 
     private func begin() {
+        releaseTask?.cancel()
+        lingering = false
         pressed = true
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         onPress()
         if isDelete {
             // الحذف: يحذف فوراً، وعند الاستمرار بالضغط يتكرر الحذف ويتسارع.
@@ -614,6 +724,6 @@ struct EquationKeyButton: View {
             .clipShape(RoundedRectangle(cornerRadius: 14 * scale))
             .foregroundStyle(Color.primary)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ReactiveKeyButtonStyle())
     }
 }

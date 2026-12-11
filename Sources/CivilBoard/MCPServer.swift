@@ -1088,6 +1088,7 @@ struct MuseChatPanelView: View {
     let onClose: () -> Void
     var onDragHeight: ((CGFloat) -> Void)? = nil
     var onDragEnded: (() -> Void)? = nil
+    var onSnapToHalf: (() -> Void)? = nil
 
     @ObservedObject private var relay = MuseRelayManager.shared
     @ObservedObject private var server = MCPServerManager.shared
@@ -1133,15 +1134,14 @@ struct MuseChatPanelView: View {
                     }
                 }
             }
+            splitDivider
         }
         .onChange(of: webDraft) { oldValue, newValue in
             guard !suppressWebDraft else { return }
             applyWebDraftDiff(from: oldValue, to: newValue)
         }
         .background(Color(uiColor: .systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color(uiColor: .separator), lineWidth: 1))
-        .shadow(color: .black.opacity(0.18), radius: 14, y: 4)
+        .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
         .environment(\.layoutDirection, .rightToLeft)
         .sheet(isPresented: $showSettings) {
             NavigationStack {
@@ -1154,6 +1154,25 @@ struct MuseChatPanelView: View {
             web.ensureLoaded()
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         }
+    }
+
+    /// مقبض فاصل تقسيم الشاشة: اسحبه لتغيير النسبة، وانقره نقراً مزدوجاً للعودة إلى النصف تماماً.
+    private var splitDivider: some View {
+        ZStack {
+            Color(uiColor: .systemGray4)
+            Capsule()
+                .fill(Color(uiColor: .systemGray))
+                .frame(width: 72, height: 6)
+        }
+        .frame(height: 22)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 2)
+                .onChanged { value in onDragHeight?(value.translation.height) }
+                .onEnded { _ in onDragEnded?() }
+        )
+        .onTapGesture(count: 2) { onSnapToHalf?() }
+        .accessibilityLabel("مقبض تقسيم الشاشة: اسحب لتغيير الحجم، نقر مزدوج للنصف تماماً")
     }
 
     private var header: some View {

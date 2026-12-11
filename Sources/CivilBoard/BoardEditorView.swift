@@ -43,7 +43,7 @@ struct BoardEditorView: View {
     @State private var showShapeGallery = false
     @State private var showTableGallery = false
     @State private var showMCPPanel = false
-    @State private var musePanelFraction: CGFloat = 0.52
+    @State private var musePanelFraction: CGFloat = 0.5
     @State private var musePanelDragStart: CGFloat? = nil
     @StateObject private var mcpServer = MCPServerManager.shared
     @StateObject private var museRelay = MuseRelayManager.shared
@@ -105,14 +105,17 @@ struct BoardEditorView: View {
         .overlay(alignment: .top) {
             if showMCPPanel {
                 GeometryReader { geometry in
+                    // تقسيم شاشة حقيقي: Muse في النصف العلوي تماماً (50%) والملف تحتها،
+                    // ومقبض الفاصل أسفل اللوحة للسحب وتغيير النسبة.
                     MuseChatPanelView(onClose: { withAnimation { showMCPPanel = false } }, onDragHeight: { delta in
                         if musePanelDragStart == nil { musePanelDragStart = musePanelFraction }
                         let start = musePanelDragStart ?? musePanelFraction
-                        musePanelFraction = min(max(start + delta / max(geometry.size.height, 1), 0.32), 0.88)
-                    }, onDragEnded: { musePanelDragStart = nil })
+                        musePanelFraction = min(max(start + delta / max(geometry.size.height, 1), 0.25), 0.9)
+                    }, onDragEnded: { musePanelDragStart = nil }, onSnapToHalf: {
+                        musePanelDragStart = nil
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { musePanelFraction = 0.5 }
+                    })
                     .frame(height: geometry.size.height * musePanelFraction)
-                    .padding(.horizontal, 10)
-                    .padding(.top, 8)
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
@@ -261,6 +264,7 @@ struct BoardEditorView: View {
                 commitPageText()
                 mcpServer.start()
                 musePanelDragStart = nil
+                if !showMCPPanel { musePanelFraction = 0.5 }
                 withAnimation { showMCPPanel.toggle() }
             }, longPress: {
                 mcpServer.start()
