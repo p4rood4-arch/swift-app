@@ -640,6 +640,20 @@ final class EditorSession: ObservableObject {
         }
     }
     
+    /// صورة الصفحة كاملة (خلفية PDF/صورة + صور + أشكال/جداول + خط يد + نصوص) لاستخدام OCR.
+    func renderPageImage(documentID: UUID, pageIndex: Int, scale: CGFloat = 3) -> UIImage? {
+        guard let document = document(documentID), document.pages.indices.contains(pageIndex) else { return nil }
+        let page = document.pages[pageIndex]
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        format.opaque = true
+        format.preferredRange = .standard
+        let renderer = UIGraphicsImageRenderer(size: page.pageSize.rect.size, format: format)
+        return renderer.image { ctx in
+            drawPage(page, in: ctx.cgContext, inkScale: scale)
+        }
+    }
+
     private func inkScale(for pageSize: BoardPageSize) -> CGFloat {
         max(pageSize.width, pageSize.height) > 1000 ? 4 : 6
     }

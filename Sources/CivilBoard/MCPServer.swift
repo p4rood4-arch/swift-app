@@ -4,6 +4,7 @@ import Network
 import CryptoKit
 import PencilKit
 import WebKit
+import Vision
 
 // MARK: - MCP bridge (ربط خادم MCP بحالة التطبيق الحية)
 
@@ -354,8 +355,14 @@ enum MCPTools {
              "description": "List all documents with id, name and page count.",
              "inputSchema": schema([:])],
             ["name": "ocr_current_page",
-             "description": "Run Vision OCR on handwriting strokes of the current page (English and Arabic) plus typed text.",
+             "description": "OCR the FULL current page as rendered (PDF/image background printed text, imported images, handwriting, tables/shapes, typed text) with Vision, Arabic + English, in reading order.",
              "inputSchema": schema([:])],
+            ["name": "ocr_document",
+             "description": "OCR every page of the current document (or document_id) as rendered, Arabic + English. Optional max_pages (default 30).",
+             "inputSchema": schema([
+                "document_id": prop("string", "Optional document UUID"),
+                "max_pages": prop("integer", "Optional page cap, default 30")
+             ])],
             ["name": "insert_text",
              "description": "Append formatted text to the current page body. Optional colorHex (#RRGGBB), fontSize, bold, italic.",
              "inputSchema": schema([
@@ -460,6 +467,106 @@ enum MCPTools {
         args[key] as? Bool
     }
 
+    // MARK: Full-page OCR (مطبوع/PDF/صور/خط يد)
+
+    private static var ocrCache: [String: String] = [:]
+
+    private static func ocrCacheKey(document: BoardDocument, pageIndex: Int) -> String {
+        let page = document.pages[pageIndex]
+        var hasher = Hasher()
+        hasher.combine(page.drawingData.count)
+        hasher.combine(page.background.imageData?.count ?? 0)
+        hasher.combine(page.extras.images.count)
+        hasher.combine(page.extras.tables.count)
+        hasher.combine(page.extras.shapes.count)
+        hasher.combine(pageText(page))
+        return "\(document.id.uuidString)|\(pageIndex)|\(hasher.finalize())"
+    }
+
+    /// يرسم الصفحة كاملة بدقة 3x ثم يقرأ كل نصها بـ Vision (عربي + إنجليزي) بترتيب القراءة.
+    private static func ocrPage(session: EditorSession, document: BoardDocument, pageIndex: Int) async -> String {
+        let key = ocrCacheKey(document: document, pageIndex: pageIndex)
+        if let cached = ocrCache[key] { return cached }
+        guard let image = session.renderPageImage(documentID: document.id, pageIndex: pageIndex, scale: 3),
+              let cgImage = image.cgImage else { return "" }
+        let text = await recogniseText(in: cgImage)
+        if ocrCache.count > 200 { ocrCache.removeAll() }
+        ocrCache[key] = text
+        return text
+    }
+
+    private final class OCRResumeBox {
+        private let lock = NSLock()
+        private var resumed = false
+        func claim() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            if resumed { return false }
+            resumed = true
+            return true
+        }
+    }
+
+    nonisolated private static func recogniseText(in cgImage: CGImage) async -> String {
+        let supported = (try? VNRecognizeTextRequest().supportedRecognitionLanguages()) ?? []
+        var languages: [String] = []
+        for wanted in ["ar-SA", "en-US"] {
+            if let match = supported.first(where: { $0.lowercased() == wanted.lowercased() })
+                ?? supported.first(where: { $0.lowercased().hasPrefix(String(wanted.prefix(2))) }) {
+                if !languages.contains(match) { languages.append(match) }
+            }
+        }
+        if languages.isEmpty { languages = ["en-US"] }
+
+        return await withCheckedContinuation { continuation in
+            let box = OCRResumeBox()
+            let request = VNRecognizeTextRequest { request, _ in
+                guard box.claim() else { return }
+                let observations = (request.results as? [VNRecognizedTextObservation]) ?? []
+                continuation.resume(returning: readingOrderText(observations))
+            }
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = true
+            request.recognitionLanguages = languages
+            request.minimumTextHeight = 0
+            let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
+            let safeHandler = UncheckedSendable(value: handler)
+            let safeRequest = UncheckedSendable(value: request)
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try safeHandler.value.perform([safeRequest.value])
+                } catch {
+                    if box.claim() { continuation.resume(returning: "") }
+                }
+            }
+        }
+    }
+
+    /// ترتيب القراءة: من الأعلى إلى الأسفل، وداخل السطر الواحد من اليمين لليسار إن كان عربياً.
+    nonisolated private static func readingOrderText(_ observations: [VNRecognizedTextObservation]) -> String {
+        struct Line { let text: String; let midY: CGFloat; let minX: CGFloat }
+        let lines: [Line] = observations.compactMap { observation in
+            guard let candidate = observation.topCandidates(1).first else { return nil }
+            let text = candidate.string.trimmingCharacters(in: .whitespaces)
+            guard !text.isEmpty else { return nil }
+            return Line(text: text, midY: observation.boundingBox.midY, minX: observation.boundingBox.minX)
+        }
+        guard !lines.isEmpty else { return "" }
+        let sorted = lines.sorted { $0.midY > $1.midY }
+        var rows: [[Line]] = []
+        for line in sorted {
+            if let last = rows.last, let first = last.first, abs(first.midY - line.midY) < 0.012 {
+                rows[rows.count - 1].append(line)
+            } else {
+                rows.append([line])
+            }
+        }
+        return rows.map { row in
+            let isArabic = row.contains { $0.text.unicodeScalars.contains { (0x0600...0x06FF).contains($0.value) } }
+            let ordered = row.sorted { isArabic ? $0.minX > $1.minX : $0.minX < $1.minX }
+            return ordered.map(\.text).joined(separator: " ")
+        }.joined(separator: "\n")
+    }
+
     static func callTool(name: String, args: [String: Any]) async throws -> String {
         let session = try session()
         switch name {
@@ -476,6 +583,9 @@ enum MCPTools {
                 out += "\nخط اليد (OCR محفوظ):\n\(ocr)"
             }
             out += "\nأشكال: \(page.extras.shapes.count)، جداول: \(page.extras.tables.count)، صور: \(page.extras.images.count)"
+            if pageText(page).isEmpty {
+                out += "\nملاحظة: لا نص مكتوباً داخل التطبيق؛ قد تحتوي الصفحة نصاً مطبوعاً (PDF/صورة/خط يد) يُقرأ بأداة ocr_current_page."
+            }
             return out
 
         case "get_document_text":
@@ -499,24 +609,35 @@ enum MCPTools {
             let doc = try currentDocument(session)
             let index = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
             let page = doc.pages[index]
-            var out = "النص المكتوب:\n\(pageText(page))"
-            let strokes = page.drawing.strokes
-            if strokes.isEmpty {
-                out += "\nلا توجد كتابة يدوية في الصفحة."
-                if let cached = page.recognizedHandwritingText, !cached.isEmpty {
-                    out += "\nOCR محفوظ: \(cached)"
-                }
-                return out
+            var out = "الملف: \(doc.name) — صفحة \(index + 1) من \(doc.pages.count)"
+            let typed = pageText(page)
+            if !typed.isEmpty { out += "\nالنص المكتوب داخل التطبيق:\n\(typed)" }
+            let recognised = await ocrPage(session: session, document: doc, pageIndex: index)
+            out += "\nنص الصفحة كاملة (OCR: مطبوع/PDF/صور/خط يد):\n"
+                + (recognised.isEmpty ? "لم يُتعرَّف على نص واضح في الصفحة." : recognised)
+            return out
+
+        case "ocr_document":
+            let doc: BoardDocument
+            if let idString = stringArg(args, "document_id"), let uuid = UUID(uuidString: idString),
+               let found = session.document(uuid) {
+                doc = found
+            } else {
+                doc = try currentDocument(session)
             }
-            var recognised: [String] = []
-            if let english = try? await HandwritingRecognizer().recogniseStrokes(strokes, language: "en-US") {
-                recognised.append(english.text)
+            let cap = min(max(intArg(args, "max_pages") ?? 30, 1), 100)
+            let pageCount = min(doc.pages.count, cap)
+            var out = "الملف: \(doc.name) (\(doc.pages.count) صفحة، OCR لأول \(pageCount))"
+            for index in 0..<pageCount {
+                let typed = pageText(doc.pages[index])
+                let recognised = await ocrPage(session: session, document: doc, pageIndex: index)
+                out += "\n\n--- صفحة \(index + 1) ---"
+                if !typed.isEmpty { out += "\n[مكتوب داخل التطبيق]\n\(typed)" }
+                out += "\n[OCR الصفحة كاملة]\n" + (recognised.isEmpty ? "لم يُتعرَّف على نص واضح." : recognised)
             }
-            if let arabic = try? await HandwritingRecognizer().recogniseStrokes(strokes, language: "ar-SA"),
-               !recognised.contains(arabic.text) {
-                recognised.append(arabic.text)
+            if doc.pages.count > pageCount {
+                out += "\n\n(توقّف عند \(pageCount) صفحة؛ زد max_pages لبقية الصفحات.)"
             }
-            out += "\nخط اليد (OCR):\n" + (recognised.isEmpty ? "لم يُتعرَّف على نص واضح." : recognised.joined(separator: "\n"))
             return out
 
         case "insert_text":
