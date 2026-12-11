@@ -6,6 +6,29 @@ import PencilKit
 import WebKit
 import Vision
 
+enum ClaudePhysicalSide { case left, right }
+
+extension ClaudeWindowState {
+    /// إلصاق فيزيائي: اليسار يعني حافة الشاشة اليسرى فعلياً (x صغير) رغم RTL.
+    func snapPhysical(side: ClaudePhysicalSide) {
+        isVisible = true
+        minimized = false
+        let targetX = side == .left ? 0.01 : max(0.01, 0.99 - w)
+        apply(x: targetX, y: y, w: w, h: h, animated: true)
+    }
+}
+
+/// تغذية بصرية عند ضغط أزرار رأس النافذة: تكبير خفيف وخلفية.
+struct ClaudeHeaderButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(RoundedRectangle(cornerRadius: 10)
+                .fill(Color.accentColor.opacity(configuration.isPressed ? 0.22 : 0)))
+            .scaleEffect(configuration.isPressed ? 1.12 : 1)
+            .animation(.spring(response: 0.22, dampingFraction: 0.7), value: configuration.isPressed)
+    }
+}
+
 // MARK: - MCP bridge (ربط خادم MCP بحالة التطبيق الحية)
 
 /// جسر صغير تسجّل فيه الواجهة نفسها حتى تصل أدوات MCP إلى الجلسة الحالية.
@@ -96,7 +119,7 @@ final class ClaudeWindowState: ObservableObject {
                                    width: W ?? size.width, height: H ?? size.height)
         let assign = { self.x = c.x; self.y = c.y; self.w = c.w; self.h = c.h }
         if animated {
-            withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { assign() }
+            withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) { assign() }
         } else {
             assign()
         }
@@ -989,7 +1012,34 @@ enum MCPTools {
              "description": "Return Muse window current frame as fractions (x, y, width, height) plus minimized and visible flags.",
              "inputSchema": schema([:])]
         ]
-        return part1 + part2 + part3 + part4 + part5 + part6 + part7 + part8
+        let part9: [[String: Any]] = extraToolNames2.map { name in
+            ["name": name,
+             "description": "CivilBoard full-access tool: " + name + ". Coordinates x,y,w,h are fractions 0-1 of the page/screen; x=0 is the PHYSICAL left edge, x=1 physical right, regardless of RTL.",
+             "inputSchema": schema([
+                "index": prop("integer", "object/table index, 0-based"),
+                "row": prop("integer", "table row, 0-based"), "col": prop("integer", "table column, 0-based"),
+                "column": prop("integer", "table column, 0-based"), "text": prop("string", "cell text"),
+                "style": prop("integer", "table style 0-3"), "fontSize": prop("number", "font size"),
+                "lineSpacing": prop("number", "line spacing"),
+                "colorHex": prop("string", "hex color"), "strokeHex": prop("string", "hex stroke"),
+                "fillHex": prop("string", "hex fill"), "textColorHex": prop("string", "hex text color"),
+                "x": prop("number", "physical left, 0-1"), "y": prop("number", "top, 0-1"),
+                "w": prop("number", "width 0-1"), "h": prop("number", "height 0-1"),
+                "width": prop("number", "width 0-1 or pen width"), "height": prop("number", "height 0-1"),
+                "rotation": prop("number", "degrees"), "action": prop("string", "start/stop or youtube action"),
+                "query": prop("string", "search query"), "enabled": prop("boolean", "split on/off"),
+                "ratio": prop("number", "split ratio 0.1-0.9"), "sameDocument": prop("boolean", "same doc in split"),
+                "document_id": prop("string", "document UUID"), "page": prop("integer", "1-based page"),
+                "top_page": prop("integer", "1-based top page"), "second_page": prop("integer", "1-based bottom page"),
+                "laws_page": prop("integer", "1-based laws page (top)"),
+                "questions_page": prop("integer", "1-based questions page (bottom)"),
+                "from": prop("integer", "1-based from page"), "to": prop("integer", "1-based to page"),
+                "name": prop("string", "name"), "arabic": prop("boolean", "keyboard Arabic"),
+                "language": prop("string", "ar/en"), "theme": prop("string", "light/dark"),
+                "fingerDrawing": prop("boolean", "finger drawing"), "eraseWithEraser": prop("boolean", "erase highlighter")
+             ])]
+        }
+        return part1 + part2 + part3 + part4 + part5 + part6 + part7 + part8 + part9
     }
 
     // MARK: Tool implementations
@@ -1864,6 +1914,9 @@ enum MCPTools {
             if let text = try extraTool(name: name, args: args, session: session) {
                 return text
             }
+            if let text = try extraTool2(name: name, args: args, session: session) {
+                return text
+            }
             throw MCPToolError(message: "أداة غير معروفة: \(name)")
         }
     }
@@ -2346,7 +2399,7 @@ struct MuseChatPanelView: View {
         // bottom-LEFT (leading edge resize). Map to physical edges.
         .overlay(alignment: .bottomLeading) { resizeHandle(leading: false) }
         .overlay(alignment: .bottomTrailing) { resizeHandle(leading: true) }
-        .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+        .shadow(color: .black.opacity(0.22), radius: 14, y: 5)
         .environment(\.layoutDirection, .rightToLeft)
         .sheet(isPresented: $showSettings) {
             NavigationStack {
@@ -2477,15 +2530,15 @@ struct MuseChatPanelView: View {
         HStack(spacing: 10) {
             Button { onClose() } label: {
                 Image(systemName: "chevron.up.circle.fill")
-                    .font(.system(size: 26))
+                    .font(.system(size: 28))
                     .foregroundStyle(Color.accentColor)
-                    .frame(width: 40, height: 40)
+                    .frame(width: 44, height: 44)
             }
             .accessibilityLabel("إغلاق نافذة Muse")
             Button { onToggleMinimize?() } label: {
                 Image(systemName: isMinimized ? "arrow.up.left.and.arrow.down.right.circle.fill" : "minus.circle.fill")
-                    .font(.system(size: 24)).foregroundStyle(Color.orange)
-                    .frame(width: 38, height: 40)
+                    .font(.system(size: 26)).foregroundStyle(Color.orange)
+                    .frame(width: 44, height: 44)
             }
             .accessibilityLabel(isMinimized ? "استعادة حجم نافذة Muse" : "تصغير نافذة Muse إلى نافذة عائمة صغيرة")
             Button { onSnapToHalf?() } label: {
@@ -2494,6 +2547,18 @@ struct MuseChatPanelView: View {
                     .frame(width: 38, height: 40)
             }
             .accessibilityLabel("إعادة نافذة Muse إلى النصف العلوي داخل الشاشة")
+            Button { ClaudeWindowState.shared.snapPhysical(side: .left) } label: {
+                Image(systemName: "rectangle.lefthalf.inset.filled")
+                    .font(.system(size: 22)).foregroundStyle(Color.accentColor)
+                    .frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("إلصاق نافذة Muse باليسار الفيزيائي")
+            Button { ClaudeWindowState.shared.snapPhysical(side: .right) } label: {
+                Image(systemName: "rectangle.righthalf.inset.filled")
+                    .font(.system(size: 22)).foregroundStyle(Color.accentColor)
+                    .frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("إلصاق نافذة Muse باليمين الفيزيائي")
             Image(systemName: "sparkles").foregroundStyle(Color.accentColor)
             VStack(alignment: .leading, spacing: 1) {
                 Text("Muse").font(.headline)
@@ -2533,6 +2598,7 @@ struct MuseChatPanelView: View {
                 Image(systemName: "slider.horizontal.3").frame(width: 36, height: 36)
             }
         }
+        .buttonStyle(ClaudeHeaderButtonStyle())
         .environment(\.layoutDirection, .leftToRight)
         .padding(.horizontal, 14)
         .padding(.vertical, 8)

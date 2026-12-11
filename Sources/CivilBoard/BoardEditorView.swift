@@ -199,6 +199,14 @@ struct BoardEditorView: View {
         }
         .preferredColorScheme(.light)
         .environment(\.layoutDirection, .rightToLeft)
+        .onReceive(NotificationCenter.default.publisher(for: .civilBoardSplitControl)) { note in
+            let info = note.userInfo ?? [:]
+            withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+                if let enabled = info["enabled"] as? Bool { splitEnabled = enabled; if !enabled { activePane = 0 } }
+                if let same = info["sameDocument"] as? Bool { sameDocumentInSplit = same }
+                if let ratio = info["ratio"] as? Double { splitRatio = CGFloat(min(max(ratio, 0.1), 0.9)) }
+            }
+        }
         .sheet(isPresented: $showPenSettings) { PenSettingsView(penColor: $penColor, fingerDrawing: $fingerDrawing, shapeRecognitionEnabled: $shapeRecognitionEnabled, handwritingEnabled: $handwritingEnabled, recognitionLanguage: $recognitionLanguage, highlighterWidthReadOnly: highlighterWidth, toolbarOrderString: $toolbarOrderString) }
         .sheet(isPresented: $showHighlighterSettings) { HighlighterSettingsView(highlighterColor: $highlighterColor, highlighterWidth: $highlighterWidth, eraseHighlighterWithEraser: $eraseHighlighterWithEraser) }
         .sheet(isPresented: $showPageSettings) { if let docID = activeDocumentForPane { PageSettingsView(session: session, documentID: docID, pageIndex: activeIndex) } }

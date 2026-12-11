@@ -235,6 +235,21 @@ struct FloatingYouTubeView: View {
                 }
             }
             .environment(\.layoutDirection, .leftToRight).transition(.opacity)
+            .onReceive(NotificationCenter.default.publisher(for: .civilBoardYouTubeControl)) { note in
+                let action = note.userInfo?["action"] as? String ?? ""
+                switch action {
+                case "minimize": minimized = true; browseMode = false; YouTubeSession.shared.setBrowseMode(false)
+                case "restore", "open": minimized = false
+                case "browse": minimized = false; browseMode = true; YouTubeSession.shared.setBrowseMode(true); YouTubeSession.shared.browseHome()
+                case "search":
+                    minimized = false; browseMode = true; YouTubeSession.shared.setBrowseMode(true)
+                    if let q = note.userInfo?["query"] as? String, !q.isEmpty { YouTubeSession.shared.search(query: q) }
+                case "pause": YouTubeSession.shared.pause()
+                case "close": YouTubeSession.shared.pause(); isPresented = false
+                default: break
+                }
+                YouTubeSession.shared.refreshLayout()
+            }
             .overlay {
                 if showSearch {
                     VStack(spacing: 0) {
