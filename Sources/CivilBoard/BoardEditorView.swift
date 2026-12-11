@@ -120,6 +120,25 @@ struct BoardEditorView: View {
                 }
             }
         }
+        .overlay {
+            // فقاعة Muse العائمة: عند تصغير اللوحة تبقى صورة Muse الصغيرة ظاهرة
+            // للتواصل أثناء الشرح؛ نقرها يوسّعها إلى تقسيم الشاشة.
+            if !showMCPPanel {
+                GeometryReader { geometry in
+                    ClaudeMiniBubbleView(containerSize: geometry.size, onExpand: {
+                        commitPageText()
+                        mcpServer.start()
+                        musePanelDragStart = nil
+                        musePanelFraction = 0.5
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { showMCPPanel = true }
+                    }, onLongPress: {
+                        mcpServer.start()
+                        mcpServer.copyConnectionInfo()
+                        message = "نُسخت معلومات الربط التلقائي كاملة. الصقها عند Muse في أول ربط فقط."
+                    })
+                }
+            }
+        }
         .preferredColorScheme(.light)
         .environment(\.layoutDirection, .rightToLeft)
         .sheet(isPresented: $showPenSettings) { PenSettingsView(penColor: $penColor, fingerDrawing: $fingerDrawing, shapeRecognitionEnabled: $shapeRecognitionEnabled, handwritingEnabled: $handwritingEnabled, recognitionLanguage: $recognitionLanguage, highlighterWidthReadOnly: highlighterWidth, toolbarOrderString: $toolbarOrderString) }
@@ -178,7 +197,11 @@ struct BoardEditorView: View {
         .alert("Board", isPresented: Binding(get: { recorder.errorMessage != nil }, set: { if !$0 { recorder.errorMessage = nil } })) { Button("حسناً", role: .cancel) {} } message: { Text(recorder.errorMessage ?? "") }
         .onChange(of: session.documents) { library.syncDocuments(session.documents) }
         .onChange(of: showPageList) { _, newValue in if newValue { showDeletedPages = false } }
-        .onAppear { loadLastToolForActiveDocument() }
+        .onAppear {
+            loadLastToolForActiveDocument()
+            // Muse يستطيع تبديل أداة المحرر عبر MCP/الترحيل (set_tool).
+            MCPBridge.shared.setToolHandler = { newTool in tool = newTool }
+        }
         .onChange(of: activeDocumentForPane) { _, _ in loadLastToolForActiveDocument() }
         .onChange(of: tool) { _, newTool in if let documentID = activeDocumentForPane { session.setLastTool(newTool, for: documentID) } }
     }

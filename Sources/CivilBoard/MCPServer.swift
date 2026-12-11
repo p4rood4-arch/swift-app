@@ -15,6 +15,8 @@ final class MCPBridge {
     weak var session: EditorSession?
     /// يفتح مستنداً في المحرر (يضبطه ContentView).
     var openDocumentHandler: ((UUID) -> Void)?
+    /// يبدّل أداة المحرر الحالية (يضبطه BoardEditorView) حتى يستخدم Muse كل أدوات التطبيق.
+    var setToolHandler: ((BoardTool) -> Void)?
     private init() {}
 }
 
@@ -547,7 +549,62 @@ enum MCPTools {
              ], required: ["text"])],
             ["name": "clear_pointer",
              "description": "Hide Muse's mouse pointer and highlight from the page.",
-             "inputSchema": schema([:])]
+             "inputSchema": schema([:])],
+            ["name": "underline_text",
+             "description": "Draw a pen underline under text on the current page (found via OCR). Optional colorHex, width. Undoable. Use while explaining to mark key lines.",
+             "inputSchema": schema([
+                "text": prop("string", "Substring of the text to underline"),
+                "colorHex": prop("string", "Optional hex color, default red"),
+                "width": prop("number", "Optional pen width, default 2.5")
+             ], required: ["text"])],
+            ["name": "circle_text",
+             "description": "Draw a pen ellipse circling text on the current page (found via OCR). Optional colorHex, width. Undoable.",
+             "inputSchema": schema([
+                "text": prop("string", "Substring of the text to circle"),
+                "colorHex": prop("string", "Optional hex color, default red"),
+                "width": prop("number", "Optional pen width, default 2.5")
+             ], required: ["text"])],
+            ["name": "highlight_line",
+             "description": "Translucent highlighter stroke over text on the current page (found via OCR). Optional colorHex, width. Undoable.",
+             "inputSchema": schema([
+                "text": prop("string", "Substring of the text to highlight"),
+                "colorHex": prop("string", "Optional hex color, default yellow"),
+                "width": prop("number", "Optional highlighter width, default line height")
+             ], required: ["text"])],
+            ["name": "draw_stroke",
+             "description": "Draw a freehand PencilKit stroke on the current page. points: array of [x,y] normalized 0-1 page coordinates. tool: pen|highlighter|pencil. Optional colorHex, width. Undoable.",
+             "inputSchema": schema([
+                "points": ["type": "array", "description": "Array of [x,y] pairs normalized 0-1",
+                           "items": ["type": "array", "items": ["type": "number"]]],
+                "tool": prop("string", "pen, highlighter or pencil (default pen)"),
+                "colorHex": prop("string", "Optional hex color, default black (yellow for highlighter)"),
+                "width": prop("number", "Optional stroke width")
+             ], required: ["points"])],
+            ["name": "erase_area",
+             "description": "Erase ink strokes intersecting a normalized rectangle (x,y,w,h in 0-1 page coordinates). Undoable.",
+             "inputSchema": schema([
+                "x": prop("number", "Left, 0-1"), "y": prop("number", "Top, 0-1"),
+                "w": prop("number", "Width, 0-1"), "h": prop("number", "Height, 0-1")
+             ], required: ["x", "y", "w", "h"])],
+            ["name": "set_tool",
+             "description": "Switch the editor tool Omar sees selected: none|select|pen|highlighter|mouse.",
+             "inputSchema": schema([
+                "tool": prop("string", "none, select, pen, highlighter or mouse")
+             ], required: ["tool"])],
+            ["name": "undo",
+             "description": "Undo the last page edit (including Muse's).",
+             "inputSchema": schema([:])],
+            ["name": "redo",
+             "description": "Redo the last undone page edit.",
+             "inputSchema": schema([:])],
+            ["name": "write_note",
+             "description": "Write a note/summary/translation/explanation as a new text box at the page margin below existing content. Optional colorHex, fontSize, bold. Undoable.",
+             "inputSchema": schema([
+                "text": prop("string", "Note text"),
+                "colorHex": prop("string", "Optional hex color"),
+                "fontSize": prop("number", "Optional font size, default 12"),
+                "bold": prop("boolean", "Optional bold")
+             ], required: ["text"])]
         ]
     }
 
@@ -768,26 +825,26 @@ enum MCPTools {
         return words.joined(separator: " ")
     }
 
-    private static func pointAtText(session: EditorSession, args: [String: Any],
-                                    persistent: Bool) async throws -> String {
+
+    /// يجد مستطيلات سطور OCR المطابقة لنص البحث بإحداثيات الصفحة (نقاط).
+    private static func matchedTextRects(session: EditorSession, args: [String: Any])
+        async throws -> (doc: BoardDocument, index: Int, rects: [CGRect], matchedText: String) {
         guard let query = stringArg(args, "text")?.trimmingCharacters(in: .whitespacesAndNewlines),
               !query.isEmpty else {
-            throw MCPToolError(message: "الوسيط text مطلوب (جزء من النص المراد الإشارة إليه).")
+            throw MCPToolError(message: "الوسيط text مطلوب (جزء من النص المطلوب).")
         }
         let doc = try currentDocument(session)
         let index = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
         let page = doc.pages[index]
         guard let image = session.renderPageImage(documentID: doc.id, pageIndex: index, scale: 3),
               let cgImage = image.cgImage else {
-            throw MCPToolError(message: "تعذّر رسم الصفحة للإشارة إليها.")
+            throw MCPToolError(message: "تعذّر رسم الصفحة.")
         }
         let lines = await recogniseLines(in: cgImage)
         let normalizedQuery = normalizeForMatch(query)
         let queryWords = Set(normalizedQuery.split(separator: " ").map(String.init))
-
         var matched = lines.filter { normalizeForMatch($0.text).contains(normalizedQuery) }
         if matched.isEmpty, !queryWords.isEmpty {
-            // أفضل تطابق بتداخل الكلمات (نصف كلمات البحث على الأقل في سطر واحد)
             let scored: [(line: OCRLineBox, score: Double)] = lines.map { line in
                 let lineWords = Set(normalizeForMatch(line.text).split(separator: " ").map(String.init))
                 let overlap = queryWords.intersection(lineWords).count
@@ -811,15 +868,95 @@ enum MCPTools {
                           width: box.width * width + 8,
                           height: box.height * height + 6)
         }
+        return (doc, index, rects, matched.prefix(6).map(\.text).joined(separator: " / "))
+    }
+
+    /// يبني ضربة PencilKit من نقاط بإحداثيات الصفحة.
+    private static func makeStroke(points: [CGPoint], inkType: PKInk.InkType,
+                                   color: UIColor, width: CGFloat, opacity: CGFloat = 1) -> PKStroke? {
+        guard points.count >= 2 else { return nil }
+        let safeWidth = max(width, 0.5)
+        let controlPoints = points.enumerated().map { index, point in
+            PKStrokePoint(location: point, timeOffset: TimeInterval(index) * 0.008,
+                          size: CGSize(width: safeWidth, height: safeWidth),
+                          opacity: opacity, force: 1, azimuth: 0, altitude: .pi / 2)
+        }
+        return PKStroke(ink: PKInk(inkType, color: color),
+                        path: PKStrokePath(controlPoints: controlPoints, creationDate: Date()))
+    }
+
+    private static func interpolatedPoints(from start: CGPoint, to end: CGPoint, step: CGFloat = 4) -> [CGPoint] {
+        let length = hypot(end.x - start.x, end.y - start.y)
+        let count = max(Int(length / step), 2)
+        return (0...count).map { i in
+            let t = CGFloat(i) / CGFloat(count)
+            return CGPoint(x: start.x + (end.x - start.x) * t,
+                           y: start.y + (end.y - start.y) * t)
+        }
+    }
+
+    /// تعليم على نص: تسطير/تدوير/تظليل بضربات حبر حقيقية قابلة للتراجع.
+    private static func annotateText(session: EditorSession, args: [String: Any],
+                                     kind: String) async throws -> String {
+        let found = try await matchedTextRects(session: session, args: args)
+        let defaultHex = kind == "highlight" ? "#FFEB3B" : "#E53935"
+        let color = UIColor(hex: stringArg(args, "colorHex") ?? defaultHex) ?? .systemRed
+        var strokes: [PKStroke] = []
+        for rect in found.rects {
+            switch kind {
+            case "underline":
+                let y = rect.maxY + 2
+                let pts = interpolatedPoints(from: CGPoint(x: rect.minX, y: y),
+                                             to: CGPoint(x: rect.maxX, y: y))
+                if let stroke = makeStroke(points: pts, inkType: .pen, color: color,
+                                           width: CGFloat(doubleArg(args, "width") ?? 2.5)) {
+                    strokes.append(stroke)
+                }
+            case "circle":
+                let ellipse = rect.insetBy(dx: -10, dy: -7)
+                let center = CGPoint(x: ellipse.midX, y: ellipse.midY)
+                let pts: [CGPoint] = (0...48).map { i in
+                    let angle = CGFloat(i) / 48 * 2 * .pi
+                    return CGPoint(x: center.x + cos(angle) * ellipse.width / 2,
+                                   y: center.y + sin(angle) * ellipse.height / 2)
+                }
+                if let stroke = makeStroke(points: pts, inkType: .pen, color: color,
+                                           width: CGFloat(doubleArg(args, "width") ?? 2.5)) {
+                    strokes.append(stroke)
+                }
+            default: // highlight
+                let pts = interpolatedPoints(from: CGPoint(x: rect.minX, y: rect.midY),
+                                             to: CGPoint(x: rect.maxX, y: rect.midY))
+                if let stroke = makeStroke(points: pts, inkType: .marker, color: color,
+                                           width: CGFloat(doubleArg(args, "width") ?? Double(max(rect.height * 0.95, 8))),
+                                           opacity: 0.45) {
+                    strokes.append(stroke)
+                }
+            }
+        }
+        guard !strokes.isEmpty else { throw MCPToolError(message: "تعذّر إنشاء علامة الحبر.") }
+        let actionName = kind == "underline" ? "تسطير Muse" : (kind == "circle" ? "تدوير Muse" : "تظليل Muse")
+        session.performPageEdit(documentID: found.doc.id, pageIndex: found.index, actionName: actionName) { page in
+            var drawing = page.drawing
+            drawing.strokes.append(contentsOf: strokes)
+            page.drawing = drawing
+        }
+        session.save()
+        let verb = kind == "underline" ? "سطّرت تحت" : (kind == "circle" ? "دوّرت حول" : "ظلّلت")
+        return "\(verb): «\(found.matchedText)» في صفحة \(found.index + 1). (قابل للتراجع بـ undo)"
+    }
+
+    private static func pointAtText(session: EditorSession, args: [String: Any],
+                                    persistent: Bool) async throws -> String {
+        let found = try await matchedTextRects(session: session, args: args)
         let seconds = min(max(doubleArg(args, "seconds") ?? 6, 1), 60)
-        ClaudePointerState.shared.show(rects: rects,
+        ClaudePointerState.shared.show(rects: found.rects,
                                        label: stringArg(args, "label"),
-                                       documentID: doc.id, pageIndex: index,
+                                       documentID: found.doc.id, pageIndex: found.index,
                                        persistent: persistent, seconds: seconds)
-        let matchedText = matched.prefix(6).map(\.text).joined(separator: " / ")
         return persistent
-            ? "ظلّلت وأشرت بالماوس إلى: «\(matchedText)» في صفحة \(index + 1) (يبقى حتى clear_pointer)."
-            : "أشرت بالماوس إلى: «\(matchedText)» في صفحة \(index + 1) لمدة \(Int(seconds)) ثوانٍ."
+            ? "ظلّلت وأشرت بالماوس إلى: «\(found.matchedText)» في صفحة \(found.index + 1) (يبقى حتى clear_pointer)."
+            : "أشرت بالماوس إلى: «\(found.matchedText)» في صفحة \(found.index + 1) لمدة \(Int(seconds)) ثوانٍ."
     }
 
     static func callTool(name: String, args: [String: Any]) async throws -> String {
@@ -1061,6 +1198,139 @@ enum MCPTools {
         case "clear_pointer":
             ClaudePointerState.shared.clear()
             return "أُخفي مؤشر Muse والتظليل."
+
+        case "underline_text":
+            return try await annotateText(session: session, args: args, kind: "underline")
+
+        case "circle_text":
+            return try await annotateText(session: session, args: args, kind: "circle")
+
+        case "highlight_line":
+            return try await annotateText(session: session, args: args, kind: "highlight")
+
+        case "draw_stroke":
+            guard let rawPoints = args["points"] as? [[Any]], rawPoints.count >= 2 else {
+                throw MCPToolError(message: "الوسيط points مطلوب: مصفوفة [x,y] مطبّعة 0-1.")
+            }
+            let doc = try currentDocument(session)
+            let index = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
+            let pageSize = doc.pages[index].pageSize
+            var points: [CGPoint] = []
+            for pair in rawPoints {
+                guard pair.count >= 2,
+                      let nx = (pair[0] as? NSNumber)?.doubleValue,
+                      let ny = (pair[1] as? NSNumber)?.doubleValue else { continue }
+                points.append(CGPoint(x: min(max(CGFloat(nx), 0), 1) * pageSize.width,
+                                      y: min(max(CGFloat(ny), 0), 1) * pageSize.height))
+            }
+            guard points.count >= 2 else {
+                throw MCPToolError(message: "نقاط غير صالحة للرسم.")
+            }
+            // تنعيم: نقاط وسيطة حتى تكون الضربة متصلة
+            var smooth: [CGPoint] = []
+            for i in 0..<(points.count - 1) {
+                smooth.append(contentsOf: interpolatedPoints(from: points[i], to: points[i + 1]).dropLast())
+            }
+            smooth.append(points[points.count - 1])
+            let toolName = (stringArg(args, "tool") ?? "pen").lowercased()
+            let inkType: PKInk.InkType = toolName == "highlighter" || toolName == "marker"
+                ? .marker : (toolName == "pencil" ? .pencil : .pen)
+            let defaultHex = inkType == .marker ? "#FFEB3B" : "#000000"
+            let color = UIColor(hex: stringArg(args, "colorHex") ?? defaultHex) ?? .black
+            let width = CGFloat(doubleArg(args, "width") ?? (inkType == .marker ? 14 : 3))
+            guard let stroke = makeStroke(points: smooth, inkType: inkType, color: color,
+                                          width: width, opacity: inkType == .marker ? 0.45 : 1) else {
+                throw MCPToolError(message: "تعذّر إنشاء الضربة.")
+            }
+            session.performPageEdit(documentID: doc.id, pageIndex: index, actionName: "رسم Muse") { page in
+                var drawing = page.drawing
+                drawing.strokes.append(stroke)
+                page.drawing = drawing
+            }
+            session.save()
+            return "رسمت ضربة \(toolName) في صفحة \(index + 1). (قابلة للتراجع بـ undo)"
+
+        case "erase_area":
+            guard let nx = doubleArg(args, "x"), let ny = doubleArg(args, "y"),
+                  let nw = doubleArg(args, "w"), let nh = doubleArg(args, "h") else {
+                throw MCPToolError(message: "الوسائط x,y,w,h مطلوبة (مطبّعة 0-1).")
+            }
+            let doc = try currentDocument(session)
+            let index = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
+            let pageSize = doc.pages[index].pageSize
+            let rect = CGRect(x: CGFloat(nx) * pageSize.width, y: CGFloat(ny) * pageSize.height,
+                              width: CGFloat(nw) * pageSize.width, height: CGFloat(nh) * pageSize.height)
+            var removed = 0
+            session.performPageEdit(documentID: doc.id, pageIndex: index, actionName: "محو Muse") { page in
+                var drawing = page.drawing
+                let before = drawing.strokes.count
+                drawing.strokes = drawing.strokes.filter { !$0.renderBounds.intersects(rect) }
+                removed = before - drawing.strokes.count
+                page.drawing = drawing
+            }
+            session.save()
+            return "محوت \(removed) ضربة حبر من المنطقة المحددة في صفحة \(index + 1). (قابل للتراجع بـ undo)"
+
+        case "set_tool":
+            guard let raw = stringArg(args, "tool")?.lowercased() else {
+                throw MCPToolError(message: "الوسيط tool مطلوب: none|select|pen|highlighter|mouse")
+            }
+            let tool: BoardTool
+            switch raw {
+            case "none": tool = .none
+            case "select", "selection": tool = .select
+            case "pen", "pencil": tool = .pen
+            case "highlighter", "marker": tool = .highlighter
+            case "mouse", "pointer": tool = .mouse
+            default:
+                throw MCPToolError(message: "أداة غير معروفة: \(raw). المتاح: none|select|pen|highlighter|mouse")
+            }
+            guard let handler = MCPBridge.shared.setToolHandler else {
+                throw MCPToolError(message: "المحرر غير مسجّل بعد؛ افتح ملفاً في الواجهة.")
+            }
+            handler(tool)
+            return "بدّلت أداة المحرر إلى: \(tool.displayName)."
+
+        case "undo":
+            return session.undoImageEdit() ? "تراجعت عن آخر تعديل." : "لا شيء للتراجع عنه."
+
+        case "redo":
+            return session.redoImageEdit() ? "أعدت آخر تعديل متراجَع عنه." : "لا شيء لإعادته."
+
+        case "write_note":
+            guard let text = stringArg(args, "text"), !text.isEmpty else {
+                throw MCPToolError(message: "الوسيط text مطلوب.")
+            }
+            let doc = try currentDocument(session)
+            let index = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
+            let fontSize = CGFloat(doubleArg(args, "fontSize") ?? Double(PageMetrics.fontSize))
+            session.performPageEdit(documentID: doc.id, pageIndex: index, actionName: "ملاحظة Muse") { page in
+                let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
+                let contentBottom = page.extras.texts
+                    .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                    .map(\.rect.maxY).max() ?? writable.minY
+                let tablesBottom = page.extras.tables.map(\.rect.maxY).max() ?? writable.minY
+                let top = min(max(contentBottom, tablesBottom) + 14, writable.maxY - 60)
+                let lineCount = max(text.components(separatedBy: "\n").count, 1)
+                let charsPerLine = max(Int(writable.width / max(fontSize * 0.55, 1)), 10)
+                let wrappedLines = text.components(separatedBy: "\n")
+                    .reduce(0) { $0 + max(($1.count + charsPerLine - 1) / charsPerLine, 1) }
+                let height = min(CGFloat(max(lineCount, wrappedLines)) * fontSize * 1.5 + 18,
+                                 max(writable.maxY - top, 60))
+                var note = BoardText(text: text,
+                                     rect: CGRect(x: writable.minX, y: top,
+                                                  width: writable.width, height: height),
+                                     languageCode: "ar", fontSize: fontSize,
+                                     isBold: boolArg(args, "bold") ?? false)
+                if let colorHex = stringArg(args, "colorHex") {
+                    note.styleRuns.append(TextStyleRun(location: 0,
+                                                       length: (text as NSString).length,
+                                                       colorHex: colorHex, fontSize: fontSize))
+                }
+                page.extras.texts.append(note)
+            }
+            session.save()
+            return "كتبت الملاحظة في صفحة \(index + 1) من «\(doc.name)». (قابلة للتراجع بـ undo)"
 
         default:
             throw MCPToolError(message: "أداة غير معروفة: \(name)")
@@ -1602,9 +1872,13 @@ struct MuseChatPanelView: View {
                 Image(systemName: "slider.horizontal.3").frame(width: 36, height: 36)
             }
             Button { onClose() } label: {
+                Image(systemName: "minus.circle.fill").frame(width: 36, height: 36)
+            }
+            .accessibilityLabel("تصغير نافذة Muse إلى فقاعة عائمة")
+            Button { onClose() } label: {
                 Image(systemName: "chevron.up").frame(width: 36, height: 36)
             }
-            .accessibilityLabel("إخفاء نافذة Muse")
+            .accessibilityLabel("تصغير نافذة Muse إلى فقاعة عائمة")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -1708,5 +1982,110 @@ struct MuseChatPanelView: View {
         chat.append(from: "omar", text: text)
         relay.sendChat(text)
         draft = ""
+    }
+}
+
+
+// MARK: - Mini Muse bubble (فقاعة Muse العائمة عند تصغير النافذة)
+
+/// فقاعة Muse عائمة صغيرة تبقى ظاهرة أثناء الشرح عند تصغير اللوحة:
+/// صورة/أفاتار متدرج بنبض وموجات صوتية عند اتصال الترحيل، قابلة للسحب،
+/// نقرها يوسّع اللوحة إلى تقسيم الشاشة، والضغط المطوّل ينسخ معلومات الربط.
+struct ClaudeMiniBubbleView: View {
+    let containerSize: CGSize
+    let onExpand: () -> Void
+    let onLongPress: () -> Void
+
+    @ObservedObject private var relay = MuseRelayManager.shared
+    @AppStorage("CivilBoard.Claude.BubbleX") private var storedX: Double = -1
+    @AppStorage("CivilBoard.Claude.BubbleY") private var storedY: Double = -1
+    @State private var dragOffset: CGSize = .zero
+    @State private var pulse = false
+    @State private var wavePhase = false
+
+    private let diameter: CGFloat = 64
+
+    private var baseCenter: CGPoint {
+        let fallback = CGPoint(x: containerSize.width - diameter / 2 - 18,
+                               y: containerSize.height - diameter / 2 - 96)
+        guard storedX >= 0, storedY >= 0, containerSize.width > 0, containerSize.height > 0 else {
+            return fallback
+        }
+        return CGPoint(x: CGFloat(storedX) * containerSize.width,
+                       y: CGFloat(storedY) * containerSize.height)
+    }
+
+    private func clamped(_ point: CGPoint) -> CGPoint {
+        CGPoint(x: min(max(point.x, diameter / 2 + 6), max(containerSize.width - diameter / 2 - 6, diameter / 2 + 6)),
+                y: min(max(point.y, diameter / 2 + 6), max(containerSize.height - diameter / 2 - 6, diameter / 2 + 6)))
+    }
+
+    var body: some View {
+        let center = clamped(CGPoint(x: baseCenter.x + dragOffset.width,
+                                     y: baseCenter.y + dragOffset.height))
+        ZStack {
+            // حلقات نبض حول الأفاتار
+            ForEach(0..<2, id: \.self) { ring in
+                Circle()
+                    .stroke(Color.accentColor.opacity(pulse ? 0 : 0.45), lineWidth: 2)
+                    .frame(width: diameter, height: diameter)
+                    .scaleEffect(pulse ? 1.55 : 1.0)
+                    .animation(.easeOut(duration: 1.6).repeatForever(autoreverses: false)
+                        .delay(Double(ring) * 0.8), value: pulse)
+            }
+            Circle()
+                .fill(LinearGradient(colors: [Color.accentColor, Color.purple],
+                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+                .frame(width: diameter, height: diameter)
+                .overlay(Circle().stroke(Color.white, lineWidth: 2.5))
+                .shadow(color: .black.opacity(0.3), radius: 8, y: 3)
+            VStack(spacing: 3) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(.white)
+                // موجات صوتية متحركة عند اتصال الترحيل (كأن Muse يتكلم معك)
+                HStack(spacing: 2.5) {
+                    ForEach(0..<5, id: \.self) { bar in
+                        Capsule()
+                            .fill(Color.white.opacity(relay.isConnected ? 0.95 : 0.35))
+                            .frame(width: 3, height: relay.isConnected
+                                   ? (wavePhase ? [7, 13, 17, 12, 8][bar] : [13, 8, 15, 17, 7][bar])
+                                   : 5)
+                            .animation(.easeInOut(duration: 0.45).repeatForever(autoreverses: true)
+                                .delay(Double(bar) * 0.09), value: wavePhase)
+                    }
+                }
+            }
+            // نقطة حالة الاتصال
+            Circle()
+                .fill(relay.isConnected ? Color.green : Color.gray)
+                .frame(width: 13, height: 13)
+                .overlay(Circle().stroke(Color.white, lineWidth: 2))
+                .offset(x: diameter / 2 - 7, y: -diameter / 2 + 7)
+        }
+        .frame(width: diameter, height: diameter)
+        .contentShape(Circle())
+        .position(center)
+        .onTapGesture { onExpand() }
+        .onLongPressGesture(minimumDuration: 0.6) { onLongPress() }
+        .gesture(
+            DragGesture(minimumDistance: 12)
+                .onChanged { value in dragOffset = value.translation }
+                .onEnded { value in
+                    let target = clamped(CGPoint(x: baseCenter.x + value.translation.width,
+                                                 y: baseCenter.y + value.translation.height))
+                    if containerSize.width > 0, containerSize.height > 0 {
+                        storedX = Double(target.x / containerSize.width)
+                        storedY = Double(target.y / containerSize.height)
+                    }
+                    dragOffset = .zero
+                }
+        )
+        .onAppear {
+            pulse = true
+            wavePhase = true
+        }
+        .accessibilityLabel("Muse: انقر للتوسيع إلى تقسيم الشاشة، اسحب للتحريك، اضغط مطوّلاً لنسخ معلومات الربط")
+        .transition(.scale.combined(with: .opacity))
     }
 }
