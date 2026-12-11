@@ -10,6 +10,7 @@ struct ContentView: View {
     @AppStorage("CivilBoard.YT.Open") private var showYouTube = false
     @AppStorage("CivilBoard.LastPageIndex") private var lastPageIndex: Int = 0
     @State private var screen: AppScreen = .library
+    @ObservedObject private var study = StudyStore.shared
     @Environment(\.scenePhase) private var scenePhase
     
     var body: some View {
@@ -21,6 +22,7 @@ struct ContentView: View {
         }
         .environment(\.layoutDirection, .rightToLeft)
         .overlay(FloatingYouTubeView(isPresented: $showYouTube))
+        .sheet(isPresented: $study.isPresented) { StudyReviewView() }
         .onAppear {
             MCPBridge.shared.session = session
             MCPBridge.shared.library = library

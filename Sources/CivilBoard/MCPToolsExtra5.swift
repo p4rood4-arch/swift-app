@@ -309,6 +309,8 @@ extension MCPTools {
             + "داخل السطور (write_lined/get_line_grid/set_paper_style)، قلم حي يرسم الحروف بالحبر أمام عمر (pen_write/live_write mode=pen)، مطبوع بإيقاع النطق (insert_text/write_lined/live_write mode=typed، seconds للمزامنة مع الصوت)، نافذة ذكية تبتعد عن موضع الشرح وتعود (set_window_auto)، "
             + "ترجمة تحت السطر (add_translation_under_line/annotate_lines)، جداول وأشكال وصور ومخططات، "
             + "تسجيل درس فيديو (record_lesson) وصوت بجانب السطر، تصدير PDF/صورة ومشاركة.")
+        lines.append("الذاكرة الحية: " + StudyStore.shared.statusText.replacingOccurrences(of: "\n", with: " ")
+            + " اصنع بطاقات من كل درس بـ add_flashcards، وافتح المراجعة بـ open_study، وقيّم إجابات عمر بـ grade_flashcard.")
         lines.append("execute_action {action, params}: باب واحد لأي طلب مفاجئ — أي أداة بالاسم، "
             + "أو tap_toolbar/tap_library/open_screen/open_settings/set_setting/toggle_setting/"
             + "get_setting/close_sheet/show_message/toggle_youtube/toggle_muse_window/"

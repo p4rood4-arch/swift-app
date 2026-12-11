@@ -1345,7 +1345,47 @@ enum MCPTools {
                 "enabled": prop("boolean", "true = auto-avoid + return")
              ], required: ["enabled"])]
         ]
-        return part1 + part2 + part3 + part4 + part5 + part6 + part7 + part8 + part9 + part10 + part11 + part12 + part13 + part14 + part15 + part16
+        let part17: [[String: Any]] = [
+            ["name": "add_flashcards",
+             "description": "LIVING MEMORY: create spaced-repetition flashcards (SM-2) from the lesson you are explaining, so Omar reviews each fact at the ideal moment before forgetting. cards = array of {front (question), back (answer), topic?}; or single front/back. Optional topic/source for the batch. Duplicates by front are skipped. Do this proactively after explaining laws/definitions/formulas.",
+             "inputSchema": schema([
+                "cards": ["type": "array", "description": "Array of {front, back, topic?}",
+                          "items": ["type": "object", "properties": [
+                              "front": prop("string", "Question"),
+                              "back": prop("string", "Answer"),
+                              "topic": prop("string", "Topic")
+                          ], "required": ["front", "back"]]],
+                "front": prop("string", "Single card question"),
+                "back": prop("string", "Single card answer"),
+                "topic": prop("string", "Batch topic, e.g. مقاومة المواد"),
+                "source": prop("string", "Lesson/document source")
+             ])],
+            ["name": "list_flashcards",
+             "description": "List Living Memory flashcards with id, state (new/due/in N days), topic, question and answer. due_only=true for today's review queue.",
+             "inputSchema": schema([
+                "due_only": prop("boolean", "Only cards due now")
+             ])],
+            ["name": "grade_flashcard",
+             "description": "Grade a flashcard after Omar answers aloud: grade 0=forgot (back in 10 min), 1=hard, 2=good, 3=easy; or grade_text again/hard/good/easy. Identify by id or index from list_flashcards; omit both for first due card. Reschedules with SM-2 and updates streak/XP.",
+             "inputSchema": schema([
+                "id": prop("string", "Card UUID"),
+                "index": prop("integer", "Card index from list_flashcards"),
+                "grade": prop("integer", "0 forgot, 1 hard, 2 good, 3 easy"),
+                "grade_text": prop("string", "again/hard/good/easy")
+             ])],
+            ["name": "study_status",
+             "description": "Living Memory status: total/due/mastered cards, review streak days, total reviews, XP, next review time, per-topic counts. Use to coach Omar and decide what to revise.",
+             "inputSchema": schema([:])],
+            ["name": "open_study",
+             "description": "Open the Living Memory review screen in front of Omar (flip cards, grade buttons with next-interval labels, streak/XP). Use when starting a revision/exam-coach session.",
+             "inputSchema": schema([:])],
+            ["name": "delete_flashcard",
+             "description": "Delete one flashcard by id from list_flashcards.",
+             "inputSchema": schema([
+                "id": prop("string", "Card UUID")
+             ], required: ["id"])]
+        ]
+        return part1 + part2 + part3 + part4 + part5 + part6 + part7 + part8 + part9 + part10 + part11 + part12 + part13 + part14 + part15 + part16 + part17
     }
 
     // MARK: Tool implementations
