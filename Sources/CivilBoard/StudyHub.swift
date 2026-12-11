@@ -68,6 +68,13 @@ struct StudyHubView: View {
                              detail: "حاسبات إنشاءات وخرسانة وهيدروليك ومساحة بحلول مفصلة") {
                             CivilLabStore.shared.isPresented = true
                         }
+                        card(symbol: "graduationcap.fill", color: .indigo,
+                             title: "منهج المهندس",
+                             detail: CivilCurriculumStore.shared.isSeeded
+                                ? "تقدّمك نحو الأستاذية \(CivilCurriculumStore.shared.overallPercent)٪ في ٨ فروع"
+                                : "٨ فروع و٤٨ موضوعاً: ازرع منهجك الكامل بلمسة") {
+                            CivilCurriculumStore.shared.isPresented = true
+                        }
                         card(symbol: "bolt.fill", color: .cyan,
                              title: "الاستدعاء الفوري",
                              detail: "ابحث في صفحاتك وبطاقاتك وخريطتك معاً") {

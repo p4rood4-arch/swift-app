@@ -17,7 +17,16 @@ struct ContentView: View {
     @ObservedObject private var instantRecall = InstantRecallStore.shared
     @ObservedObject private var studyHub = StudyHubStore.shared
     @ObservedObject private var civilLab = CivilLabStore.shared
+    @ObservedObject private var curriculum = CivilCurriculumStore.shared
     @Environment(\.scenePhase) private var scenePhase
+    // منسّق ورقة واحدة: تسع أوراق .sheet مكدّسة على نفس العرض
+    // سلوكها غير مضمون في SwiftUI (قد لا تُعرض إلا واحدة منها)،
+    // والتنقّل بينها كان يعتمد على إغلاق ثم انتظار. الآن ورقة
+    // واحدة بهوية، وأعلام المتاجر الحالية تبقى كما هي: أي علم
+    // يرتفع يُترجم فوراً إلى الورقة المطلوبة، وإن كانت ورقة
+    // مفتوحة تُغلق أولاً ثم تُفتح التالية بعد نصف ثانية.
+    @State private var activeSheet: StudySheet?
+    @State private var pendingSheet: StudySheet?
     
     var body: some View {
         Group {
@@ -28,14 +37,46 @@ struct ContentView: View {
         }
         .environment(\.layoutDirection, .rightToLeft)
         .overlay(FloatingYouTubeView(isPresented: $showYouTube))
-        .sheet(isPresented: $study.isPresented) { StudyReviewView() }
-        .sheet(isPresented: $study.examPresented) { ExamCoachView() }
-        .sheet(isPresented: $focus.isPresented) { FocusEngineView() }
-        .sheet(isPresented: $knowledgeMap.isPresented) { KnowledgeMapView() }
-        .sheet(isPresented: $dailyPlan.isPresented) { DailyPlanView() }
-        .sheet(isPresented: $instantRecall.isPresented) { InstantRecallView() }
-        .sheet(isPresented: $studyHub.isPresented) { StudyHubView() }
-        .sheet(isPresented: $civilLab.isPresented) { CivilLabView() }
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .review: StudyReviewView()
+            case .exam: ExamCoachView()
+            case .focus: FocusEngineView()
+            case .map: KnowledgeMapView()
+            case .plan: DailyPlanView()
+            case .recall: InstantRecallView()
+            case .hub: StudyHubView()
+            case .lab: CivilLabView()
+            case .curriculum: CivilCurriculumView()
+            }
+        }
+        .onChange(of: study.isPresented) { _, on in
+            if on { study.isPresented = false; presentSheet(.review) }
+        }
+        .onChange(of: study.examPresented) { _, on in
+            if on { study.examPresented = false; presentSheet(.exam) }
+        }
+        .onChange(of: focus.isPresented) { _, on in
+            if on { focus.isPresented = false; presentSheet(.focus) }
+        }
+        .onChange(of: knowledgeMap.isPresented) { _, on in
+            if on { knowledgeMap.isPresented = false; presentSheet(.map) }
+        }
+        .onChange(of: dailyPlan.isPresented) { _, on in
+            if on { dailyPlan.isPresented = false; presentSheet(.plan) }
+        }
+        .onChange(of: instantRecall.isPresented) { _, on in
+            if on { instantRecall.isPresented = false; presentSheet(.recall) }
+        }
+        .onChange(of: studyHub.isPresented) { _, on in
+            if on { studyHub.isPresented = false; presentSheet(.hub) }
+        }
+        .onChange(of: civilLab.isPresented) { _, on in
+            if on { civilLab.isPresented = false; presentSheet(.lab) }
+        }
+        .onChange(of: curriculum.isPresented) { _, on in
+            if on { curriculum.isPresented = false; presentSheet(.curriculum) }
+        }
         .onAppear {
             MCPBridge.shared.session = session
             MCPBridge.shared.library = library
@@ -68,3 +109,29 @@ struct ContentView: View {
     }
 }
 private enum AppScreen { case library, editor }
+
+private enum StudySheet: String, Identifiable {
+    case review, exam, focus, map, plan, recall, hub, lab, curriculum
+    var id: String { rawValue }
+}
+
+extension ContentView {
+    fileprivate func presentSheet(_ sheet: StudySheet) {
+        if activeSheet == sheet { return }
+        if activeSheet == nil {
+            pendingSheet = nil
+            activeSheet = sheet
+            return
+        }
+        // ورقة مفتوحة: تُغلق أولاً ثم تُفتح المطلوبة، حتى لا
+        // يضيع الطلب كما كان يحدث مع الأوراق المكدّسة.
+        pendingSheet = sheet
+        activeSheet = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            if pendingSheet == sheet {
+                pendingSheet = nil
+                activeSheet = sheet
+            }
+        }
+    }
+}

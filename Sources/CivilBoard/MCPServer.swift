@@ -1461,6 +1461,17 @@ enum MCPTools {
                 "kind": prop("string", "Calculator id, see description"),
                 "open": prop("boolean", "Also open the lab screen, default false")
              ], required: ["kind"])],
+            ["name": "open_curriculum",
+             "description": "Open منهج المهندس (Civil Curriculum) in front of Omar: his road to professorship - 8 civil branches (structures, reinforced concrete, steel, soil/foundations, surveying, hydraulics, roads/transport, project management/quantities), 48 foundation topics with live progress per branch, tap a topic to mark it mastered. Use when Omar asks about his path, what to learn next, or his overall progress.",
+             "inputSchema": schema([:])],
+            ["name": "seed_curriculum",
+             "description": "Seed the FULL civil-engineering curriculum into Omar's Knowledge Map (root الهندسة المدنية -> 8 branches -> 48 topics) and 24 foundation flashcards into Living Memory. Idempotent: duplicates merge, progress is preserved. Do this once early, then teach topic by topic. open=false to seed silently.",
+             "inputSchema": schema([
+                "open": prop("boolean", "Show the curriculum screen, default true")
+             ])],
+            ["name": "curriculum_status",
+             "description": "Omar's professorship progress: overall percent, mastered topics per civil branch, and the next suggested topics weakest-first. ALWAYS check this at the start of a study session to teach the next topic on his path instead of guessing.",
+             "inputSchema": schema([:])],
             ["name": "build_map_from_cards",
              "description": "Auto-build the knowledge map from Omar's Living Memory flashcards (topic -> cards, mastered ones marked learned) and open it unless open=false.",
              "inputSchema": schema([

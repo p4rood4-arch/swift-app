@@ -133,7 +133,7 @@ extension ClaudeWindowState {
 
 extension MCPTools {
 
-    static let extraToolNames8: [String] = ["live_write", "set_window_auto"] + studyToolNames + focusToolNames + mapToolNames + planToolNames + recallToolNames + hubToolNames + civilToolNames
+    static let extraToolNames8: [String] = ["live_write", "set_window_auto"] + studyToolNames + focusToolNames + mapToolNames + planToolNames + recallToolNames + hubToolNames + civilToolNames + curriculumToolNames
 
     /// يبني حروف النص بمساراتها الحقيقية في إحداثيات الصفحة،
     /// بترتيب الكتابة الفعلي (العربية من اليمين) وبنفس خط الصندوق ومحاذاته.
@@ -353,6 +353,7 @@ extension MCPTools {
         if let recall = try recallTool(name: name, args: args, session: session) { return recall }
         if let hub = hubTool(name: name) { return hub }
         if let civil = civilTool(name: name, args: args) { return civil }
+        if let curriculum = curriculumTool(name: name, args: args) { return curriculum }
         if name == "set_window_auto" {
             let enabled = boolArg(args, "enabled") ?? true
             ClaudeWindowState.shared.autoAvoidEnabled = enabled
