@@ -320,10 +320,12 @@ struct BoardPageEditor: View {
                     .font(.system(size: 26))
                     .foregroundStyle(playing ? Color.red : Color.accentColor)
                     .background(Circle().fill(Color.white.opacity(0.9)))
-                    .position(x: anchor.x + drag.width, y: anchor.y + drag.height)
+                    .frame(width: 48, height: 48)
                     .contentShape(Circle())
+                    .position(x: anchor.x + drag.width, y: anchor.y + drag.height)
                     .onTapGesture { audioAnchors.togglePlayback(fileName: anchor.fileName) }
-                    .gesture(DragGesture(minimumDistance: 6, coordinateSpace: .named(BoardPageSpace.name))
+                    // أولوية عالية حتى تعمل المرساة سحباً ونقراً مع أي أداة (قلم/هايلايتر/تحديد).
+                    .highPriorityGesture(DragGesture(minimumDistance: 6, coordinateSpace: .named(BoardPageSpace.name))
                         .onChanged { value in anchorDragOffsets[anchor.id] = value.translation }
                         .onEnded { value in
                             anchorDragOffsets[anchor.id] = nil

@@ -546,13 +546,20 @@ final class AudioAnchorRecorder: ObservableObject {
             }
             do {
                 let session = AVAudioSession.sharedInstance()
-                try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP])
+                // وضع القياس يعطّل معالجة النظام (إلغاء الضوضاء/عزل الصوت)
+                // التي كانت تلتقط طبطبة الجهاز وتحذف صوت الكلام على بعض أجهزة iPad.
+                try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker])
                 try session.setActive(true)
+                if let builtIn = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+                    try? session.setPreferredInput(builtIn)
+                }
+                if session.isInputGainSettable { try? session.setInputGain(1.0) }
+                try? session.overrideOutputAudioPort(.speaker)
                 let fileName = "anchor-\(UUID().uuidString).m4a"
                 let settings: [String: Any] = [
                     AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-                    AVSampleRateKey: 44100,
-                    AVNumberOfChannelsKey: 1,
+                    AVSampleRateKey: 48000,
+                    AVNumberOfChannelsKey: 2,
                     AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
                 ]
                 let newRecorder = try AVAudioRecorder(url: fileURL(for: fileName), settings: settings)
@@ -580,11 +587,17 @@ final class AudioAnchorRecorder: ObservableObject {
         }
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default)
+            try session.setCategory(.playback, mode: .default, options: [.duckOthers])
             try session.setActive(true)
+            try? session.overrideOutputAudioPort(.speaker)
             let newPlayer = try AVAudioPlayer(contentsOf: fileURL(for: fileName))
+            newPlayer.volume = 1.0
             newPlayer.prepareToPlay()
-            newPlayer.play()
+            guard newPlayer.play() else {
+                errorMessage = "تعذّر تشغيل التسجيل."
+                playingFileName = nil
+                return
+            }
             player = newPlayer
             playingFileName = fileName
             let duration = newPlayer.duration
