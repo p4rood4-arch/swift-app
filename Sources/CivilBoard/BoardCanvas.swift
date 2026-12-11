@@ -40,6 +40,9 @@ final class BackgroundView: UIView {
         isOpaque = false
         isUserInteractionEnabled = false
         contentMode = .redraw
+        // رسم متجهي بدقة الشاشة الكاملة (لا صورة منخفضة مكبّرة).
+        contentScaleFactor = UIScreen.main.scale * 2
+        layer.contentsScale = contentScaleFactor
     }
     
     override func draw(_ rect: CGRect) {
@@ -461,6 +464,9 @@ final class BoardCanvasHostView: UIView {
         importedImageView.frame = currentPageSize.rect
         importedImageView.contentMode = .scaleToFill
         importedImageView.isUserInteractionEnabled = false
+        importedImageView.layer.minificationFilter = .trilinear
+        importedImageView.layer.magnificationFilter = .linear
+        importedImageView.layer.contentsScale = UIScreen.main.scale * 2
         
         backgroundView.frame = currentPageSize.rect
         
@@ -538,15 +544,17 @@ final class BoardCanvasHostView: UIView {
     }
     
     func applyRenderScale(_ displayScale: CGFloat) {
-        let screenScale = window?.windowScene?.screen.scale ?? 2
-        let target = min(max(screenScale * max(displayScale, 1), screenScale), 5)
-        if abs(backgroundView.contentScaleFactor - target) > 0.01 {
-            backgroundView.contentScaleFactor = target
-            backgroundView.setNeedsDisplay()
+        // الصفحة تُعرض مكبّرة بـ scaleEffect، لذا نرسم الخلفية والحبر
+        // بدقة = دقة الشاشة × تكبير العرض حتى لا تظهر بكسلات.
+        let screenScale = window?.windowScene?.screen.scale ?? UIScreen.main.scale
+        let target = min(max(screenScale * max(displayScale, 1), screenScale * 2), 6)
+        for view in [backgroundView, canvasView, importedImageView, shapeHandles] as [UIView] {
+            if abs(view.contentScaleFactor - target) > 0.01 { view.contentScaleFactor = target }
+            view.layer.contentsScale = target
+            view.layer.rasterizationScale = target
         }
-        if abs(canvasView.contentScaleFactor - target) > 0.01 {
-            canvasView.contentScaleFactor = target
-        }
+        layer.contentsScale = target
+        backgroundView.setNeedsDisplay()
     }
     
     func showEraser(at point: CGPoint, side: CGFloat) {

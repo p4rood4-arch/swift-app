@@ -296,7 +296,7 @@ struct LibraryView: View {
     
     private func thumbnailImage(for item: LibraryItem) -> UIImage? {
         if item.kind == .document, let docID = item.documentID, let doc = session.document(docID), let firstPage = doc.pages.first {
-            let renderer = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 400))
+            let thumbFormat = UIGraphicsImageRendererFormat(); thumbFormat.scale = 3; thumbFormat.opaque = true; let renderer = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 400), format: thumbFormat)
             return renderer.image { ctx in
                 UIColor.white.setFill(); ctx.fill(CGRect(x: 0, y: 0, width: 300, height: 400))
                 let scale = min(300.0 / firstPage.pageSize.width, 400.0 / firstPage.pageSize.height)
@@ -312,11 +312,11 @@ struct LibraryView: View {
                     }
                     path.lineWidth = 1; path.stroke()
                 }
-                firstPage.drawing.image(from: firstPage.pageSize.rect, scale: 2).draw(in: CGRect(x: x, y: y, width: w, height: h))
+                firstPage.drawing.image(from: firstPage.pageSize.rect, scale: 3).draw(in: CGRect(x: x, y: y, width: w, height: h))
             }
         }
         if item.isPDF, let url = library.fileURL(for: item), let pdfDoc = PDFDocument(url: url), let firstPage = pdfDoc.page(at: 0) {
-            let renderer = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 400))
+            let thumbFormat = UIGraphicsImageRendererFormat(); thumbFormat.scale = 3; thumbFormat.opaque = true; let renderer = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 400), format: thumbFormat)
             return renderer.image { ctx in
                 UIColor.white.setFill(); ctx.fill(CGRect(x: 0, y: 0, width: 300, height: 400))
                 let bounds = firstPage.bounds(for: .mediaBox)
@@ -341,7 +341,7 @@ struct LibraryItemCell: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous).fill(isTargetedInside ? Color.accentColor.opacity(0.15) : Color(uiColor: .secondarySystemBackground)).frame(width: 140, height: 180)
                     .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(isTargetedInside ? Color.accentColor.opacity(0.5) : Color.black.opacity(0.08), lineWidth: 1) }
                     .animation(.easeInOut(duration: 0.15), value: isTargetedInside)
-                if let thumbnail { Image(uiImage: thumbnail).resizable().aspectRatio(contentMode: .fill).frame(width: 140, height: 180).clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous)) }
+                if let thumbnail { Image(uiImage: thumbnail).resizable().interpolation(.high).aspectRatio(contentMode: .fill).frame(width: 140, height: 180).clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous)) }
                 else { Image(systemName: item.isFolder ? (isEmptyFolder ? "folder" : "folder.fill") : item.kind.systemImage).font(.system(size: 54)).foregroundStyle(item.isFolder ? Color.accentColor : (item.isPDF ? Color.red : Color.blue)) }
             }
             if isRenaming {

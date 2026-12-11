@@ -73,6 +73,12 @@ struct BoardPageEditor: View {
     @State private var objectDragOffsets: [UUID: CGSize] = [:]
     @State private var objectResizeOffsets: [UUID: CGSize] = [:]
     @State private var editingTable: BoardTableObject?
+    // تحرير خلية مباشرة داخل الجدول (بدون نافذة): الخلية + المسودة + لقطة ما قبل الكتابة.
+    @State private var editingCellTableID: UUID?
+    @State private var editingCellRow = 0
+    @State private var editingCellCol = 0
+    @State private var cellDraft = ""
+    @State private var cellEditBeforeExtras: PageExtras?
     
     private let horizontalPagePadding: CGFloat = 0
     private let verticalPagePadding: CGFloat = 0
@@ -88,6 +94,19 @@ struct BoardPageEditor: View {
         }
         .clipped()
         .ignoresSafeArea(.container, edges: .top)
+        .overlay(alignment: .bottom) {
+            if editingCellTableID != nil {
+                GlobalKeyboardView(text: $cellDraft, title: "خلية الجدول", usesBindingOnly: true, showsFormatBar: false) {
+                    finishCellEditing()
+                }
+                .transition(.move(edge: .bottom))
+            }
+        }
+        .onChange(of: cellDraft) { _, newValue in
+            if let tableID = editingCellTableID {
+                session.updateTableCellLive(tableID: tableID, row: editingCellRow, col: editingCellCol, text: newValue, documentID: documentID, pageIndex: pageIndex)
+            }
+        }
         .sheet(item: $capturedImage) { captured in CapturedImageSheet(captured: captured) { capturedImage = nil } }
         .onAppear { normalizePageIndex(); lastDeleteSelectionRequest = deleteSelectionRequest; showMarginGuides = false }
         .onChange(of: tool) {
@@ -97,7 +116,7 @@ struct BoardPageEditor: View {
             if activeTextId != nil { onDoneEditing?() }
             showMarginGuides = false
         }
-        .onChange(of: pageIndex) { normalizePageIndex(); selectedImageIDs.removeAll(); committedSelectionRect = nil; currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false }
+        .onChange(of: pageIndex) { finishCellEditing(); normalizePageIndex(); selectedImageIDs.removeAll(); committedSelectionRect = nil; currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false }
         .onChange(of: documentID) { normalizePageIndex(); selectedImageIDs.removeAll(); committedSelectionRect = nil; currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false }
         .onChange(of: deleteSelectionRequest) { handleDeleteSelectionRequest() }
         .sheet(isPresented: $showPhotoPicker) {
@@ -121,6 +140,42 @@ struct BoardPageEditor: View {
         }
     }
     
+    private func beginCellEditing(table: BoardTableObject, row: Int, col: Int, page: BoardPageData) {
+        guard editingTable == nil else { return }
+        if activeTextId != nil { onDoneEditing?() }
+        if editingCellTableID == table.id && editingCellRow == row && editingCellCol == col { return }
+        finishCellEditing()
+        cellEditBeforeExtras = page.extras
+        editingCellTableID = table.id
+        editingCellRow = row
+        editingCellCol = col
+        cellDraft = (row < table.cells.count && col < table.cells[row].count) ? table.cells[row][col] : ""
+    }
+
+    private func finishCellEditing() {
+        guard editingCellTableID != nil else { return }
+        if let before = cellEditBeforeExtras {
+            session.finishTableCellEdit(documentID: documentID, pageIndex: pageIndex, beforeExtras: before)
+        }
+        editingCellTableID = nil
+        cellEditBeforeExtras = nil
+        cellDraft = ""
+    }
+
+    /// زر X أحمر صغير لحذف شكل/جدول مباشرة (قابل للتراجع).
+    private func deleteXButton(action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 20))
+                .foregroundStyle(Color.white, Color.red)
+                .background(Circle().fill(Color.white))
+                .frame(width: 30, height: 30)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("حذف")
+    }
+
     private func pageBody(page: BoardPageData, availableSize: CGSize) -> some View {
         let scale = PageMetrics.fitWidthScale(pageSize: page.pageSize, availableWidth: availableSize.width, horizontalPadding: horizontalPagePadding)
         let displayedWidth = page.pageSize.width * scale
@@ -340,6 +395,10 @@ struct BoardPageEditor: View {
                                     session.updateShape(id: shape.id, rect: CGRect(x: shape.x, y: shape.y, width: max(shape.w + value.translation.width, 16), height: max(shape.h + value.translation.height, 16)), documentID: documentID, pageIndex: pageIndex)
                                 })
                     }
+                    .overlay(alignment: .topTrailing) {
+                        deleteXButton { session.deleteShape(id: shape.id, documentID: documentID, pageIndex: pageIndex) }
+                            .offset(x: 10, y: -10)
+                    }
                     .position(x: liveRect.midX, y: liveRect.midY)
                     .highPriorityGesture(DragGesture(minimumDistance: 4, coordinateSpace: .named(BoardPageSpace.name))
                         .onChanged { objectDragOffsets[shape.id] = $0.translation }
@@ -358,7 +417,11 @@ struct BoardPageEditor: View {
                 let resize = objectResizeOffsets[table.id] ?? .zero
                 let liveRect = CGRect(x: table.x + drag.width, y: table.y + drag.height,
                                       width: max(table.w + resize.width, 80), height: max(table.h + resize.height, 50))
-                BoardTableView(table: table)
+                BoardTableView(table: table,
+                               editingRow: editingCellTableID == table.id ? editingCellRow : nil,
+                               editingCol: editingCellTableID == table.id ? editingCellCol : nil,
+                               editingDraft: cellDraft,
+                               onTapCell: { row, col in beginCellEditing(table: table, row: row, col: col, page: page) })
                     .frame(width: liveRect.width, height: liveRect.height)
                     .overlay(alignment: .bottomTrailing) {
                         Circle().fill(Color.white).overlay(Circle().stroke(Color.accentColor, lineWidth: 2))
@@ -372,8 +435,15 @@ struct BoardPageEditor: View {
                                     session.updateTable(updated, documentID: documentID, pageIndex: pageIndex)
                                 })
                     }
+                    .overlay(alignment: .topTrailing) {
+                        deleteXButton {
+                            if editingCellTableID == table.id { finishCellEditing() }
+                            session.deleteTable(id: table.id, documentID: documentID, pageIndex: pageIndex)
+                        }
+                        .offset(x: 10, y: -10)
+                    }
                     .position(x: liveRect.midX, y: liveRect.midY)
-                    .onTapGesture { editingTable = table }
+                    .onLongPressGesture { finishCellEditing(); editingTable = table }
                     .highPriorityGesture(DragGesture(minimumDistance: 8, coordinateSpace: .named(BoardPageSpace.name))
                         .onChanged { objectDragOffsets[table.id] = $0.translation }
                         .onEnded { value in
@@ -383,7 +453,8 @@ struct BoardPageEditor: View {
                             session.updateTable(updated, documentID: documentID, pageIndex: pageIndex)
                         })
                     .contextMenu {
-                        Button { editingTable = table } label: { Label("تحرير الجدول", systemImage: "tablecells") }
+                        Button { finishCellEditing(); editingTable = table } label: { Label("إعدادات الجدول (صفوف/أعمدة/نمط)", systemImage: "tablecells") }
+                        Button { session.fitTableToMargins(id: table.id, documentID: documentID, pageIndex: pageIndex) } label: { Label("ملاءمة عرض الهوامش", systemImage: "arrow.left.and.right") }
                         Button(role: .destructive) { session.deleteTable(id: table.id, documentID: documentID, pageIndex: pageIndex) } label: { Label("حذف الجدول", systemImage: "trash") }
                     }
                     .zIndex(945)
@@ -738,6 +809,10 @@ struct BoardShapeView: View {
 
 struct BoardTableView: View {
     let table: BoardTableObject
+    var editingRow: Int? = nil
+    var editingCol: Int? = nil
+    var editingDraft: String = ""
+    var onTapCell: ((Int, Int) -> Void)? = nil
     var body: some View {
         GeometryReader { geo in
             let rows = table.rowCount
@@ -748,15 +823,18 @@ struct BoardTableView: View {
             ZStack(alignment: .topLeading) {
                 ForEach(0..<rows, id: \.self) { row in
                     ForEach(0..<cols, id: \.self) { col in
-                        let value = (row < table.cells.count && col < table.cells[row].count) ? table.cells[row][col] : ""
+                        let isEditing = editingRow == row && editingCol == col
+                        let value = isEditing ? editingDraft + "▏" : ((row < table.cells.count && col < table.cells[row].count) ? table.cells[row][col] : "")
                         Text(value)
                             .font(.custom("TimesNewRomanPSMT", size: table.fontSize))
                             .foregroundStyle(textColor)
                             .lineSpacing(table.fontSize * (table.lineSpacing - 1))
                             .multilineTextAlignment(.center)
                             .frame(width: cellW, height: cellH)
-                            .background(cellBackground(row: row, col: col))
-                            .overlay(Rectangle().stroke(Color.gray.opacity(0.65), lineWidth: 0.8))
+                            .background(isEditing ? Color.accentColor.opacity(0.14) : cellBackground(row: row, col: col))
+                            .overlay(Rectangle().stroke(isEditing ? Color.accentColor : Color.gray.opacity(0.65), lineWidth: isEditing ? 2 : 0.8))
+                            .contentShape(Rectangle())
+                            .onTapGesture { onTapCell?(row, col) }
                             .position(x: cellW * (CGFloat(col) + 0.5), y: cellH * (CGFloat(row) + 0.5))
                     }
                 }
@@ -948,7 +1026,7 @@ struct BoardTableGalleryView: View {
                         preset(title: "كبير ٥×٦", rows: 6, cols: 5, style: 0)
                         preset(title: "متناوب ٣×٦", rows: 6, cols: 3, style: 1)
                     }
-                    Text("الافتراضي: Times New Roman، حجم ١٢، تباعد أسطر ١٫٥٠. انقر الجدول بعد إدراجه لتحرير الخلايا والحجم والتباعد واللون.")
+                    Text("الافتراضي: Times New Roman، حجم ١٢، تباعد أسطر ١٫٥٠. الجدول يُدرج بعرض الهوامش. انقر أي خلية للكتابة فيها مباشرة، واضغط مطولاً لإعدادات الصفوف والأعمدة والنمط، وزر X لحذفه.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .padding()

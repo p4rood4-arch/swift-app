@@ -46,7 +46,7 @@ struct YouTubeContainerView: UIViewRepresentable {
       function force(n) { if (!n || !n.style) return; var s = n.style; ['position:absolute', 'top:0', 'left:0', 'right:auto', 'bottom:auto', 'width:100%', 'height:100%', 'max-width:none', 'max-height:none', 'min-width:0', 'min-height:0', 'margin:0', 'transform:none', 'object-fit:cover'].forEach(function (d) { var p = d.split(':'); s.setProperty(p[0], p[1], 'important'); }); if (touched.indexOf(n) < 0) touched.push(n); }
       function fit() { if (!cur) return; var list = cur.querySelectorAll('video, .html5-video-container'); for (var i = 0; i < list.length; i++) force(list[i]); }
       function unfit() { for (var i = 0; i < touched.length; i++) { var s = touched[i].style; ['position', 'top', 'left', 'right', 'bottom', 'width', 'height', 'max-width', 'max-height', 'min-width', 'min-height', 'margin', 'transform', 'object-fit'].forEach(function (p) { s.removeProperty(p); }); } touched = []; if (fitTimer) { clearInterval(fitTimer); fitTimer = null; } }
-      window.__cbFit = function () { fit(); var isWatch = /\/(watch|shorts|live)/.test(location.pathname) && !!document.querySelector('video'); document.documentElement.classList.toggle('__cb_watch', isWatch); var v = document.querySelector('video'); if (v && !cur) { v.style.setProperty('width', '100%', 'important'); v.style.setProperty('height', '100%', 'important'); v.style.setProperty('object-fit', 'cover', 'important'); } };
+      window.__cbFit = function () { fit(); var isWatch = !window.__cbBrowse && window.innerWidth > window.innerHeight && /\/(watch|shorts|live)/.test(location.pathname) && !!document.querySelector('video'); document.documentElement.classList.toggle('__cb_watch', isWatch); var v = document.querySelector('video'); if (v && !cur) { v.style.setProperty('width', '100%', 'important'); v.style.setProperty('height', '100%', 'important'); v.style.setProperty('object-fit', 'cover', 'important'); } };
       setInterval(function () { window.__cbFit(); }, 600);
       window.addEventListener('resize', function () { window.__cbFit(); });
       if (window.visualViewport) window.visualViewport.addEventListener('resize', function () { window.__cbFit(); });
@@ -114,6 +114,15 @@ final class YouTubeSession: NSObject, WKScriptMessageHandler {
     func refreshLayout() { webView.setNeedsLayout(); webView.layoutIfNeeded(); webView.evaluateJavaScript("window.dispatchEvent(new Event('resize')); if (window.__cbFit) window.__cbFit();", completionHandler: nil) }
     func pause() { webView.evaluateJavaScript("var v=document.querySelector('video'); if(v){v.pause();}", completionHandler: nil) }
     func search(query: String) { if let url = YouTubeLink.searchURL(for: query) { webView.load(URLRequest(url: url)) } }
+    /// وضع التصفح: صفحة يوتيوب الرئيسية للتصفح والبحث (تسجيل الدخول محفوظ)،
+    /// دون إجبار الفيديو على ملء النافذة. النقر على مقطع يشغّله داخل النافذة.
+    func browseHome() {
+        webView.evaluateJavaScript("window.__cbBrowse = true; if (window.__cbFit) window.__cbFit();", completionHandler: nil)
+        if let url = YouTubeLink.homeURL { webView.load(URLRequest(url: url)) }
+    }
+    func setBrowseMode(_ browse: Bool) {
+        webView.evaluateJavaScript("window.__cbBrowse = \(browse ? "true" : "false"); if (window.__cbFit) window.__cbFit(); window.dispatchEvent(new Event('resize'));", completionHandler: nil)
+    }
     nonisolated static func loadOffset() -> CGSize { let d = UserDefaults.standard; return CGSize(width: d.double(forKey: Key.offX), height: d.double(forKey: Key.offY)) }
     nonisolated static func loadScale() -> CGFloat { let v = UserDefaults.standard.double(forKey: Key.scale); return v > 0 ? CGFloat(v) : 1.0 }
     nonisolated static func saveWindow(offset: CGSize, scale: CGFloat) { let d = UserDefaults.standard; d.set(Double(offset.width), forKey: Key.offX); d.set(Double(offset.height), forKey: Key.offY); d.set(Double(scale), forKey: Key.scale) }
@@ -134,6 +143,10 @@ struct FloatingYouTubeView: View {
     @GestureState private var resizeTranslation: CGFloat = 0
     @State private var showSearch = false
     @State private var searchQuery = ""
+    @State private var minimized = false
+    @State private var browseMode = false
+    @State private var savedOffset: CGSize?
+    @State private var savedScale: CGFloat?
     private let baseWidth: CGFloat = 350
     private let topBarHeight: CGFloat = 32
 
@@ -143,8 +156,10 @@ struct FloatingYouTubeView: View {
                 // العرض محصور داخل الشاشة، والفيديو يملأ هذا العرض بالكامل دائماً.
                 let maxScale = max(min(geo.size.width / baseWidth, (geo.size.height - topBarHeight) / (baseWidth * 9 / 16)), 0.5)
                 let liveScale = min(max(scale + resizeTranslation, 0.5), maxScale)
-                let width = baseWidth * liveScale
-                let height = (width * 9 / 16) + topBarHeight
+                // مصغّرة: مشغّل صغير في الزاوية والفيديو يعمل. تصفح: نافذة طويلة لتصفح يوتيوب.
+                let width = minimized ? min(230, geo.size.width - 16) : (browseMode ? min(max(baseWidth * liveScale, 520), geo.size.width - 16) : baseWidth * liveScale)
+                let contentHeight = browseMode ? min(geo.size.height - topBarHeight - 16, 760) : width * 9 / 16
+                let height = contentHeight + topBarHeight
                 VStack(spacing: 0) {
                     HStack(spacing: 8) {
                         Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 10, weight: .bold)).foregroundStyle(.gray).padding(.leading, 8).contentShape(Rectangle())
@@ -160,6 +175,34 @@ struct FloatingYouTubeView: View {
                                     YouTubeSession.shared.refreshLayout()
                                 })
                         Spacer()
+                        Button {
+                            // تصفح يوتيوب: النافذة تكبر طولياً وتفتح الرئيسية، والنقر على مقطع يشغّله.
+                            minimized = false
+                            browseMode = true
+                            offset = .zero
+                            YouTubeSession.shared.browseHome()
+                            YouTubeSession.shared.refreshLayout()
+                        } label: { Image(systemName: "safari").font(.system(size: 14)).foregroundStyle(browseMode ? Color.accentColor : Color.gray) }
+                        .accessibilityLabel("تصفح يوتيوب")
+                        Button {
+                            if minimized {
+                                minimized = false
+                                if let savedScale { scale = savedScale }
+                                if let savedOffset { offset = savedOffset }
+                                YouTubeSession.shared.setBrowseMode(browseMode)
+                            } else {
+                                savedScale = scale; savedOffset = offset
+                                browseMode = false
+                                minimized = true
+                                YouTubeSession.shared.setBrowseMode(false)
+                                // إلى الزاوية السفلية: الفيديو يبقى يعمل صغيراً.
+                                let miniW = min(230, geo.size.width - 16)
+                                let miniH = miniW * 9 / 16 + topBarHeight
+                                offset = CGSize(width: max(0, (geo.size.width - miniW) / 2 - 10), height: max(0, (geo.size.height - miniH) / 2 - 10))
+                            }
+                            YouTubeSession.shared.refreshLayout()
+                        } label: { Image(systemName: minimized ? "arrow.up.left.and.arrow.down.right" : "minus.rectangle").font(.system(size: 14)).foregroundStyle(.gray) }
+                        .accessibilityLabel(minimized ? "تكبير الفيديو" : "تصغير الفيديو")
                         Button { showSearch = true } label: { Image(systemName: "magnifyingglass").font(.system(size: 14)).foregroundStyle(.gray) }
                         Capsule().fill(Color.gray.opacity(0.5)).frame(width: 40, height: 4)
                         Spacer()
@@ -177,7 +220,7 @@ struct FloatingYouTubeView: View {
                             YouTubeSession.saveWindow(offset: offset, scale: scale)
                         })
                     YouTubeContainerView(url: YouTubeLink.homeURL)
-                        .frame(width: width, height: width * 9 / 16)
+                        .frame(width: width, height: contentHeight)
                         .clipped()
                         .background(Color.black)
                 }
@@ -201,7 +244,7 @@ struct FloatingYouTubeView: View {
                             Text(searchQuery.isEmpty ? "اكتب كلمة البحث" : searchQuery).font(.system(size: 20)).foregroundStyle(searchQuery.isEmpty ? Color.gray : Color.black).lineLimit(2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .padding(.horizontal, 14).padding(.vertical, 12).background(Color.white)
-                        GlobalKeyboardView(text: $searchQuery, title: "البحث في يوتيوب") { if !searchQuery.isEmpty { YouTubeSession.shared.search(query: searchQuery) }; showSearch = false; searchQuery = "" } }.zIndex(200)
+                        GlobalKeyboardView(text: $searchQuery, title: "البحث في يوتيوب") { if !searchQuery.isEmpty { minimized = false; browseMode = true; YouTubeSession.shared.setBrowseMode(true); YouTubeSession.shared.search(query: searchQuery) }; showSearch = false; searchQuery = "" } }.zIndex(200)
                 }
             }
         }

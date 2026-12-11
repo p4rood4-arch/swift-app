@@ -539,7 +539,7 @@ final class EditorSession: ObservableObject {
             guard let pdfPage = pdfDocument.page(at: pageIndex) else { continue }
             let pdfBounds = pdfPage.bounds(for: .mediaBox)
             let logicalSize = normalizedPageSize(from: pdfBounds.size)
-            let renderScale: CGFloat = 4.0
+            let renderScale: CGFloat = 5.0
             let targetSize = CGSize(width: logicalSize.width * renderScale, height: logicalSize.height * renderScale)
             let image = renderPDFPage(pdfPage, targetSize: targetSize)
             
@@ -641,7 +641,7 @@ final class EditorSession: ObservableObject {
     }
     
     private func inkScale(for pageSize: BoardPageSize) -> CGFloat {
-        max(pageSize.width, pageSize.height) > 1000 ? 3 : 4
+        max(pageSize.width, pageSize.height) > 1000 ? 4 : 6
     }
     
     private func drawPage(_ page: BoardPageData, in context: CGContext, inkScale customScale: CGFloat? = nil, visibleRect: CGRect? = nil) {
@@ -656,6 +656,7 @@ final class EditorSession: ObservableObject {
         
         drawHighlights(page.extras.highlights, pageSize: page.pageSize, in: context)
         drawInsertedImages(page.extras.images, pageSize: page.pageSize, in: context)
+        drawShapesAndTables(page, in: context)
         drawStrokes(page.drawing, pageSize: page.pageSize, in: context, scale: customScale ?? inkScale(for: page.pageSize), visibleRect: visibleRect)
         drawTexts(page.extras.texts, lineSpacing: page.lineSpacing, pageSize: page.pageSize, in: context)
         drawPageNumber(page.extras.pageNumber, pageSize: page.pageSize, in: context)
@@ -663,6 +664,20 @@ final class EditorSession: ObservableObject {
         context.restoreGState()
     }
     
+    /// الأشكال والجداول متجهية: تُرسم بدقة 3x عند التصدير حتى لا تضعف جودتها.
+    private func drawShapesAndTables(_ page: BoardPageData, in context: CGContext) {
+        for shape in page.extras.shapes {
+            let renderer = ImageRenderer(content: BoardShapeView(shape: shape).frame(width: shape.w, height: shape.h))
+            renderer.scale = 3
+            if let image = renderer.uiImage { image.draw(in: shape.rect) }
+        }
+        for table in page.extras.tables {
+            let renderer = ImageRenderer(content: BoardTableView(table: table).frame(width: table.w, height: table.h))
+            renderer.scale = 3
+            if let image = renderer.uiImage { image.draw(in: table.rect) }
+        }
+    }
+
     private func drawStrokes(_ drawing: PKDrawing, pageSize: BoardPageSize, in context: CGContext, scale: CGFloat, visibleRect: CGRect?) {
         guard !drawing.strokes.isEmpty else { return }
         let pageRect = pageSize.rect
@@ -1098,12 +1113,47 @@ extension EditorSession {
 
     func addTable(rows: Int, columns: Int, style: Int, documentID: UUID, pageIndex: Int) {
         performPageEdit(documentID: documentID, pageIndex: pageIndex, actionName: "إضافة جدول") { page in
+            // الجدول بعرض الهوامش بالضبط: يبدأ من الهامش الأيسر وينتهي عند الأيمن.
             let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
-            let offset = CGFloat(page.extras.tables.count % 4) * 16
-            let rect = CGRect(x: writable.minX + offset, y: writable.minY + 30 + offset,
-                              width: writable.width, height: max(CGFloat(rows) * PageMetrics.fontSize * PageMetrics.lineSpacingMultiplier * 1.6, 70))
+            let height = max(CGFloat(rows) * PageMetrics.fontSize * PageMetrics.lineSpacingMultiplier * 1.6, 70)
+            var y = writable.minY
+            if let last = page.extras.tables.max(by: { $0.rect.maxY < $1.rect.maxY }) {
+                y = min(last.rect.maxY + 12, max(writable.maxY - height, writable.minY))
+            }
+            let rect = CGRect(x: writable.minX, y: y, width: writable.width, height: height)
             page.extras.tables.append(BoardTableObject(rect: rect, rows: rows, columns: columns, style: style))
         }
+    }
+
+    /// ملاءمة جدول موجود لعرض الهوامش (نفس الارتفاع والموضع العمودي).
+    func fitTableToMargins(id: UUID, documentID: UUID, pageIndex: Int) {
+        performPageEdit(documentID: documentID, pageIndex: pageIndex, actionName: "ملاءمة الجدول للهوامش") { page in
+            let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
+            if let i = page.extras.tables.firstIndex(where: { $0.id == id }) {
+                let t = page.extras.tables[i]
+                page.extras.tables[i].setRect(CGRect(x: writable.minX, y: t.y, width: writable.width, height: t.h))
+            }
+        }
+    }
+
+    /// كتابة حية داخل خلية أثناء التحرير المباشر (بدون لقطة تراجع لكل حرف).
+    func updateTableCellLive(tableID: UUID, row: Int, col: Int, text: String, documentID: UUID, pageIndex: Int) {
+        guard let di = documentIndex(documentID), documents[di].pages.indices.contains(pageIndex),
+              let ti = documents[di].pages[pageIndex].extras.tables.firstIndex(where: { $0.id == tableID }) else { return }
+        documents[di].pages[pageIndex].extras.tables[ti].normalizeCells()
+        guard documents[di].pages[pageIndex].extras.tables[ti].cells.indices.contains(row),
+              documents[di].pages[pageIndex].extras.tables[ti].cells[row].indices.contains(col) else { return }
+        documents[di].pages[pageIndex].extras.tables[ti].cells[row][col] = text
+        documents[di].modifiedAt = Date()
+        scheduleSave()
+    }
+
+    /// إنهاء تحرير خلية: لقطة تراجع واحدة لكل جلسة كتابة.
+    func finishTableCellEdit(documentID: UUID, pageIndex: Int, beforeExtras: PageExtras) {
+        guard let di = documentIndex(documentID), documents[di].pages.indices.contains(pageIndex) else { return }
+        let page = documents[di].pages[pageIndex]
+        pushUndoSnapshot(ImageEditSnapshot(documentID: documentID, pageIndex: pageIndex, before: beforeExtras, after: page.extras, beforeDrawingData: page.drawingData, afterDrawingData: page.drawingData, actionName: "تحرير خلية جدول"))
+        scheduleSave()
     }
 
     func updateTable(_ table: BoardTableObject, documentID: UUID, pageIndex: Int) {

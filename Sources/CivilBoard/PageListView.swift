@@ -136,8 +136,9 @@ struct PageListView: View {
                 if let bg = page.background.image {
                     Image(uiImage: bg).resizable().scaledToFill()
                 }
-                Image(uiImage: page.drawing.image(from: page.pageSize.rect, scale: 2))
+                Image(uiImage: page.drawing.image(from: page.pageSize.rect, scale: 3))
                     .resizable()
+                    .interpolation(.high)
                     .scaledToFit()
             }
             .frame(width: 140, height: 180)

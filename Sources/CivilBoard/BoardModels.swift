@@ -847,7 +847,7 @@ struct BoardDocument: Identifiable, Codable, Equatable {
 
 extension UIImage {
     /// JPEG بأعلى جودة (للصور الملتقطة بالكاميرا) مع تصحيح الاتجاه؛ أسرع وأصغر بكثير من PNG.
-    func boardJPEGData(quality: CGFloat = 0.95) -> Data? {
+    func boardJPEGData(quality: CGFloat = 0.98) -> Data? {
         if imageOrientation == .up { return jpegData(compressionQuality: quality) }
         let format = UIGraphicsImageRendererFormat()
         format.scale = scale
