@@ -283,6 +283,7 @@ extension MCPTools {
         let toolNames = toolDefinitions().compactMap { $0["name"] as? String }
         var lines: [String] = []
         lines.append("خريطة CivilBoard الكاملة — Muse يملك التطبيق كله:")
+        lines.append("الشاشة الحالية: \(MCPBridge.shared.currentScreen) (المكتبة أو المحرر؛ الربط شغال في الاثنين، open_document/close_document للتنقل).")
         lines.append("الحالة: ملف «\(doc.name)» (\(doc.id.uuidString))، صفحة \(index + 1)/\(doc.pages.count)، "
             + "ملفات كلها: \(session.documents.count).")
         lines.append("الورق: \(Int(page.pageSize.width))×\(Int(page.pageSize.height))pt، "

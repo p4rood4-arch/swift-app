@@ -25,6 +25,8 @@ struct ContentView: View {
             MCPBridge.shared.session = session
             MCPBridge.shared.library = library
             MCPBridge.shared.openDocumentHandler = { id in openDocument(id) }
+            MCPBridge.shared.closeDocumentHandler = { returnToLibrary() }
+            MCPBridge.shared.currentScreen = (screen == .editor) ? "editor" : "library"
             // ربط تلقائي: إن فعّل عمر خادم MCP من قبل يعمل فور فتح التطبيق بنفس الرمز الثابت.
             MCPServerManager.shared.startIfPreviouslyEnabled()
             library.syncDocuments(session.documents); restoreLastState()
@@ -36,8 +38,8 @@ struct ContentView: View {
         .onChange(of: session.activePageIndex) { _, newIndex in lastPageIndex = newIndex }
     }
     
-    private func openDocument(_ documentID: UUID) { guard session.document(documentID) != nil else { return }; session.openDocument(documentID); screen = .editor; lastScreen = "editor"; lastDocumentID = documentID.uuidString }
-    private func returnToLibrary() { library.syncDocuments(session.documents); session.save(); library.save(); screen = .library; lastScreen = "library"; lastDocumentID = "" }
+    private func openDocument(_ documentID: UUID) { guard session.document(documentID) != nil else { return }; session.openDocument(documentID); screen = .editor; lastScreen = "editor"; lastDocumentID = documentID.uuidString; MCPBridge.shared.currentScreen = "editor" }
+    private func returnToLibrary() { library.syncDocuments(session.documents); session.save(); library.save(); screen = .library; lastScreen = "library"; lastDocumentID = ""; MCPBridge.shared.currentScreen = "library" }
     private func restoreLastState() {
         guard lastScreen == "editor", let uuid = UUID(uuidString: lastDocumentID), let document = session.document(uuid) else { return }
         session.openDocument(uuid)

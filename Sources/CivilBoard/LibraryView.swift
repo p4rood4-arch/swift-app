@@ -94,6 +94,8 @@ struct LibraryView: View {
     @State private var showSearch = false
     @State private var showTemplates = false
     @State private var targetedFolderID: UUID?
+    @ObservedObject private var museWindow = ClaudeWindowState.shared
+    @State private var museDragStart: [Double]? = nil
     
     private let columns = [GridItem(.adaptive(minimum: 140, maximum: 140), spacing: 24)]
     
@@ -119,6 +121,7 @@ struct LibraryView: View {
                         .transition(.move(edge: .bottom)).zIndex(100)
                 }
             }
+            .overlay { libraryClaudeOverlay }
             .toolbar(.hidden, for: .navigationBar)
             .safeAreaInset(edge: .bottom) { if renamingItemID == nil { bottomActionBar } }
             .ignoresSafeArea(.keyboard, edges: .bottom)
@@ -175,6 +178,42 @@ struct LibraryView: View {
         }
     }
     
+    /// نافذة Muse الحرة نفسها في المكتبة: الربط شغال في أي ملف ومن المكتبة.
+    @ViewBuilder
+    private var libraryClaudeOverlay: some View {
+        if museWindow.isVisible {
+            GeometryReader { geometry in
+                let W = geometry.size.width, H = geometry.size.height
+                let disp = museWindow.clampedCurrent(width: W, height: H)
+                MuseChatPanelView(onClose: { withAnimation { museWindow.isVisible = false } },
+                    onMove: { t in
+                        if museDragStart == nil { museDragStart = [disp.x, disp.y, disp.w, disp.h] }
+                        let st = museDragStart ?? [disp.x, disp.y, disp.w, disp.h]
+                        museWindow.apply(x: st[0] + Double(t.width / max(W, 1)),
+                                         y: st[1] + Double(t.height / max(H, 1)),
+                                         w: st[2], h: st[3], width: W, height: H)
+                    }, onMoveEnded: { museDragStart = nil; museWindow.clamp(width: W, height: H) },
+                    onResize: { t, leading in
+                        if museDragStart == nil { museDragStart = [disp.x, disp.y, disp.w, disp.h] }
+                        let st = museDragStart ?? [disp.x, disp.y, disp.w, disp.h]
+                        let dw = Double(t.width / max(W, 1)) * (leading ? -1 : 1)
+                        let newW = min(max(st[2] + dw, 0.24), 1 - (leading ? 0 : st[0]))
+                        let newX = leading ? min(max(st[0] + st[2] - newW, 0), 1 - newW) : st[0]
+                        museWindow.apply(x: newX, y: st[1], w: newW,
+                                         h: st[3] + Double(t.height / max(H, 1)), width: W, height: H)
+                    }, onResizeEnded: { museDragStart = nil; museWindow.clamp(width: W, height: H) },
+                    isMinimized: museWindow.minimized,
+                    onToggleMinimize: {
+                        museWindow.screenSize = geometry.size
+                        museWindow.toggleMinimize(animated: true)
+                    })
+                .frame(width: W * CGFloat(disp.w), height: H * CGFloat(disp.h))
+                .position(x: W * CGFloat(disp.x + disp.w / 2), y: H * CGFloat(disp.y + disp.h / 2))
+                .onAppear { museWindow.screenSize = geometry.size; museWindow.validate(width: W, height: H) }
+            }
+        }
+    }
+
     private var bottomActionBar: some View {
         HStack {
             Spacer()
@@ -195,6 +234,7 @@ struct LibraryView: View {
                 Button { createNewDocument() } label: { Image(systemName: "doc.badge.plus").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40).background(Color(uiColor: .secondarySystemBackground)).clipShape(Circle()) }.foregroundStyle(.primary).disabled(showTrash).opacity(showTrash ? 0.4 : 1.0)
                 Button { createNewFolder() } label: { Image(systemName: "folder.badge.plus").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40).background(Color(uiColor: .secondarySystemBackground)).clipShape(Circle()) }.foregroundStyle(.primary).disabled(showTrash).opacity(showTrash ? 0.4 : 1.0)
                 Button { showTemplates = true } label: { Image(systemName: "rectangle.stack.badge.plus").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40).background(Color(uiColor: .secondarySystemBackground)).clipShape(Circle()) }.foregroundStyle(.primary).disabled(showTrash).opacity(showTrash ? 0.4 : 1.0)
+                Button { withAnimation { museWindow.isVisible.toggle() } } label: { Image(systemName: "sparkles").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40).background(museWindow.isVisible ? Color.accentColor.opacity(0.18) : Color(uiColor: .secondarySystemBackground)).foregroundStyle(Color.accentColor).clipShape(Circle()) }
                 Button { showSearch = true } label: { Image(systemName: "magnifyingglass").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40).background(Color(uiColor: .secondarySystemBackground)).clipShape(Circle()) }.foregroundStyle(.primary)
             }
         }.padding(.horizontal, 18).padding(.vertical, 0).background(.bar)

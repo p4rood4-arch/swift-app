@@ -39,6 +39,10 @@ final class MCPBridge {
     weak var library: LibraryStore?
     /// يفتح مستنداً في المحرر (يضبطه ContentView).
     var openDocumentHandler: ((UUID) -> Void)?
+    /// يغلق الملف الحالي ويرجع للمكتبة (يضبطه ContentView)؛ الربط يبقى شغالاً.
+    var closeDocumentHandler: (() -> Void)?
+    /// الشاشة الحالية: library أو editor (يحدّثها ContentView).
+    var currentScreen: String = "library"
     /// يبدّل أداة المحرر الحالية (يضبطه BoardEditorView) حتى يستخدم Muse كل أدوات التطبيق.
     var setToolHandler: ((BoardTool) -> Void)?
     private init() {}

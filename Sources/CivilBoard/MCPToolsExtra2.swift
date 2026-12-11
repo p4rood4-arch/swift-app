@@ -284,9 +284,23 @@ extension MCPTools {
                   session.document(uuid) != nil else {
                 throw MCPToolError(message: "document_id غير صالح؛ انظر list_documents.")
             }
-            session.openDocument(uuid)
+            // عبر معالج ContentView حتى تنتقل الشاشة من المكتبة للمحرر فعلاً.
+            if let handler = MCPBridge.shared.openDocumentHandler { handler(uuid) }
+            else { session.openDocument(uuid) }
             if let p = intArg(args, "page") { session.activePageIndex = max(p - 1, 0) }
-            return "فُتح الملف."
+            let opened = session.document(uuid)
+            return "فُتح الملف «\(opened?.name ?? "")» (\(opened?.pages.count ?? 0) صفحة). الربط باقٍ شغالاً."
+        case "close_document", "go_library":
+            session.save()
+            if let handler = MCPBridge.shared.closeDocumentHandler { handler() }
+            return "أُغلق الملف ورجعت للمكتبة. الربط باقٍ شغالاً، وأقدر أفتح أي ملف آخر."
+        case "youtube_search":
+            let query = stringArg(args, "query") ?? ""
+            guard !query.isEmpty else { throw MCPToolError(message: "query مطلوب للبحث في يوتيوب.") }
+            d.set(true, forKey: "CivilBoard.YT.Open")
+            NotificationCenter.default.post(name: .civilBoardYouTubeControl, object: nil,
+                                            userInfo: ["action": "search", "query": query])
+            return "بحثت في يوتيوب عن «\(query)» داخل نافذة يوتيوب فوق صفحتك."
         case "duplicate_page":
             let target = min(max((intArg(args, "page") ?? (index + 1)) - 1, 0), doc.pages.count - 1)
             let newIndex = session.addPage(to: doc.id, after: target, page: doc.pages[target])
@@ -341,7 +355,7 @@ extension MCPTools {
         "record_audio", "stop_audio", "move_audio_anchor", "delete_audio_anchor",
         "record_screen", "list_recordings", "list_templates", "export_image",
         "set_split", "layout_laws_questions", "youtube_control",
-        "delete_document", "duplicate_document", "open_document",
+        "delete_document", "duplicate_document", "open_document", "close_document", "go_library", "youtube_search",
         "duplicate_page", "reorder_page",
         "set_pen", "set_highlighter", "set_keyboard", "set_theme"
     ]
