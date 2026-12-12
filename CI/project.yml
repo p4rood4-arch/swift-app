@@ -1,0 +1,62 @@
+name: CivilBoardCI
+options:
+  bundleIdPrefix: com.p4rood4
+  deploymentTarget:
+    iOS: "17.0"
+
+packages:
+  CivilBoard:
+    path: ..
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+
+targets:
+  CivilBoardCI:
+    type: application
+    platform: iOS
+    sources:
+      - CivilBoardHost
+    dependencies:
+      - package: CivilBoard
+        product: CivilBoard
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.p4rood4.civilboard.ci
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        INFOPLIST_KEY_NSCameraUsageDescription: "CivilBoard uses the camera to scan pages and attach photos."
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "CivilBoard uses the microphone for voice notes and dictation."
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: "CivilBoard uses speech recognition to turn speech into text."
+        TARGETED_DEVICE_FAMILY: "1,2"
+
+  CivilBoardUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - CivilBoardUITests
+    dependencies:
+      - target: CivilBoardCI
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.p4rood4.civilboard.ci.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: CivilBoardCI
+
+schemes:
+  CivilBoardCI:
+    build:
+      targets:
+        CivilBoardCI: all
+        CivilBoardUITests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - CivilBoardUITests
