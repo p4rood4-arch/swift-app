@@ -1,0 +1,119 @@
+name: iOS build and simulator test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build and launch in iPad simulator
+    runs-on: macos-15
+    timeout-minutes: 35
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode and available simulators
+        run: |
+          xcodebuild -version
+          xcrun simctl list devices available
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate simulator host project
+        working-directory: CI
+        run: xcodegen generate --spec project.yml
+
+      - name: Select an iPad simulator
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          raw = subprocess.check_output(
+              ["xcrun", "simctl", "list", "devices", "available", "--json"],
+              text=True,
+          )
+          devices_by_runtime = json.loads(raw)["devices"]
+
+          candidates = []
+          for runtime, devices in devices_by_runtime.items():
+              if "iOS" not in runtime:
+                  continue
+              for device in devices:
+                  if not device.get("isAvailable", True):
+                      continue
+                  name = device.get("name", "")
+                  # Prefer iPad to match Omar's device, then fall back to iPhone.
+                  score = 0
+                  if "iPad" in name:
+                      score += 100
+                  if "Pro" in name:
+                      score += 10
+                  candidates.append((score, runtime, name, device["udid"]))
+
+          if not candidates:
+              print("No available iOS simulator found", file=sys.stderr)
+              sys.exit(1)
+
+          candidates.sort(reverse=True)
+          _, runtime, name, udid = candidates[0]
+          print(f"Selected simulator: {name} ({runtime}) {udid}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"SIMULATOR_UDID={udid}\n")
+              env.write(f"SIMULATOR_NAME={name}\n")
+          PY
+
+      - name: Build CivilBoard for simulator
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project CI/CivilBoardCI.xcodeproj \
+            -scheme CivilBoardCI \
+            -configuration Debug \
+            -destination "id=$SIMULATOR_UDID" \
+            -derivedDataPath DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee build.log
+
+      - name: Launch and smoke-test in simulator
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -project CI/CivilBoardCI.xcodeproj \
+            -scheme CivilBoardCI \
+            -configuration Debug \
+            -destination "id=$SIMULATOR_UDID" \
+            -derivedDataPath DerivedData \
+            -resultBundlePath TestResults.xcresult \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee test.log
+
+      - name: Upload logs and test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-ci-results-${{ github.run_number }}
+          path: |
+            build.log
+            test.log
+            TestResults.xcresult
+          if-no-files-found: ignore
+          retention-days: 14
