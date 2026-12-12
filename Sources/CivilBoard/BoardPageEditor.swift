@@ -53,6 +53,8 @@ struct BoardPageEditor: View {
     let reportMessage: (String) -> Void
     var onTextTap: ((CGRect, UUID) -> Void)? = nil
     var onDoneEditing: (() -> Void)? = nil
+    var isActivePage: Bool = true
+    var onInteraction: (() -> Void)? = nil
     
     @AppStorage("CivilBoard.PageZoom") private var pageZoom: Double = 1
     @State private var selectedImageIDs: Set<UUID> = []
@@ -68,6 +70,9 @@ struct BoardPageEditor: View {
     @State private var showMarginGuides = false
     @State private var showPhotoPicker = false
     @State private var selectionMoveOffset: CGSize = .zero
+    @State private var selectionMoveBeforeExtras: PageExtras?
+    @State private var selectionMoveBeforeDrawingData: Data?
+    @State private var lastSelectionMoveTranslation: CGSize = .zero
     @State private var anchorDragOffsets: [UUID: CGSize] = [:]
     @StateObject private var audioAnchors = AudioAnchorRecorder.shared
     @State private var pendingImagePoint: CGPoint?
@@ -261,7 +266,7 @@ struct BoardPageEditor: View {
         }
         .background(Color.white)
         .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-        .scrollDisabled(tool == .select || displayedHeight + verticalPagePadding * 2 <= availableSize.height)
+        .scrollDisabled(true) // التمرير العمودي بين الصفحات يديره المحرر الخارجي
     }
     
     @ViewBuilder
@@ -319,6 +324,7 @@ struct BoardPageEditor: View {
     }
     
     private func handleTap(location: CGPoint, page: BoardPageData) {
+        onInteraction?()
         // أداة التحديد تمنع الكتابة: الكتابة بالكيبورد تتطلب إيقاف الأداة بالنقر عليها.
         if tool == .select { committedSelectionRect = nil; selectedImageIDs.removeAll(); return }
         guard tool == .none || tool == .mouse else { return }
@@ -366,9 +372,9 @@ struct BoardPageEditor: View {
             textsLayer(page: page)
             imagesLayer(page: page)
             selectionLayer(page: page)
-            shapesLayer(page: page)
-            tablesLayer(page: page)
-            anchorsLayer(page: page)
+            shapesLayer(page: page).allowsHitTesting(tool != .select)
+            tablesLayer(page: page).allowsHitTesting(tool != .select)
+            anchorsLayer(page: page).allowsHitTesting(tool != .select)
             guidesAndOverlaysLayer(page: page)
         }
         .frame(width: page.pageSize.width, height: page.pageSize.height)
@@ -388,8 +394,23 @@ struct BoardPageEditor: View {
                 eraseHighlighterWithEraser: eraseHighlighterWithEraser, fingerDrawing: fingerDrawing,
                 shapeRecognitionEnabled: shapeRecognitionEnabled, handwritingEnabled: handwritingEnabled,
                 recognitionLanguage: recognitionLanguage,
-                onDrawingDataChange: { data in session.replaceDrawingData(documentID: documentID, pageIndex: pageIndex, drawingData: data) },
-                onExtrasChange: { extras in session.replaceExtras(documentID: documentID, pageIndex: pageIndex, extras: extras) },
+                onDrawingDataChange: { data, recordUndo in
+                    onInteraction?()
+                    session.replaceDrawingData(documentID: documentID, pageIndex: pageIndex,
+                                               drawingData: data, recordUndo: recordUndo)
+                },
+                onExtrasChange: { extras, recordUndo in
+                    onInteraction?()
+                    session.replaceExtras(documentID: documentID, pageIndex: pageIndex,
+                                          extras: extras, recordUndo: recordUndo)
+                },
+                onPageUndoSnapshot: { beforeExtras, beforeDrawingData, afterDrawingData in
+                    session.recordPageEditSnapshot(documentID: documentID, pageIndex: pageIndex,
+                                                   beforeExtras: beforeExtras,
+                                                   beforeDrawingData: beforeDrawingData,
+                                                   afterDrawingData: afterDrawingData,
+                                                   actionName: "ممحاة")
+                },
                 onRecognitionMessage: { reportMessage($0) },
                 onRecognizedText: { text, point in insertRecognizedText(text, at: point, page: page) },
                 inkWhileTyping: activeTextId != nil,
@@ -450,21 +471,31 @@ struct BoardPageEditor: View {
             }
             
             if let rect = committedSelectionRect, tool == .select, liveSelectionRect == nil {
-                // سحب داخل التحديد ينقل كل محتوياته (نص/خط يد/صور/هايلايتر/مراسي) معاً.
+                // سحب داخل التحديد ينقل نص خط اليد المكتوب بالقلم فقط،
+                // ويتحرك الحبر نفسه مباشرة مع الإصبع لا عند الإفلات فقط.
                 Rectangle().fill(Color.accentColor.opacity(0.10))
                     .overlay(Rectangle().stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])))
                     .frame(width: rect.width, height: rect.height)
                     .position(x: rect.midX + selectionMoveOffset.width, y: rect.midY + selectionMoveOffset.height)
                     .contentShape(Rectangle())
                     .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .named(BoardPageSpace.name))
-                        .onChanged { value in selectionMoveOffset = value.translation }
+                        .onChanged { value in
+                            moveSelectedHandwriting(to: value.translation, fallbackRect: rect)
+                        }
                         .onEnded { value in
-                            let delta = value.translation
-                            selectionMoveOffset = .zero
-                            if abs(delta.width) > 2 || abs(delta.height) > 2 {
-                                session.moveSelection(rect: rect, by: delta, documentID: documentID, pageIndex: pageIndex)
-                                committedSelectionRect = rect.offsetBy(dx: delta.width, dy: delta.height)
+                            moveSelectedHandwriting(to: value.translation, fallbackRect: rect)
+                            if let beforeExtras = selectionMoveBeforeExtras,
+                               let beforeDrawingData = selectionMoveBeforeDrawingData {
+                                session.recordPageEditSnapshot(documentID: documentID,
+                                                               pageIndex: pageIndex,
+                                                               beforeExtras: beforeExtras,
+                                                               beforeDrawingData: beforeDrawingData,
+                                                               actionName: "نقل خط اليد")
                             }
+                            selectionMoveBeforeExtras = nil
+                            selectionMoveBeforeDrawingData = nil
+                            lastSelectionMoveTranslation = .zero
+                            selectionMoveOffset = .zero
                         })
                     .zIndex(900)
                 regionActionBar(rect: rect, page: page).position(x: min(max(rect.midX, 220), page.pageSize.width - 220), y: rect.minY > 60 ? rect.minY - 30 : min(rect.maxY + 30, page.pageSize.height - 24)).zIndex(1001)
@@ -663,7 +694,7 @@ struct BoardPageEditor: View {
                 multiSelectionActionBar(page: page).position(x: page.pageSize.width / 2, y: page.pageSize.height - 30).zIndex(1000)
             }
             
-            if tool == .mouse { MousePointerOverlay(controller: pointerController, mousePointerSize: mousePointerSize) }
+            if tool == .mouse, isActivePage { MousePointerOverlay(controller: pointerController, mousePointerSize: mousePointerSize) }
             // مؤشر Muse: يشير بالماوس إلى النص أثناء الشرح (عبر MCP/الترحيل)
             ClaudePointerOverlay(documentID: documentID, pageIndex: pageIndex, pageSize: page.pageSize)
                 .zIndex(1100)
@@ -682,12 +713,34 @@ struct BoardPageEditor: View {
         return nil
     }
     
-    /// الصور قابلة للنقر (اقتصاص / حذف / تحريك) مع التحديد ومع وضع الكتابة، وتتوقف أثناء القلم والهايلايتر كي لا تعترض الرسم.
-    private var imagesInteractive: Bool { tool == .select || tool == .none }
+    /// الصور قابلة للنقر في وضع الكتابة فقط. أداة التحديد مخصصة
+    /// لنص خط اليد بالقلم، فلا تعترض الصور سحب التحديد.
+    private var imagesInteractive: Bool { tool == .none }
     
+    private func moveSelectedHandwriting(to translation: CGSize, fallbackRect: CGRect) {
+        if selectionMoveBeforeExtras == nil,
+           let document = session.document(documentID),
+           document.pages.indices.contains(pageIndex) {
+            selectionMoveBeforeExtras = document.pages[pageIndex].extras
+            selectionMoveBeforeDrawingData = document.pages[pageIndex].drawingData
+            lastSelectionMoveTranslation = .zero
+        }
+        let incremental = CGSize(width: translation.width - lastSelectionMoveTranslation.width,
+                                 height: translation.height - lastSelectionMoveTranslation.height)
+        guard hypot(incremental.width, incremental.height) >= 1 else { return }
+        let currentRect = committedSelectionRect ?? fallbackRect
+        session.moveSelection(rect: currentRect, by: incremental,
+                              documentID: documentID, pageIndex: pageIndex,
+                              recordUndo: false)
+        committedSelectionRect = currentRect.offsetBy(dx: incremental.width,
+                                                      dy: incremental.height)
+        lastSelectionMoveTranslation = translation
+    }
+
     /// تحديد منطقة بالسحب بالإصبع أو بقلم Apple Pencil.
     private func handleSelectionDrag(start: CGPoint, current: CGPoint, ended: Bool, page: BoardPageData) {
         guard tool == .select else { return }
+        onInteraction?()
         selectionRectStart = start
         selectionRectCurrent = current
         guard ended else { committedSelectionRect = nil; selectedImageIDs.removeAll(); return }
@@ -718,7 +771,7 @@ struct BoardPageEditor: View {
     
     private func regionActionBar(rect: CGRect, page: BoardPageData) -> some View {
         let summary = session.selectionSummary(rect: rect, documentID: documentID, pageIndex: pageIndex)
-        let total = summary.texts + summary.strokes + summary.images + summary.highlights + summary.anchors
+        let total = summary.strokes
         return HStack(spacing: 4) {
             if total > 0 {
                 Text("\(total)").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.horizontal, 4)
@@ -741,9 +794,6 @@ struct BoardPageEditor: View {
                 }
                 Divider().frame(height: 22)
             }
-            regionButton(systemName: "camera.viewfinder", title: "صورة") { captureRegion(rect, action: .share) }
-            regionButton(systemName: "plus.square.on.square", title: "إدراج") { captureRegion(rect, action: .insert) }
-            Divider().frame(height: 22)
             regionButton(systemName: "xmark", title: "إلغاء") { committedSelectionRect = nil; selectedImageIDs.removeAll() }
         }.padding(.horizontal, 8).padding(.vertical, 4).background(RoundedRectangle(cornerRadius: 12).fill(Color(uiColor: .systemBackground)).shadow(color: .black.opacity(0.18), radius: 8, y: 3))
     }
@@ -808,7 +858,7 @@ struct BoardPageEditor: View {
     }
     
     private func normalizePageIndex() { guard let document = session.document(documentID), !document.pages.isEmpty else { return }; let normalized = min(max(pageIndex, 0), document.pages.count - 1); if pageIndex != normalized { pageIndex = normalized } }
-    private func handleDeleteSelectionRequest() { guard deleteSelectionRequest != lastDeleteSelectionRequest else { return }; lastDeleteSelectionRequest = deleteSelectionRequest; guard tool == .select else { return }; if let rect = committedSelectionRect { session.deleteSelection(rect: rect, documentID: documentID, pageIndex: pageIndex); committedSelectionRect = nil }; for id in selectedImageIDs { session.deleteImage(id, documentID: documentID, pageIndex: pageIndex) }; selectedImageIDs.removeAll() }
+    private func handleDeleteSelectionRequest() { guard deleteSelectionRequest != lastDeleteSelectionRequest else { return }; lastDeleteSelectionRequest = deleteSelectionRequest; guard tool == .select else { return }; if let rect = committedSelectionRect { session.deleteSelection(rect: rect, documentID: documentID, pageIndex: pageIndex); committedSelectionRect = nil }; selectedImageIDs.removeAll() }
 }
 
 struct CapturedImage: Identifiable { let id = UUID(); let image: UIImage; let url: URL }

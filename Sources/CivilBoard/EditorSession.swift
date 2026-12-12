@@ -26,7 +26,7 @@ final class EditorSession: ObservableObject {
         var images: [BoardImage] = []
         var strokes: [PKStroke] = []
         var audioAnchors: [AudioAnchor] = []
-        var isEmpty: Bool { texts.isEmpty && highlights.isEmpty && images.isEmpty && strokes.isEmpty && audioAnchors.isEmpty }
+        var isEmpty: Bool { strokes.isEmpty }
     }
     
     @Published var documents: [BoardDocument] = []
@@ -45,7 +45,7 @@ final class EditorSession: ObservableObject {
     private let exportFolderName = "CivilBoardExports"
     private let lastToolDefaultsPrefix = "CivilBoard.LastTool."
     
-    private let maximumUndoDepth = 50
+    private let maximumUndoDepth = 100
     
     private var imageUndoStack: [ImageEditSnapshot] = []
     private var imageRedoStack: [ImageEditSnapshot] = []
@@ -160,7 +160,8 @@ final class EditorSession: ObservableObject {
     }
     
     private func pushUndoSnapshot(_ snapshot: ImageEditSnapshot) {
-        guard snapshot.before != snapshot.after else { return }
+        guard snapshot.before != snapshot.after ||
+              snapshot.beforeDrawingData != snapshot.afterDrawingData else { return }
         imageUndoStack.append(snapshot)
         if imageUndoStack.count > maximumUndoDepth { imageUndoStack.removeFirst(imageUndoStack.count - maximumUndoDepth) }
         imageRedoStack.removeAll()
@@ -244,6 +245,24 @@ final class EditorSession: ObservableObject {
         scheduleSave()
     }
     
+    /// يسجل لقطة تراجع واحدة بعد حركة حية كاملة (مثل سحب تحديد خط اليد).
+    func recordPageEditSnapshot(documentID: UUID, pageIndex: Int,
+                                beforeExtras: PageExtras, beforeDrawingData: Data,
+                                afterDrawingData: Data? = nil,
+                                actionName: String) {
+        guard let di = documentIndex(documentID),
+              documents[di].pages.indices.contains(pageIndex) else { return }
+        pushUndoSnapshot(ImageEditSnapshot(documentID: documentID,
+                                           pageIndex: pageIndex,
+                                           before: beforeExtras,
+                                           after: documents[di].pages[pageIndex].extras,
+                                           beforeDrawingData: beforeDrawingData,
+                                           afterDrawingData: afterDrawingData ?? documents[di].pages[pageIndex].drawingData,
+                                           actionName: actionName))
+        documents[di].modifiedAt = Date()
+        scheduleSave()
+    }
+
     func document(_ id: UUID) -> BoardDocument? { documents.first { $0.id == id } }
     private func documentIndex(_ id: UUID) -> Int? { documents.firstIndex { $0.id == id } }
     
@@ -327,6 +346,23 @@ final class EditorSession: ObservableObject {
         return insertIndex
     }
     
+    /// يضيف صورة الكاميرا صفحة مستقلة بعد الصفحة الحالية مباشرة،
+    /// مع الحفاظ على نسبة أبعاد الصورة حتى لا تتمدد أو تتشوه.
+    @discardableResult
+    func addCapturedPhotoAsPage(_ image: UIImage, documentID: UUID, after index: Int) -> Int? {
+        guard let di = documentIndex(documentID),
+              documents[di].pages.indices.contains(index),
+              let data = image.boardJPEGData() else { return nil }
+        let current = documents[di].pages[index]
+        var page = BoardPageData(pageSize: normalizedPageSize(from: image.size),
+                                 background: .importedImage(data: data, sourceName: "صورة كاميرا"),
+                                 showsWritingGuides: false,
+                                 margins: current.margins,
+                                 lineSpacing: current.lineSpacing)
+        page.template = nil
+        return addPage(to: documentID, after: index, page: page)
+    }
+
     @discardableResult
     func deletePage(documentID: UUID, index: Int) -> Int {
         guard let documentIndex = documentIndex(documentID), documents[documentIndex].pages.count > 1, documents[documentIndex].pages.indices.contains(index) else { return 0 }
@@ -353,17 +389,83 @@ final class EditorSession: ObservableObject {
         if committing { scheduleSave() }
     }
     
-    func replaceDrawingData(documentID: UUID, pageIndex: Int, drawingData: Data, committing: Bool = true) {
-        guard let documentIndex = documentIndex(documentID), documents[documentIndex].pages.indices.contains(pageIndex) else { return }
+    func replaceDrawingData(documentID: UUID, pageIndex: Int, drawingData: Data,
+                            committing: Bool = true, recordUndo: Bool = true) {
+        guard let documentIndex = documentIndex(documentID),
+              documents[documentIndex].pages.indices.contains(pageIndex) else { return }
+        let beforeData = documents[documentIndex].pages[pageIndex].drawingData
+        guard beforeData != drawingData else { return }
+        let extras = documents[documentIndex].pages[pageIndex].extras
+
+        if recordUndo {
+            let beforeDrawing = (try? PKDrawing(data: beforeData)) ?? PKDrawing()
+            let afterDrawing = (try? PKDrawing(data: drawingData)) ?? PKDrawing()
+            let addedCount = afterDrawing.strokes.count - beforeDrawing.strokes.count
+            let isStrokeAddition = addedCount > 0 &&
+                zip(beforeDrawing.strokes, afterDrawing.strokes).allSatisfy {
+                    Self.isSameStroke($0, $1)
+                }
+
+            if isStrokeAddition {
+                // كل ضربة قلم خطوة مستقلة: النقطة وحدها، ثم الحرف،
+                // حتى لو وصلت عدة ضربات في تحديث واحد.
+                var previousData = beforeData
+                for count in (beforeDrawing.strokes.count + 1)...afterDrawing.strokes.count {
+                    let intermediateData = count == afterDrawing.strokes.count
+                        ? drawingData
+                        : PKDrawing(strokes: Array(afterDrawing.strokes.prefix(count))).dataRepresentation()
+                    pushUndoSnapshot(ImageEditSnapshot(documentID: documentID,
+                                                       pageIndex: pageIndex,
+                                                       before: extras,
+                                                       after: extras,
+                                                       beforeDrawingData: previousData,
+                                                       afterDrawingData: intermediateData,
+                                                       actionName: "ضربة قلم"))
+                    previousData = intermediateData
+                }
+            } else {
+                pushUndoSnapshot(ImageEditSnapshot(documentID: documentID,
+                                                   pageIndex: pageIndex,
+                                                   before: extras,
+                                                   after: extras,
+                                                   beforeDrawingData: beforeData,
+                                                   afterDrawingData: drawingData,
+                                                   actionName: "تعديل خط اليد"))
+            }
+        }
+
         documents[documentIndex].pages[pageIndex].drawingData = drawingData
         documents[documentIndex].modifiedAt = Date()
         if committing { scheduleSave() }
     }
+
+    private static func isSameStroke(_ lhs: PKStroke, _ rhs: PKStroke) -> Bool {
+        lhs.path.count == rhs.path.count &&
+        lhs.path.creationDate == rhs.path.creationDate &&
+        abs(lhs.renderBounds.minX - rhs.renderBounds.minX) < 0.01 &&
+        abs(lhs.renderBounds.minY - rhs.renderBounds.minY) < 0.01 &&
+        abs(lhs.renderBounds.width - rhs.renderBounds.width) < 0.01 &&
+        abs(lhs.renderBounds.height - rhs.renderBounds.height) < 0.01
+    }
     
-    func replaceExtras(documentID: UUID, pageIndex: Int, extras: PageExtras) {
+    func replaceExtras(documentID: UUID, pageIndex: Int, extras: PageExtras,
+                       recordUndo: Bool = true) {
         guard let documentIndex = documentIndex(documentID), documents[documentIndex].pages.indices.contains(pageIndex) else { return }
-        documents[documentIndex].pages[pageIndex].extras = extras
-        documents[documentIndex].pages[pageIndex].extras.pageNumber = pageIndex + 1
+        var updatedExtras = extras
+        updatedExtras.pageNumber = pageIndex + 1
+        let beforeExtras = documents[documentIndex].pages[pageIndex].extras
+        guard beforeExtras != updatedExtras else { return }
+        if recordUndo {
+            let drawingData = documents[documentIndex].pages[pageIndex].drawingData
+            pushUndoSnapshot(ImageEditSnapshot(documentID: documentID,
+                                               pageIndex: pageIndex,
+                                               before: beforeExtras,
+                                               after: updatedExtras,
+                                               beforeDrawingData: drawingData,
+                                               afterDrawingData: drawingData,
+                                               actionName: "تعديل الصفحة"))
+        }
+        documents[documentIndex].pages[pageIndex].extras = updatedExtras
         documents[documentIndex].modifiedAt = Date()
         scheduleSave()
     }
@@ -945,12 +1047,25 @@ extension EditorSession {
         }
     }
 
-    /// نقل كل ما داخل التحديد (نص/خط يد/صور/هايلايتر/مراسي) معاً بنفس الإزاحة.
-    func moveSelection(rect: CGRect, by delta: CGSize, documentID: UUID, pageIndex: Int) {
+    /// ينقل نصوص خط اليد المكتوبة بالقلم فقط داخل التحديد.
+    func moveSelection(rect: CGRect, by delta: CGSize, documentID: UUID, pageIndex: Int,
+                       recordUndo: Bool = true) {
         guard delta.width != 0 || delta.height != 0 else { return }
-        performPageEdit(documentID: documentID, pageIndex: pageIndex, actionName: "نقل التحديد") { page in
+        if recordUndo {
+            performPageEdit(documentID: documentID, pageIndex: pageIndex, actionName: "نقل خط اليد") { page in
+                let contents = Self.extractContents(from: &page, rect: rect, removing: true).contents
+                Self.insert(contents, into: &page, offset: delta)
+            }
+        } else {
+            guard let di = documentIndex(documentID),
+                  documents[di].pages.indices.contains(pageIndex) else { return }
+            var page = documents[di].pages[pageIndex]
             let contents = Self.extractContents(from: &page, rect: rect, removing: true).contents
+            guard !contents.strokes.isEmpty else { return }
             Self.insert(contents, into: &page, offset: delta)
+            documents[di].pages[pageIndex] = page
+            documents[di].modifiedAt = Date()
+            scheduleSave()
         }
     }
 
@@ -964,38 +1079,18 @@ extension EditorSession {
     }
 
     private static func insert(_ contents: SelectionClipboard, into page: inout BoardPageData, offset: CGSize) {
-        for var text in contents.texts {
-            text.id = UUID()
-            text.setRect(text.rect.offsetBy(dx: offset.width, dy: offset.height))
-            page.extras.texts.append(text)
+        // التحديد مخصص لخط اليد بالقلم فقط؛ لا تُدرج نصوص مطبوعة أو صور أو هايلايتر.
+        guard !contents.strokes.isEmpty else { return }
+        var drawing = page.drawing
+        for var stroke in contents.strokes {
+            stroke.transform = stroke.transform.concatenating(
+                CGAffineTransform(translationX: offset.width, y: offset.height))
+            drawing.strokes.append(stroke)
         }
-        for var highlight in contents.highlights {
-            highlight.id = UUID()
-            highlight.setRect(highlight.rect.offsetBy(dx: offset.width, dy: offset.height))
-            page.extras.highlights.append(highlight)
-        }
-        for var image in contents.images {
-            image.id = UUID()
-            image.setRect(image.rect.offsetBy(dx: offset.width, dy: offset.height))
-            page.extras.images.append(image)
-        }
-        for var anchor in contents.audioAnchors {
-            anchor.id = UUID()
-            anchor.x += offset.width
-            anchor.y += offset.height
-            page.extras.audioAnchors.append(anchor)
-        }
-        if !contents.strokes.isEmpty {
-            var drawing = page.drawing
-            for var stroke in contents.strokes {
-                stroke.transform = stroke.transform.concatenating(CGAffineTransform(translationX: offset.width, y: offset.height))
-                drawing.strokes.append(stroke)
-            }
-            page.drawing = drawing
-        }
+        page.drawing = drawing
     }
 
-    /// يستخرج محتويات المستطيل من كل الأنواع؛ ومع removing يحذفها من الصفحة.
+    /// يستخرج ضربات القلم فقط من مستطيل التحديد؛ ومع removing يحذفها من الصفحة.
     private static func extractContents(from page: BoardPageData, rect: CGRect, removing: Bool) -> (contents: SelectionClipboard, page: BoardPageData) {
         var copy = page
         let result = extractContents(from: &copy, rect: rect, removing: removing)
@@ -1004,40 +1099,25 @@ extension EditorSession {
 
     private static func extractContents(from page: inout BoardPageData, rect: CGRect, removing: Bool) -> (contents: SelectionClipboard, page: BoardPageData) {
         var contents = SelectionClipboard()
-        let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
-
-        // النصوص: صناديق مستقلة كاملة، ونص الصفحة الرئيسي بأسطره الواقعة داخل التحديد.
-        var keptTexts: [BoardText] = []
-        for var text in page.extras.texts {
-            if text.id == page.id {
-                if let extracted = extractBodyLines(from: &text, rect: rect, writable: writable, lineSpacing: page.lineSpacing, removing: removing) {
-                    contents.texts.append(extracted)
-                }
-                keptTexts.append(text)
-            } else if text.rect.intersects(rect) {
-                contents.texts.append(text)
-                if !removing { keptTexts.append(text) }
-            } else {
-                keptTexts.append(text)
-            }
-        }
-        if removing { page.extras.texts = keptTexts }
-
-        contents.highlights = page.extras.highlights.filter { $0.rect.intersects(rect) }
-        if removing { page.extras.highlights.removeAll { $0.rect.intersects(rect) } }
-
-        contents.images = page.extras.images.filter { $0.rect.intersects(rect) }
-        if removing { page.extras.images.removeAll { $0.rect.intersects(rect) } }
-
-        contents.audioAnchors = page.extras.audioAnchors.filter { rect.contains($0.point) }
-        if removing { page.extras.audioAnchors.removeAll { rect.contains($0.point) } }
-
         let drawing = page.drawing
-        contents.strokes = drawing.strokes.filter { $0.renderBounds.intersects(rect) }
+        contents.strokes = drawing.strokes.filter { Self.isStroke($0, selectedBy: rect) }
         if removing, !contents.strokes.isEmpty {
-            page.drawing = PKDrawing(strokes: drawing.strokes.filter { !$0.renderBounds.intersects(rect) })
+            page.drawing = PKDrawing(strokes: drawing.strokes.filter {
+                !Self.isStroke($0, selectedBy: rect)
+            })
         }
         return (contents, page)
+    }
+
+    private static func isStroke(_ stroke: PKStroke, selectedBy rect: CGRect) -> Bool {
+        let bounds = stroke.renderBounds
+        guard bounds.intersects(rect) else { return false }
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        if rect.contains(center) { return true }
+        let intersection = bounds.intersection(rect)
+        guard !intersection.isNull else { return false }
+        let boundsArea = max(bounds.width * bounds.height, 0.01)
+        return intersection.width * intersection.height >= boundsArea * 0.5
     }
 
     private static func extractBodyLines(from body: inout BoardText, rect: CGRect, writable: CGRect, lineSpacing: CGFloat, removing: Bool) -> BoardText? {

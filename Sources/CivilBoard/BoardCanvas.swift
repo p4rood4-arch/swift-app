@@ -842,7 +842,9 @@ final class BoardCanvasHostView: UIView {
     }
     
     func applyMargins(_ margins: PageMargins) {
-        let rect = PageMetrics.writableRect(for: currentPageSize, margins: margins)
+        // الكتابة بالقلم مسموحة خارج الهامش أيضاً؛ الهامش دليل بصري فقط،
+        // ولا يقص الحبر إلا عند حدود الورقة نفسها.
+        let rect = currentPageSize.rect
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         marginMaskLayer.path = UIBezierPath(rect: rect).cgPath
@@ -921,8 +923,9 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
     let handwritingEnabled: Bool
     let recognitionLanguage: String
     
-    let onDrawingDataChange: (Data) -> Void
-    let onExtrasChange: (PageExtras) -> Void
+    let onDrawingDataChange: (Data, Bool) -> Void
+    let onExtrasChange: (PageExtras, Bool) -> Void
+    var onPageUndoSnapshot: ((PageExtras, Data, Data) -> Void)? = nil
     let onRecognitionMessage: (String) -> Void
     /// نص مُتعرَّف عليه من خط اليد + موضعه في الصفحة ليُدرج ضمن نص الصفحة.
     var onRecognizedText: ((String, CGPoint) -> Void)? = nil
@@ -951,6 +954,12 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
     
     func updateUIView(_ host: BoardCanvasHostView, context: Context) {
         let coordinator = context.coordinator
+        if !coordinator.isInteracting,
+           (drawingData != coordinator.lastSyncedData || extras != coordinator.parent.extras) {
+            // التراجع الموحد في EditorSession هو المرجع؛ لا نترك إجراءات
+            // PencilKit قديمة تعيد خطوة سبق التراجع عنها.
+            host.canvasView.undoManager?.removeAllActions()
+        }
         coordinator.parent = self
         host.applyPageSize(pageSize)
         configure(host, coordinator: coordinator)
@@ -982,7 +991,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         host.backgroundView.extras = backgroundExtras
         host.backgroundView.pageNumber = extras.pageNumber
         
-        host.canvasView.clipRect = PageMetrics.writableRect(for: pageSize, margins: margins)
+        host.canvasView.clipRect = pageSize.rect
         host.applyMargins(margins)
         
         let policy: PKCanvasViewDrawingPolicy = fingerDrawing ? .anyInput : .pencilOnly
@@ -1001,7 +1010,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             if host.canvasView.isUserInteractionEnabled { host.canvasView.isUserInteractionEnabled = false }
         }
         if effectiveTool != .pen { host.shapeHandles.hide() }
-        host.setHiddenTextInteractive(effectiveTool == .select)
+        host.setHiddenTextInteractive(false)
         
         coordinator.syncGestures(host: host, tool: effectiveTool, fingerDrawing: fingerDrawing)
         coordinator.lastTool = effectiveTool
@@ -1016,6 +1025,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         var lastSyncedData = Data()
         var appliedInkKey: String?
         var isApplyingChange = false
+        var isUsingTool = false
         var pendingWork: DispatchWorkItem?
         
         private let eraserPress = UILongPressGestureRecognizer()
@@ -1052,10 +1062,10 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             super.init()
         }
         
-        func emit(_ drawing: PKDrawing) {
+        func emit(_ drawing: PKDrawing, recordUndo: Bool = true) {
             let data = drawing.dataRepresentation()
             lastSyncedData = data
-            parent.onDrawingDataChange(data)
+            parent.onDrawingDataChange(data, recordUndo)
         }
         
         func install(on host: BoardCanvasHostView) {
@@ -1112,7 +1122,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             // الضغط المطوّل لإدراج صورة أُلغي: الإدراج صار من زر الكاميرا (ضغطة مطوّلة).
             selectPress.isEnabled = false
             selectionPan.isEnabled = (tool == .select)
-            shapeTap.isEnabled = (tool == .select) || (tool == .pen && !fingerDrawing)
+            shapeTap.isEnabled = (tool == .pen && !fingerDrawing)
             highlighterGesture.isEnabled = (tool == .highlighter)
             
             var types: [NSNumber] = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
@@ -1128,9 +1138,8 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             if gestureRecognizer === selectionPan || gestureRecognizer === shapeTap {
-                guard let host else { return true }
-                // سحب يبدأ على سطر نص مخفي = تحديد نص، لا تحديد عناصر.
-                return !host.hiddenTextLayer.containsLine(at: gestureRecognizer.location(in: host))
+                // التحديد لخط اليد بالقلم فقط، ويبدأ حتى فوق النص المطبوع.
+                return true
             }
             guard gestureRecognizer === eraserPress, let host else { return true }
             let point = eraserPress.location(in: host)
@@ -1150,7 +1159,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             lastProcessedStrokeCount = drawing.strokes.count
             isApplyingChange = false
             host.shapeHandles.hide()
-            emit(drawing)
+            emit(drawing, recordUndo: false)
             host.canvasView.undoManager?.registerUndo(withTarget: self) { target in target.restoreDrawing(current) }
         }
         
@@ -1161,7 +1170,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         
         private func restoreExtras(_ extras: PageExtras) {
             let current = parent.extras
-            parent.onExtrasChange(extras)
+            parent.onExtrasChange(extras, false)
             host?.canvasView.undoManager?.registerUndo(withTarget: self) { target in target.restoreExtras(current) }
         }
         
@@ -1224,10 +1233,20 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 host.hideEraser()
                 eraserLast = nil
                 let finished = host.canvasView.drawing
-                if let before = eraserBefore, before.dataRepresentation() != finished.dataRepresentation() {
+                let finishedData = finished.dataRepresentation()
+                if let before = eraserBefore, before.dataRepresentation() != finishedData {
                     registerDrawingUndo(before: before)
                     lastProcessedStrokeCount = finished.strokes.count
-                    emit(finished)
+                    if eraserExtrasChanged, let beforeExtras = eraserExtrasBefore {
+                        parent.onPageUndoSnapshot?(beforeExtras,
+                                                   before.dataRepresentation(),
+                                                   finishedData)
+                        emit(finished, recordUndo: false)
+                    } else {
+                        emit(finished)
+                    }
+                } else if eraserExtrasChanged, let beforeExtras = eraserExtrasBefore {
+                    parent.onPageUndoSnapshot?(beforeExtras, finishedData, finishedData)
                 }
                 if eraserExtrasChanged, let before = eraserExtrasBefore {
                     registerExtrasUndo(before: before)
@@ -1315,7 +1334,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 if changedHighlights {
                     eraserExtrasChanged = true
                     extras.highlights = newHighlights
-                    parent.onExtrasChange(extras)
+                    parent.onExtrasChange(extras, false)
                 }
             }
         }
@@ -1357,7 +1376,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 }
                 
                 registerExtrasUndo(before: before)
-                parent.onExtrasChange(newExtras)
+                parent.onExtrasChange(newExtras, true)
                 
             case .cancelled, .failed:
                 isHighlighting = false
@@ -1531,11 +1550,11 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             host.shapeHandles.show(rect: CGRect(x: min(corners[0].x, corners[1].x), y: min(corners[0].y, corners[1].y), width: abs(corners[1].x - corners[0].x), height: abs(corners[1].y - corners[0].y)))
         }
         
-        /// تحريك الشكل المحدد كاملاً داخل حدود الكتابة (الهوامش).
+        /// تحريك الشكل المحدد داخل حدود الورقة؛ يجوز تجاوز الهامش.
         private func shapeMoved(by delta: CGSize) {
             guard let host, let index = shapeIndex, let original = shapeOriginalStroke else { return }
             let o = shapeOriginalBounds
-            let area = PageMetrics.writableRect(for: parent.pageSize, margins: parent.margins)
+            let area = parent.pageSize.rect
             let dx = min(max(delta.width, area.minX - o.minX), area.maxX - o.maxX)
             let dy = min(max(delta.height, area.minY - o.minY), area.maxY - o.maxY)
             // نبني نقاطاً منقولة فعلياً (لا transform فقط) ونفرض إعادة الرسم،
@@ -1596,17 +1615,29 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         }
         
         func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
+            isUsingTool = true
             drawingAtToolBegin = canvasView.drawing
             host?.shapeHandles.hide()
             shapeIndex = nil
         }
         
         func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
+            isUsingTool = false
             drawingAtToolBegin = nil
+            // عند رفع القلم تُحفظ الضربة فوراً كخطوة تراجع مستقلة:
+            // نقطة، ثم حرف، ثم حرف، لا كل الكتابة دفعة واحدة.
+            if canvasView.drawing.strokes.count > lastProcessedStrokeCount {
+                pendingWork?.cancel()
+                finishLatestStroke()
+            }
         }
         
         func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
             guard !isApplyingChange, !isErasing else { return }
+            // لا ننهي ضربة عادية قبل رفع القلم حتى لا تُحفظ ناقصة.
+            if isUsingTool, !(parent.shapeRecognitionEnabled && !parent.handwritingEnabled) {
+                return
+            }
             let currentCount = canvasView.drawing.strokes.count
             
             guard currentCount > lastProcessedStrokeCount else {
@@ -1632,7 +1663,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             let work = DispatchWorkItem {
                 [weak self] in
                 guard let self, let host = self.host, !self.isApplyingChange, !self.isErasing else { return }
-                self.emit(host.canvasView.drawing)
+                self.emit(host.canvasView.drawing, recordUndo: false)
             }
             saveOnlyWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + saveOnlyDelay, execute: work)
@@ -1640,14 +1671,17 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         
         private func finishLatestStroke() {
             guard let host, !isErasing else { return }
+            if isUsingTool, !(parent.shapeRecognitionEnabled && !parent.handwritingEnabled) { return }
             var drawing = host.canvasView.drawing
+            let unprocessedStrokes = Array(drawing.strokes.dropFirst(
+                min(lastProcessedStrokeCount, drawing.strokes.count)))
             lastProcessedStrokeCount = drawing.strokes.count
             guard !drawing.strokes.isEmpty else { emit(drawing); return }
             
             let latest = drawing.strokes[drawing.strokes.count - 1]
             
             if parent.handwritingEnabled, lastTool == .pen {
-                pendingHandwritingStrokes.append(latest)
+                pendingHandwritingStrokes.append(contentsOf: unprocessedStrokes.isEmpty ? [latest] : unprocessedStrokes)
                 emit(drawing)
                 scheduleHandwritingConversion()
                 return

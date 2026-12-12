@@ -8,6 +8,14 @@ enum ToolbarItemID: String, CaseIterable, Identifiable {
     var displayName: String { switch self { case .pages: return "قائمة الصفحات"; case .split: return "تقسيم الشاشة"; case .record: return "تسجيل فيديو وصوت"; case .audioRecord: return "تسجيل صوتي"; case .camera: return "الكاميرا"; case .shapes: return "الأشكال"; case .tables: return "الجداول"; case .search: return "بحث"; case .select: return "التحديد/الكتابة"; case .pen: return "القلم"; case .handwriting: return "خط اليد إلى نص"; case .highlighter: return "الهايلايتر"; case .pointer: return "الماوس"; case .prev: return "السابق"; case .next: return "التالي"; case .settings: return "إعدادات الصفحة"; case .muse: return "Muse (MCP)" } }
 }
 
+private struct PendingCapturedPhoto: Identifiable {
+    let id = UUID()
+    let image: UIImage
+    let documentID: UUID
+    let pageIndex: Int
+    let pane: Int
+}
+
 struct BoardEditorView: View {
     @ObservedObject var session: EditorSession
     @ObservedObject var library: LibraryStore
@@ -32,6 +40,9 @@ struct BoardEditorView: View {
     @AppStorage("CivilBoard.YT.Open") private var showYouTube = false
     @State private var showPhotos = false
     @State private var showCamera = false
+    @State private var capturedPhotoAwaitingChoice: PendingCapturedPhoto?
+    @State private var pendingCapturedPhoto: PendingCapturedPhoto?
+    @AppStorage("CivilBoard.PageZoom") private var pageZoom: Double = 1
     @State private var showRecordings = false
     @State private var showAudioClips = false
     @State private var showPageList = false
@@ -119,8 +130,33 @@ struct BoardEditorView: View {
                 if let documentID = activeDocumentForPane { session.addImage(image, documentID: documentID, pageIndex: activeIndex) }
             }, onReject: { showPhotos = false; message = "تعذّر تحميل الصورة المحددة." })
         }
-        .fullScreenCover(isPresented: $showCamera) {
-            BoardCameraCapture(onCapture: { image in insertCapturedPhoto(image) }, onCancel: { showCamera = false }).ignoresSafeArea()
+        .fullScreenCover(isPresented: $showCamera, onDismiss: {
+            if let capturedPhotoAwaitingChoice {
+                pendingCapturedPhoto = capturedPhotoAwaitingChoice
+                self.capturedPhotoAwaitingChoice = nil
+            }
+        }) {
+            BoardCameraCapture(onCapture: { image in prepareCapturedPhotoChoice(image) }, onCancel: {
+                capturedPhotoAwaitingChoice = nil
+                showCamera = false
+            }).ignoresSafeArea()
+        }
+        .confirmationDialog("أين أضيف الصورة؟",
+                            isPresented: Binding(get: { pendingCapturedPhoto != nil },
+                                                 set: { if !$0 { pendingCapturedPhoto = nil } }),
+                            titleVisibility: .visible,
+                            presenting: pendingCapturedPhoto) { captured in
+            Button("إضافتها داخل الصفحة الحالية") {
+                insertCapturedPhoto(captured, asNewPage: false)
+                pendingCapturedPhoto = nil
+            }
+            Button("إضافتها صفحة بعد الصفحة الحالية") {
+                insertCapturedPhoto(captured, asNewPage: true)
+                pendingCapturedPhoto = nil
+            }
+            Button("إلغاء", role: .cancel) { pendingCapturedPhoto = nil }
+        } message: { _ in
+            Text("اختر مكان الصورة التي التقطتها الآن.")
         }
         .alert("Board", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) { Button("حسناً", role: .cancel) {} } message: { Text(message ?? "") }
         .alert("Board", isPresented: Binding(get: { recorder.errorMessage != nil }, set: { if !$0 { recorder.errorMessage = nil } })) { Button("حسناً", role: .cancel) {} } message: { Text(recorder.errorMessage ?? "") }
@@ -377,11 +413,92 @@ struct BoardEditorView: View {
         }
     }
     
+    /// تقليب عمودي حر: كل الصفحات مرتبة من الأعلى إلى الأسفل،
+    /// ويصعد مهندس وينزل بالإصبع كما يشاء بلا أزرار تقليب.
     private func pagePane(documentID: UUID, pageIndex: Binding<Int>, pane: Int) -> some View {
-        BoardPageEditor(session: session, documentID: documentID, pageIndex: pageIndex, tool: $tool, activeTextId: $activeTextId, activeTextString: $activeTextString, penColor: penColor, highlighterColor: highlighterColor, highlighterWidth: highlighterWidth, eraseHighlighterWithEraser: eraseHighlighterWithEraser, fingerDrawing: fingerDrawing, shapeRecognitionEnabled: shapeRecognitionEnabled, handwritingEnabled: handwritingEnabled, recognitionLanguage: recognitionLanguage, pointerController: pointerController, deleteSelectionRequest: deleteSelectionRequest, reportMessage: { newMessage in message = newMessage }, onTextTap: { rect, textId in
-            activeTextId = textId; activeTextPageIndex = pageIndex.wrappedValue
-            if let doc = session.document(documentID), doc.pages.indices.contains(pageIndex.wrappedValue), let textItem = doc.pages[pageIndex.wrappedValue].extras.texts.first(where: { $0.id == textId }) { activeTextString = textItem.text } else { activeTextString = "" }
-        }, onDoneEditing: { if let id = activeTextId { session.updateText(id: id, text: activeTextString, documentID: documentID, pageIndex: pageIndex.wrappedValue) }; activeTextId = nil; activeTextString = "" }).contentShape(Rectangle()).onTapGesture { activePane = pane }
+        GeometryReader { geometry in
+            if let document = session.document(documentID), !document.pages.isEmpty {
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVStack(spacing: 18) {
+                        ForEach(Array(document.pages.enumerated()), id: \.element.id) { index, page in
+                            singlePageEditor(documentID: documentID, index: index,
+                                             activeIndex: pageIndex.wrappedValue, pane: pane)
+                                .frame(width: geometry.size.width,
+                                       height: displayedPageHeight(page: page, availableWidth: geometry.size.width))
+                                .background(Color.white)
+                                .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
+                                .id(index)
+                        }
+
+                        Button {
+                            addBlankPageAfterLast(documentID: documentID, pageIndex: pageIndex, pane: pane)
+                        } label: {
+                            Label("صفحة جديدة", systemImage: "plus.square.on.square")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 18)
+                                .background(Color(uiColor: .secondarySystemBackground),
+                                            in: RoundedRectangle(cornerRadius: 16))
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 28)
+                    }
+                    .scrollTargetLayout()
+                }
+                .background(Color(uiColor: .systemGroupedBackground))
+                .scrollPosition(id: scrollPageBinding(pageIndex: pageIndex,
+                                                      pageCount: document.pages.count),
+                                anchor: .top)
+                // التحديد والماوس يحتاجان السحب على الصفحة نفسها،
+                // لذلك يتوقف تمرير الصفحات مؤقتاً أثناء هاتين الأداتين فقط.
+                .scrollDisabled(tool == .select || tool == .mouse)
+                .contentShape(Rectangle())
+                .onTapGesture { activePane = pane }
+            } else {
+                BoardEmptyState(title: "تعذّر فتح الصفحة", systemImage: "doc.badge.exclamationmark")
+            }
+        }
+    }
+
+    private func displayedPageHeight(page: BoardPageData, availableWidth: CGFloat) -> CGFloat {
+        let zoom = CGFloat(min(max(pageZoom, 0.4), 3))
+        return max(availableWidth, 1) * page.pageSize.height / max(page.pageSize.width, 1) * zoom
+    }
+
+    private func scrollPageBinding(pageIndex: Binding<Int>, pageCount: Int) -> Binding<Int?> {
+        Binding(
+            get: { min(max(pageIndex.wrappedValue, 0), max(pageCount - 1, 0)) },
+            set: { newValue in
+                guard let newValue, newValue >= 0, newValue < pageCount,
+                      newValue != pageIndex.wrappedValue else { return }
+                if activeTextId != nil { commitPageText() }
+                pageIndex.wrappedValue = newValue
+            }
+        )
+    }
+
+    private func singlePageEditor(documentID: UUID, index: Int, activeIndex: Int, pane: Int) -> some View {
+        BoardPageEditor(session: session, documentID: documentID, pageIndex: .constant(index), tool: $tool, activeTextId: $activeTextId, activeTextString: $activeTextString, penColor: penColor, highlighterColor: highlighterColor, highlighterWidth: highlighterWidth, eraseHighlighterWithEraser: eraseHighlighterWithEraser, fingerDrawing: fingerDrawing, shapeRecognitionEnabled: shapeRecognitionEnabled, handwritingEnabled: handwritingEnabled, recognitionLanguage: recognitionLanguage, pointerController: pointerController, deleteSelectionRequest: deleteSelectionRequest, reportMessage: { newMessage in message = newMessage }, onTextTap: { rect, textId in
+            activePane = pane
+            activeTextId = textId; activeTextPageIndex = index
+            if let doc = session.document(documentID), doc.pages.indices.contains(index), let textItem = doc.pages[index].extras.texts.first(where: { $0.id == textId }) { activeTextString = textItem.text } else { activeTextString = "" }
+        }, onDoneEditing: { if let id = activeTextId { session.updateText(id: id, text: activeTextString, documentID: documentID, pageIndex: index) }; activeTextId = nil; activeTextString = "" }, isActivePage: index == activeIndex, onInteraction: { activePane = pane })
+    }
+
+    private func addBlankPageAfterLast(documentID: UUID, pageIndex: Binding<Int>, pane: Int) {
+        commitPageText()
+        guard let document = session.document(documentID), let current = document.pages.last else { return }
+        var page = BoardPageData()
+        page.pageSize = current.pageSize
+        page.margins = current.margins
+        page.lineSpacing = current.lineSpacing
+        page.background = current.background.kind == .plain ? current.background : .plain
+        page.showsWritingGuides = current.showsWritingGuides
+        activePane = pane
+        pageIndex.wrappedValue = session.addPage(to: documentID,
+                                                 after: document.pages.count - 1,
+                                                 page: page)
     }
     
     private var bottomToolbar: some View {
@@ -398,15 +515,11 @@ struct BoardEditorView: View {
         }.padding(.horizontal, 16).frame(maxWidth: .infinity, minHeight: 50).background(.ultraThinMaterial).shadow(color: .black.opacity(0.08), radius: 10, y: -2).environment(\.layoutDirection, .leftToRight)
     }
 
-    /// تراجع يساراً، ثم سهما الصفحات عمودياً (السابق ↑ فوق التالي ↓ مباشرة)، ثم إعادة يميناً.
-    /// لا ضغط مطوّل لتقليب الصفحات.
+    /// أُلغيت أزرار تقليب الصفحات؛ التقليب الآن بالتمرير العمودي الحر.
+    /// يبقى التراجع يساراً والإعادة يميناً فقط.
     private var pageNavigationCluster: some View {
         HStack(spacing: 6) {
             NavigationButtonView(icon: "arrow.uturn.backward", tap: { undoActivePage() })
-            VStack(spacing: 2) {
-                NavigationButtonView(icon: "chevron.up", compact: true, tap: { previousPage() })
-                NavigationButtonView(icon: "chevron.down", compact: true, tap: { nextPageOrCreate() })
-            }
             NavigationButtonView(icon: "arrow.uturn.forward", tap: { redoActivePage() })
         }
     }
@@ -496,11 +609,39 @@ extension BoardEditorView {
         showCamera = true
     }
 
-    /// يدرج الصورة الملتقطة تلقائياً في الصفحة الحالية بأعلى دقة (JPEG بجودة عالية).
-    private func insertCapturedPhoto(_ image: UIImage) {
+    /// بعد التصوير يختار مهندس: داخل الصفحة الحالية أو صفحة بعدها مباشرة.
+    private func prepareCapturedPhotoChoice(_ image: UIImage) {
+        guard let documentID = activeDocumentForPane else {
+            showCamera = false
+            return
+        }
+        capturedPhotoAwaitingChoice = PendingCapturedPhoto(image: image,
+                                                           documentID: documentID,
+                                                           pageIndex: activeIndex,
+                                                           pane: activePane)
         showCamera = false
-        guard let documentID = activeDocumentForPane else { return }
-        session.addImage(image, documentID: documentID, pageIndex: activeIndex, preferJPEG: true)
+    }
+
+    private func insertCapturedPhoto(_ captured: PendingCapturedPhoto, asNewPage: Bool) {
+        activePane = captured.pane
+        if asNewPage {
+            if let insertedIndex = session.addCapturedPhotoAsPage(captured.image,
+                                                                  documentID: captured.documentID,
+                                                                  after: captured.pageIndex) {
+                if captured.pane == 0 {
+                    session.activePageIndex = insertedIndex
+                } else {
+                    session.secondaryPageIndex = insertedIndex
+                }
+            } else {
+                message = "تعذّرت إضافة الصورة كصفحة جديدة."
+            }
+        } else {
+            session.addImage(captured.image,
+                             documentID: captured.documentID,
+                             pageIndex: captured.pageIndex,
+                             preferJPEG: true)
+        }
     }
 
     /// تسجيل صوتي فقط؛ عند الإيقاف توضع مرساة على أول سطر في الصفحة الحالية ويمكن سحبها لأي سطر.

@@ -256,6 +256,34 @@ struct MousePointerOverlay: View {
                         y: controller.pointerLocation.y - mousePointerSize * 1.05
                     )
                     .allowsHitTesting(false)
+
+                // ليزر ذكي في رأس السهم نفسه فقط، دون تغيير شكل السهم
+                // أو موضعه أو طريقة حركته: توهج أحمر وقلب أبيض صغير،
+                // ويقوى قليلاً أثناء السحب كأنه يركز على الكلمة.
+                ZStack {
+                    Circle()
+                        .fill(Color.red.opacity(0.20))
+                        .frame(width: mousePointerSize * 0.62,
+                               height: mousePointerSize * 0.62)
+                        .blur(radius: 5)
+                    Circle()
+                        .fill(Color.red.opacity(0.88))
+                        .frame(width: mousePointerSize * 0.24,
+                               height: mousePointerSize * 0.24)
+                        .shadow(color: .red.opacity(0.95), radius: 7)
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: mousePointerSize * 0.085,
+                               height: mousePointerSize * 0.085)
+                }
+                .scaleEffect(controller.isDragging ? 1.18 : 1)
+                .animation(.easeOut(duration: 0.16), value: controller.isDragging)
+                .offset(
+                    x: controller.pointerLocation.x - mousePointerSize * 0.35,
+                    y: controller.pointerLocation.y - mousePointerSize * 1.34
+                )
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
         }
     }
