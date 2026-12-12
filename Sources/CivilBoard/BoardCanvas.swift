@@ -14,6 +14,13 @@ final class ClippedCanvasView: PKCanvasView {
     }
 }
 
+/// بلاطات تظهر فور جاهزيتها: تلاشي CATiledLayer الافتراضي (0.25 ثانية
+/// لكل بلاطة) كان يجعل محتوى الصفحة يظهر متأخراً ومتقطعاً. fadeDuration
+/// دالة صنف تُتجاوز هنا، ولا تُسند أبداً.
+final class FastTiledLayer: CATiledLayer {
+    override class func fadeDuration() -> TimeInterval { 0 }
+}
+
 // MARK: - Page background
 final class BackgroundView: UIView {
     var extras = PageExtras() { didSet { if oldValue != extras { setNeedsDisplay() } } }
@@ -35,7 +42,7 @@ final class BackgroundView: UIView {
 
     // رسم مبلّط: كل بلاطة تُرسم متجهياً بدقة العرض الفعلية × التكبير.
     // السطح الواحد العملاق كان يتجاوز حد ذاكرة الرسوم فيُخفَّض تلقائياً = بكسلات.
-    override class var layerClass: AnyClass { CATiledLayer.self }
+    override class var layerClass: AnyClass { FastTiledLayer.self }
     
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -77,6 +84,8 @@ final class BackgroundView: UIView {
         context.setShouldSmoothFonts(true)
         
         context.saveGState()
+        // قصّ صريح على مستطيل البلاطة: لا يُرسم من الصفحة إلا جزء البلاطة.
+        context.clip(to: rect)
         if let pdfPage {
             let b = pdfPage.bounds(for: .mediaBox)
             let sc = min(pageSize.width / max(b.width, 1), pageSize.height / max(b.height, 1))
@@ -628,6 +637,10 @@ final class HiddenTextLayerView: UIView {
 
 /// OCR خلفي للصفحة الأصلية كما هي (عربي+إنجليزي) مع صناديق السطور.
 enum HiddenOCRRecognizer {
+    /// طابور تسلسلي واحد لكل OCR: تمرير صفحات كثيرة لا يطلق تعرّفات
+    /// متوازية تنافس رسم بلاطات الصفحة الظاهرة على المعالج.
+    static let ocrQueue = DispatchQueue(label: "civilboard.hidden-ocr", qos: .utility)
+
     static func recognise(cgImage: CGImage, completion: @escaping ([HiddenOCRLine]) -> Void) {
         let supported = (try? VNRecognizeTextRequest().supportedRecognitionLanguages()) ?? []
         var languages: [String] = []
@@ -652,7 +665,7 @@ enum HiddenOCRRecognizer {
         request.recognitionLanguages = languages
         request.minimumTextHeight = 0
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
-        DispatchQueue.global(qos: .utility).async {
+        ocrQueue.async {
             do {
                 try handler.perform([request])
             } catch {
@@ -690,11 +703,47 @@ enum HiddenOCRRecognizer {
         }
         return nil
     }
+
+    /// معاينة فورية للصفحة الأصلية كما هي بلا أي معالجة أو فلتر، تُرسم
+    /// مرة واحدة في الخلفية وتُخزَّن، وتظهر تحت الرسم المبلّط حتى تكتمل
+    /// بلاطاته بالجودة الكاملة فتغطيها. الغرض سرعة ظهور المحتوى فقط؛
+    /// الصفحة الأصلية وجودتها لا تُمسّان.
+    static func renderPreview(background: BoardPageBackground, pageSize: BoardPageSize) -> UIImage? {
+        if let pdfData = background.pdfData,
+           let doc = PDFDocument(data: pdfData), let page = doc.page(at: 0) {
+            let targetWidth: CGFloat = 900
+            let scale = targetWidth / max(pageSize.width, 1)
+            let target = CGSize(width: pageSize.width * scale, height: pageSize.height * scale)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            format.opaque = true
+            return UIGraphicsImageRenderer(size: target, format: format).image { ctx in
+                let context = ctx.cgContext
+                context.setFillColor(UIColor.white.cgColor)
+                context.fill(CGRect(origin: .zero, size: target))
+                let b = page.bounds(for: .mediaBox)
+                let sc = min(target.width / max(b.width, 1), target.height / max(b.height, 1))
+                context.translateBy(x: (target.width - b.width * sc) / 2,
+                                    y: target.height - (target.height - b.height * sc) / 2)
+                context.scaleBy(x: sc, y: -sc)
+                context.translateBy(x: -b.minX, y: -b.minY)
+                page.draw(with: .mediaBox, to: context)
+            }
+        }
+        if let data = background.imageData, let image = UIImage(data: data) {
+            let target = CGSize(width: 900, height: 900 * pageSize.height / max(pageSize.width, 1))
+            return image.preparingThumbnail(of: target) ?? image
+        }
+        return nil
+    }
 }
 
 // MARK: - Canvas host
 final class BoardCanvasHostView: UIView {
     let importedImageView = UIImageView()
+    /// معاينة الصفحة الأصلية تظهر فوراً تحت البلاطات حتى تكتمل جودتها.
+    let previewImageView = UIImageView()
+    private var previewKey: String?
     let backgroundView = BackgroundView()
     let hiddenTextLayer = HiddenTextLayerView()
     private var hiddenOCRKey: String?
@@ -729,6 +778,14 @@ final class BoardCanvasHostView: UIView {
         importedImageView.layer.magnificationFilter = .linear
         importedImageView.layer.contentsScale = UIScreen.main.scale * 4
         
+        previewImageView.frame = currentPageSize.rect
+        previewImageView.contentMode = .scaleToFill
+        previewImageView.isUserInteractionEnabled = false
+        previewImageView.isHidden = true
+        previewImageView.backgroundColor = .white
+        previewImageView.layer.minificationFilter = .trilinear
+        previewImageView.layer.magnificationFilter = .linear
+
         backgroundView.frame = currentPageSize.rect
         hiddenTextLayer.frame = currentPageSize.rect
         hiddenTextLayer.pageSize = currentPageSize
@@ -763,6 +820,7 @@ final class BoardCanvasHostView: UIView {
         eraserCursorView.layer.borderWidth = 1.5
         
         addSubview(importedImageView)
+        addSubview(previewImageView)
         addSubview(backgroundView)
         addSubview(hiddenTextLayer)
         addSubview(liveHighlightView)
@@ -778,6 +836,7 @@ final class BoardCanvasHostView: UIView {
             appliedPDFData = background.pdfData
             backgroundView.pdfPage = background.pdfData.flatMap { PDFDocument(data: $0)?.page(at: 0) }
         }
+        updatePreview(background)
         importedImageView.isHidden = true
         let data = (background.kind == .plain || backgroundView.pdfPage != nil) ? nil : background.imageData
         guard data != appliedBackgroundData else { return }
@@ -786,37 +845,96 @@ final class BoardCanvasHostView: UIView {
             backgroundView.importedImage = nil
             return
         }
-        // الصورة الأصلية كما هي، بلا أي تحسين أو فلتر.
-        backgroundView.importedImage = RenderCache.shared.image("bg-\(data.count)-\(data.hashValue)-\(data.suffix(512).hashValue)") {
-            UIImage(data: data)
+        // الصورة الأصلية كما هي، بلا أي تحسين أو فلتر. فكّها خارج الخيط
+        // الرئيسي حتى لا تتجمد الصفحة، والمعاينة تغطي الانتظار.
+        let key = "bg-\(data.count)-\(data.hashValue)-\(data.suffix(512).hashValue)"
+        if let cached = RenderCache.shared.peek(key) {
+            backgroundView.importedImage = cached
+            return
+        }
+        backgroundView.importedImage = nil
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let image = UIImage(data: data) else { return }
+            let ready = image.preparingForDisplay() ?? image
+            RenderCache.shared.store(ready, key: key)
+            DispatchQueue.main.async {
+                guard let self, self.appliedBackgroundData == data else { return }
+                self.backgroundView.importedImage = ready
+            }
+        }
+    }
+
+    /// محتوى الصفحة يظهر فوراً: معاينة مخزَّنة تُعرض في نفس اللحظة،
+    /// وغير المخزَّنة تُرسم في الخلفية بأولوية عالية ثم تظهر، والبلاطات
+    /// بالجودة الكاملة تغطيها عند اكتمالها. العودة لصفحة سبقت زيارتها
+    /// فورية من الذاكرة.
+    private func updatePreview(_ background: BoardPageBackground) {
+        guard let data = background.pdfData ?? (background.kind == .plain ? nil : background.imageData) else {
+            previewKey = nil
+            previewImageView.image = nil
+            previewImageView.isHidden = true
+            return
+        }
+        let key = "preview-\(data.count)-\(data.hashValue)-\(data.suffix(512).hashValue)"
+        guard key != previewKey else { return }
+        previewKey = key
+        previewImageView.isHidden = false
+        if let cached = RenderCache.shared.peek(key) {
+            previewImageView.image = cached
+            return
+        }
+        previewImageView.image = nil
+        let size = currentPageSize
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let image = HiddenOCRRecognizer.renderPreview(background: background, pageSize: size) else { return }
+            let ready = image.preparingForDisplay() ?? image
+            RenderCache.shared.store(ready, key: key)
+            DispatchQueue.main.async {
+                guard let self, self.previewKey == key else { return }
+                self.previewImageView.image = ready
+            }
         }
     }
     
     
     /// طبقة OCR مخفية: تُبنى في الخلفية مرة واحدة لكل صفحة وتُخزَّن،
     /// والعرض الأصلي لا يُمسّ. التفاعل فقط مع أداة التحديد.
+    private var pendingOCRWork: DispatchWorkItem?
+
     func prepareHiddenTextLayer(_ background: BoardPageBackground) {
         guard let key = HiddenOCRStore.key(for: background) else {
+            pendingOCRWork?.cancel()
+            pendingOCRWork = nil
             hiddenOCRKey = nil
             hiddenTextLayer.clear()
             return
         }
         guard key != hiddenOCRKey else { return }
         hiddenOCRKey = key
+        pendingOCRWork?.cancel()
+        pendingOCRWork = nil
         if let cached = HiddenOCRStore.shared.lines(forKey: key) {
             hiddenTextLayer.setLines(cached)
             return
         }
         hiddenTextLayer.clear()
         let size = currentPageSize
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let cg = HiddenOCRRecognizer.renderForOCR(background: background, pageSize: size) else { return }
-            HiddenOCRRecognizer.recognise(cgImage: cg) { lines in
-                HiddenOCRStore.shared.store(lines, forKey: key)
-                guard let self, self.hiddenOCRKey == key else { return }
-                self.hiddenTextLayer.setLines(lines)
+        // OCR مؤجَّل: محتوى الصفحة يظهر أولاً ويستقر العرض، ثم يعمل
+        // التعرّف في طابور تسلسلي حتى لا ينافس رسم البلاطات فيجعل
+        // الصفحة تبدو بطيئة التحميل. النتيجة تُخزَّن حتى لو غادر الصفحة.
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.hiddenOCRKey == key else { return }
+            HiddenOCRRecognizer.ocrQueue.async { [weak self] in
+                guard let cg = HiddenOCRRecognizer.renderForOCR(background: background, pageSize: size) else { return }
+                HiddenOCRRecognizer.recognise(cgImage: cg) { lines in
+                    HiddenOCRStore.shared.store(lines, forKey: key)
+                    guard let self, self.hiddenOCRKey == key else { return }
+                    self.hiddenTextLayer.setLines(lines)
+                }
             }
         }
+        pendingOCRWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
 
     func setHiddenTextInteractive(_ interactive: Bool) {
@@ -830,6 +948,7 @@ final class BoardCanvasHostView: UIView {
         
         frame.size = pageSize.cgSize
         importedImageView.frame = pageSize.rect
+        previewImageView.frame = pageSize.rect
         backgroundView.frame = pageSize.rect
         hiddenTextLayer.frame = pageSize.rect
         hiddenTextLayer.pageSize = pageSize
@@ -889,6 +1008,7 @@ final class BoardCanvasHostView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         importedImageView.frame = currentPageSize.rect
+        previewImageView.frame = currentPageSize.rect
         backgroundView.frame = currentPageSize.rect
         hiddenTextLayer.frame = currentPageSize.rect
         canvasView.frame = currentPageSize.rect
