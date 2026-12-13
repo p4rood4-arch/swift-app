@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import PencilKit
+import Translation
 
 private enum AlignmentGuide: Equatable, Identifiable {
     case vertical(x: CGFloat)
@@ -82,6 +83,8 @@ struct BoardPageEditor: View {
     @State private var shapeLiveRects: [UUID: CGRect] = [:]
     @State private var editingTable: BoardTableObject?
     // تحرير خلية مباشرة داخل الجدول (بدون نافذة): الخلية + المسودة + لقطة ما قبل الكتابة.
+    @State private var translateSourceText: String?
+    @State private var translatedText: String?
     @State private var editingCellTableID: UUID?
     @State private var editingCellRow = 0
     @State private var editingCellCol = 0
@@ -101,6 +104,15 @@ struct BoardPageEditor: View {
             }
         }
         .clipped()
+        .sheet(isPresented: Binding(get: { translateSourceText != nil },
+                                     set: { if !$0 { translateSourceText = nil; translatedText = nil } })) {
+            translationSheet
+        }
+        .background {
+            if #available(iOS 18.0, *), let source = translateSourceText {
+                TranslationRunner(source: source, result: $translatedText)
+            }
+        }
         .ignoresSafeArea(.container, edges: .top)
         .overlay(alignment: .bottom) { cellEditBar }
         .onChange(of: cellDraft) { _, newValue in
@@ -109,7 +121,7 @@ struct BoardPageEditor: View {
             }
         }
         .sheet(item: $capturedImage) { captured in CapturedImageSheet(captured: captured) { capturedImage = nil } }
-        .onAppear { normalizePageIndex(); lastDeleteSelectionRequest = deleteSelectionRequest; showMarginGuides = false }
+        .onAppear { normalizePageIndex(); lastDeleteSelectionRequest = deleteSelectionRequest; showMarginGuides = false; prefetchAdjacentPages() }
         .onChange(of: tool) {
             if !imagesInteractive { selectedImageIDs.removeAll() }
             if tool != .select { committedSelectionRect = nil; selectionRectStart = nil; selectionRectCurrent = nil }
@@ -118,7 +130,7 @@ struct BoardPageEditor: View {
             if activeTextId != nil { onDoneEditing?() }
             showMarginGuides = false
         }
-        .onChange(of: pageIndex) { finishCellEditing(); normalizePageIndex(); selectedImageIDs.removeAll(); committedSelectionRect = nil; currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false }
+        .onChange(of: pageIndex) { finishCellEditing(); normalizePageIndex(); selectedImageIDs.removeAll(); committedSelectionRect = nil; currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false; prefetchAdjacentPages() }
         .onChange(of: documentID) { normalizePageIndex(); selectedImageIDs.removeAll(); committedSelectionRect = nil; currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false }
         .onChange(of: deleteSelectionRequest) { handleDeleteSelectionRequest() }
         .sheet(isPresented: $showPhotoPicker) {
@@ -248,6 +260,65 @@ struct BoardPageEditor: View {
         return rect
     }
     
+    /// ترجمة النص المحدد بالإصبع إلى العربية على الجهاز نفسه.
+    private func startTranslation(_ text: String) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        translatedText = nil
+        translateSourceText = clean
+        if #available(iOS 18.0, *) {
+            // TranslationRunner في الخلفية يتولى الترجمة.
+        } else {
+            translatedText = "الترجمة على الجهاز تحتاج iPadOS 18 أو أحدث. النص المحدد جاهز للنسخ أسفل."
+        }
+    }
+
+    private var translationSheet: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("ترجمة النص المحدد").font(.headline)
+                Spacer()
+                Button("إغلاق") { translateSourceText = nil; translatedText = nil }
+            }
+            if let translatedText {
+                Text(translatedText)
+                    .font(.title3)
+                    .environment(\.layoutDirection, .rightToLeft)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .textSelection(.enabled)
+            } else {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("جارٍ الترجمة…").foregroundStyle(.secondary)
+                }
+            }
+            Divider()
+            Text("النص الأصلي").font(.subheadline).foregroundStyle(.secondary)
+            Text(translateSourceText ?? "")
+                .environment(\.layoutDirection, .leftToRight)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+            Button {
+                UIPasteboard.general.string = translatedText ?? translateSourceText
+                reportMessage("نُسخ النص.")
+            } label: {
+                Label("نسخ", systemImage: "doc.on.doc")
+            }
+            Spacer()
+        }
+        .padding(24)
+        .presentationDetents([.medium, .large])
+    }
+
+    /// تجهيز الصفحتين المجاورتين قبل التقليب إليهما.
+    private func prefetchAdjacentPages() {
+        guard let document = session.document(documentID) else { return }
+        for index in [pageIndex - 1, pageIndex + 1] where document.pages.indices.contains(index) {
+            let page = document.pages[index]
+            HiddenOCRRecognizer.prefetch(background: page.background, pageSize: page.pageSize)
+        }
+    }
+
     private func pageBody(page: BoardPageData, availableSize: CGSize) -> some View {
         let scale = PageMetrics.fitWidthScale(pageSize: page.pageSize, availableWidth: availableSize.width, horizontalPadding: horizontalPagePadding) * CGFloat(min(max(pageZoom, 0.4), 3))
         let displayedWidth = page.pageSize.width * scale
@@ -414,7 +485,8 @@ struct BoardPageEditor: View {
                 onRecognitionMessage: { reportMessage($0) },
                 onRecognizedText: { text, point in insertRecognizedText(text, at: point, page: page) },
                 inkWhileTyping: activeTextId != nil,
-                onSelectionDrag: { start, current, ended in handleSelectionDrag(start: start, current: current, ended: ended, page: page) }
+                onSelectionDrag: { start, current, ended in handleSelectionDrag(start: start, current: current, ended: ended, page: page) },
+                onTranslateRequest: { text in startTranslation(text) }
             )
             
     }
@@ -1492,5 +1564,32 @@ struct BoardTableGalleryView: View {
             .background(RoundedRectangle(cornerRadius: 12).fill(Color(uiColor: .secondarySystemBackground)))
         }
         .buttonStyle(.plain)
+    }
+}
+
+
+/// يشغّل ترجمة آبل على الجهاز (iPadOS 18+) للنص المحدد بالإصبع.
+@available(iOS 18.0, *)
+private struct TranslationRunner: View {
+    let source: String
+    @Binding var result: String?
+    @State private var config: TranslationSession.Configuration?
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .translationTask(config) { session in
+                do {
+                    let response = try await session.translate(source)
+                    result = response.targetText
+                } catch {
+                    result = "تعذّرت الترجمة على الجهاز. النص المحدد جاهز للنسخ أسفل."
+                }
+            }
+            .onAppear {
+                config = TranslationSession.Configuration(
+                    source: Locale.Language(identifier: "en"),
+                    target: Locale.Language(identifier: "ar"))
+            }
     }
 }

@@ -518,8 +518,8 @@ final class HiddenOCRStore: @unchecked Sendable {
 
     static func key(for background: BoardPageBackground) -> String? {
         guard background.kind != .plain else { return nil }
-        if let pdf = background.pdfData { return "ocr-pdf-\(pdf.count)-\(pdf.hashValue)" }
-        if let img = background.imageData { return "ocr-img-\(img.count)-\(img.hashValue)" }
+        if let pdf = background.pdfData { return "ocr-pdf-\(pdf.cheapKey)" }
+        if let img = background.imageData { return "ocr-img-\(img.cheapKey)" }
         return nil
     }
 
@@ -541,22 +541,26 @@ final class HiddenOCRStore: @unchecked Sendable {
     }
 }
 
-final class HiddenTextLayerView: UIView {
+final class HiddenTextLayerView: UIView, UIEditMenuInteractionDelegate {
     private(set) var lines: [HiddenOCRLine] = []
     var pageSize = BoardPageSize.a4 { didSet { if oldValue != pageSize { rebuild() } } }
-    /// تفاعلية فقط مع أداة التحديد.
-    var interactive = false {
-        didSet {
-            isUserInteractionEnabled = interactive
-            if !interactive { endSelection() }
-        }
-    }
+    /// طلب ترجمة النص المحدد (يصل لمحرر الصفحة لعرض الترجمة).
+    var onTranslateRequest: ((String) -> Void)?
+
+    private var lineTextViews: [UITextView] = []
+    private var builtLineIndices: [Int] = []
+    private var selectedLineIndex: Int?
+    private var selectionAnchor: Int = 0
+    private lazy var editMenu = UIEditMenuInteraction(delegate: self)
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
         isOpaque = false
+        // اللمسات تمرّ دائماً للتمرير والقلم؛ التحديد برمجي بالضغط
+        // المطوّل بالإصبع كما في FreeNotes، فلا تعارض أبداً.
         isUserInteractionEnabled = false
+        addInteraction(editMenu)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -582,24 +586,118 @@ final class HiddenTextLayerView: UIView {
         return rect.insetBy(dx: -3, dy: -2)
     }
 
-    func containsLine(at point: CGPoint) -> Bool {
-        guard interactive, !lines.isEmpty else { return false }
-        return lines.contains { pageRect(for: $0).contains(point) }
+    /// موضع السطر داخل lineTextViews المبنية (لا فهرس lines الخام).
+    func lineIndex(at point: CGPoint) -> Int? {
+        builtLineIndices.indices.first { pageRect(for: lines[builtLineIndices[$0]]).contains(point) }
     }
 
-    private func endSelection() {
-        for view in subviews {
-            if let textView = view as? UITextView, textView.selectedRange.length > 0 {
-                textView.selectedRange = NSRange(location: 0, length: 0)
-            }
+    func containsLine(at point: CGPoint) -> Bool {
+        lineIndex(at: point) != nil
+    }
+
+    var selectedText: String? {
+        guard let index = selectedLineIndex, lineTextViews.indices.contains(index) else { return nil }
+        let textView = lineTextViews[index]
+        guard textView.selectedRange.length > 0,
+              let range = Range(textView.selectedRange, in: textView.text) else { return nil }
+        return String(textView.text[range])
+    }
+
+    /// بدء التحديد بالضغط المطوّل: تُحدَّد الكلمة تحت الإصبع.
+    @discardableResult
+    func beginSelection(at point: CGPoint) -> Bool {
+        guard let index = lineIndex(at: point), lineTextViews.indices.contains(index) else { return false }
+        endSelection()
+        selectedLineIndex = index
+        let textView = lineTextViews[index]
+        let local = convert(point, to: textView)
+        let offset = characterOffset(in: textView, at: local)
+        let word = wordRange(in: textView.text, around: offset)
+        selectionAnchor = word.location
+        textView.becomeFirstResponder()
+        textView.selectedRange = word
+        return true
+    }
+
+    /// توسيع التحديد أثناء سحب الإصبع بعد الضغط المطوّل.
+    func extendSelection(to point: CGPoint) {
+        guard let index = selectedLineIndex, lineTextViews.indices.contains(index) else { return }
+        let textView = lineTextViews[index]
+        let local = convert(point, to: textView)
+        let offset = characterOffset(in: textView, at: local)
+        let start = min(selectionAnchor, offset)
+        let end = max(selectionAnchor, offset)
+        textView.selectedRange = NSRange(location: start, length: max(end - start, 1))
+    }
+
+    /// انتهى السحب: أظهر قائمة نسخ/ترجمة فوق التحديد.
+    func finishSelection() {
+        guard let index = selectedLineIndex, lineTextViews.indices.contains(index),
+              selectedText != nil else { return }
+        let rect = lineTextViews[index].frame
+        let configuration = UIEditMenuConfiguration(identifier: nil,
+                                                    sourcePoint: CGPoint(x: rect.midX, y: rect.minY))
+        editMenu.presentEditMenu(with: configuration)
+    }
+
+    func endSelection() {
+        for textView in lineTextViews where textView.selectedRange.length > 0 {
+            textView.selectedRange = NSRange(location: 0, length: 0)
         }
+        selectedLineIndex = nil
         endEditing(true)
+    }
+
+    private func characterOffset(in textView: UITextView, at point: CGPoint) -> Int {
+        let text = textView.text ?? ""
+        guard !text.isEmpty else { return 0 }
+        if let position = textView.closestPosition(to: point) {
+            return textView.offset(from: textView.beginningOfDocument, to: position)
+        }
+        let fraction = min(max(point.x / max(textView.bounds.width, 1), 0), 1)
+        return Int((fraction * CGFloat(text.count)).rounded())
+    }
+
+    private func wordRange(in text: String, around offset: Int) -> NSRange {
+        let ns = text as NSString
+        guard ns.length > 0 else { return NSRange(location: 0, length: 0) }
+        var start = min(max(offset, 0), ns.length - 1)
+        var end = start
+        let separators = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+        func isSeparator(_ i: Int) -> Bool {
+            guard let scalar = UnicodeScalar(ns.character(at: i)) else { return true }
+            return separators.contains(scalar)
+        }
+        if isSeparator(start) {
+            return NSRange(location: start, length: 1)
+        }
+        while start > 0 && !isSeparator(start - 1) { start -= 1 }
+        while end < ns.length && !isSeparator(end) { end += 1 }
+        return NSRange(location: start, length: max(end - start, 1))
+    }
+
+    // MARK: - Edit menu (نسخ / ترجمة)
+
+    func editMenuInteraction(_ interaction: UIEditMenuInteraction,
+                             menuFor configuration: UIEditMenuConfiguration,
+                             suggestedActions: [UIMenuElement]) -> UIMenu? {
+        guard let text = selectedText, !text.isEmpty else { return nil }
+        let copy = UIAction(title: "نسخ", image: UIImage(systemName: "doc.on.doc")) { _ in
+            UIPasteboard.general.string = text
+        }
+        let translate = UIAction(title: "ترجمة", image: UIImage(systemName: "character.book.closed")) { [weak self] _ in
+            self?.onTranslateRequest?(text)
+        }
+        return UIMenu(children: [copy, translate])
     }
 
     private func rebuild() {
         for view in subviews { view.removeFromSuperview() }
+        lineTextViews = []
+        builtLineIndices = []
+        selectedLineIndex = nil
         guard !lines.isEmpty else { return }
-        for line in lines {
+        for (lineIndex, line) in lines.enumerated() {
             let rect = pageRect(for: line)
             guard rect.width > 8, rect.height > 6 else { continue }
             let textView = UITextView(frame: rect)
@@ -609,6 +707,7 @@ final class HiddenTextLayerView: UIView {
             textView.isEditable = false
             textView.isSelectable = true
             textView.isScrollEnabled = false
+            textView.isUserInteractionEnabled = false
             textView.showsVerticalScrollIndicator = false
             textView.showsHorizontalScrollIndicator = false
             textView.textContainerInset = .zero
@@ -623,15 +722,13 @@ final class HiddenTextLayerView: UIView {
             textView.semanticContentAttribute = arabic ? .forceRightToLeft : .forceLeftToRight
             textView.textAlignment = arabic ? .right : .left
             addSubview(textView)
+            lineTextViews.append(textView)
+            builtLineIndices.append(lineIndex)
         }
     }
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        guard interactive else { return nil }
-        for view in subviews.reversed() where view.frame.contains(point) {
-            return view.hitTest(convert(point, to: view), with: event) ?? view
-        }
-        return nil
+        nil
     }
 }
 
@@ -704,6 +801,29 @@ enum HiddenOCRRecognizer {
         return nil
     }
 
+    /// تجهيز مسبق لصفحة مجاورة قبل الوصول إليها: معاينتها وسطور
+    /// OCR في الذاكرة، فيكون تقليب الصفحات فورياً بلا انتظار.
+    static func prefetch(background: BoardPageBackground, pageSize: BoardPageSize) {
+        guard let data = background.pdfData ?? (background.kind == .plain ? nil : background.imageData) else { return }
+        let previewKey = "preview-\(data.cheapKey)"
+        if RenderCache.shared.peek(previewKey) == nil {
+            DispatchQueue.global(qos: .utility).async {
+                if let image = renderPreview(background: background, pageSize: pageSize) {
+                    RenderCache.shared.store(image.preparingForDisplay() ?? image, key: previewKey)
+                }
+            }
+        }
+        if let key = HiddenOCRStore.key(for: background),
+           HiddenOCRStore.shared.lines(forKey: key) == nil {
+            ocrQueue.async {
+                guard let cg = renderForOCR(background: background, pageSize: pageSize) else { return }
+                recognise(cgImage: cg) { lines in
+                    HiddenOCRStore.shared.store(lines, forKey: key)
+                }
+            }
+        }
+    }
+
     /// معاينة فورية للصفحة الأصلية كما هي بلا أي معالجة أو فلتر، تُرسم
     /// مرة واحدة في الخلفية وتُخزَّن، وتظهر تحت الرسم المبلّط حتى تكتمل
     /// بلاطاته بالجودة الكاملة فتغطيها. الغرض سرعة ظهور المحتوى فقط؛
@@ -752,8 +872,8 @@ final class BoardCanvasHostView: UIView {
     let shapeHandles = ShapeHandlesOverlay()
     let eraserCursorView = UIView()
     private(set) var currentPageSize = BoardPageSize.a4
-    private var appliedBackgroundData: Data?
-    private var appliedPDFData: Data?
+    private var appliedBackgroundKey: String?
+    private var appliedPDFKey: String?
     
     private let marginMaskLayer = CAShapeLayer()
     
@@ -832,22 +952,24 @@ final class BoardCanvasHostView: UIView {
     func applyBackground(_ background: BoardPageBackground) {
         backgroundView.pageBackgroundKind = background.kind
         prepareHiddenTextLayer(background)
-        if background.pdfData != appliedPDFData {
-            appliedPDFData = background.pdfData
+        let pdfKey = background.pdfData?.cheapKey
+        if pdfKey != appliedPDFKey {
+            appliedPDFKey = pdfKey
             backgroundView.pdfPage = background.pdfData.flatMap { PDFDocument(data: $0)?.page(at: 0) }
         }
         updatePreview(background)
         importedImageView.isHidden = true
         let data = (background.kind == .plain || backgroundView.pdfPage != nil) ? nil : background.imageData
-        guard data != appliedBackgroundData else { return }
-        appliedBackgroundData = data
+        let dataKey = data?.cheapKey
+        guard dataKey != appliedBackgroundKey else { return }
+        appliedBackgroundKey = dataKey
         guard let data else {
             backgroundView.importedImage = nil
             return
         }
         // الصورة الأصلية كما هي، بلا أي تحسين أو فلتر. فكّها خارج الخيط
         // الرئيسي حتى لا تتجمد الصفحة، والمعاينة تغطي الانتظار.
-        let key = "bg-\(data.count)-\(data.hashValue)-\(data.suffix(512).hashValue)"
+        let key = "bg-\(data.cheapKey)"
         if let cached = RenderCache.shared.peek(key) {
             backgroundView.importedImage = cached
             return
@@ -858,7 +980,7 @@ final class BoardCanvasHostView: UIView {
             let ready = image.preparingForDisplay() ?? image
             RenderCache.shared.store(ready, key: key)
             DispatchQueue.main.async {
-                guard let self, self.appliedBackgroundData == data else { return }
+                guard let self, self.appliedBackgroundKey == dataKey else { return }
                 self.backgroundView.importedImage = ready
             }
         }
@@ -875,7 +997,7 @@ final class BoardCanvasHostView: UIView {
             previewImageView.isHidden = true
             return
         }
-        let key = "preview-\(data.count)-\(data.hashValue)-\(data.suffix(512).hashValue)"
+        let key = "preview-\(data.cheapKey)"
         guard key != previewKey else { return }
         previewKey = key
         previewImageView.isHidden = false
@@ -937,10 +1059,6 @@ final class BoardCanvasHostView: UIView {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
 
-    func setHiddenTextInteractive(_ interactive: Bool) {
-        hiddenTextLayer.interactive = interactive
-    }
-
     func applyPageSize(_ pageSize: BoardPageSize) {
         guard currentPageSize != pageSize else { return }
         currentPageSize = pageSize
@@ -978,7 +1096,7 @@ final class BoardCanvasHostView: UIView {
         // ضبابية. الآن: دقة دقيقة بسقف 10، وبلاطة ~512px خلفية،
         // وإعادة رسم عند استقرار التكبير (كل تغيير حقيقي في العرض).
         let screenScale = window?.windowScene?.screen.scale ?? UIScreen.main.scale
-        let target = min(max(screenScale * max(displayScale, 1), screenScale), 10)
+        let target = min(max(screenScale * max(displayScale, 1), screenScale), 8)
         guard abs(backgroundView.contentScaleFactor - target) > 0.2 else { return }
         if let tiled = backgroundView.layer as? CATiledLayer {
             let tile = min(max(512 / target, 64), 256)
@@ -1055,6 +1173,8 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
     var onLongPress: ((CGPoint) -> Void)? = nil
     /// سحب التحديد بالإصبع أو بقلم Apple Pencil أثناء أداة التحديد: (نقطة البداية، النقطة الحالية، انتهى؟) بإحداثيات الصفحة.
     var onSelectionDrag: ((CGPoint, CGPoint, Bool) -> Void)? = nil
+    /// ترجمة نص OCR حدّده عمر بإصبعه بالضغط المطوّل.
+    var onTranslateRequest: ((String) -> Void)? = nil
     
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
     
@@ -1130,7 +1250,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             if host.canvasView.isUserInteractionEnabled { host.canvasView.isUserInteractionEnabled = false }
         }
         if effectiveTool != .pen { host.shapeHandles.hide() }
-        host.setHiddenTextInteractive(false)
+        host.hiddenTextLayer.onTranslateRequest = coordinator.parent.onTranslateRequest
         
         coordinator.syncGestures(host: host, tool: effectiveTool, fingerDrawing: fingerDrawing)
         coordinator.lastTool = effectiveTool
@@ -1149,6 +1269,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         var pendingWork: DispatchWorkItem?
         
         private let eraserPress = UILongPressGestureRecognizer()
+        private let textSelectPress = UILongPressGestureRecognizer()
         private let selectPress = UILongPressGestureRecognizer()
         private let selectionPan = UIPanGestureRecognizer()
         private let highlighterGesture = ImmediateStrokeGestureRecognizer()
@@ -1198,6 +1319,16 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             eraserPress.delegate = self
             host.addGestureRecognizer(eraserPress)
             
+            // ضغط مطوّل بالإصبع على نص مطبوع = تحديد OCR وترجمة،
+            // كما في FreeNotes. الإصبع لا يرسم ولا يحرّك شيئاً آخر.
+            textSelectPress.addTarget(self, action: #selector(handleTextSelectPress(_:)))
+            textSelectPress.minimumPressDuration = 0.45
+            textSelectPress.allowableMovement = 12
+            textSelectPress.cancelsTouchesInView = true
+            textSelectPress.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            textSelectPress.delegate = self
+            host.addGestureRecognizer(textSelectPress)
+
             selectPress.addTarget(self, action: #selector(handleSelectPress(_:)))
             selectPress.minimumPressDuration = 0.5
             selectPress.allowableMovement = 10
@@ -1211,7 +1342,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             selectionPan.maximumNumberOfTouches = 1
             selectionPan.minimumNumberOfTouches = 1
             selectionPan.cancelsTouchesInView = false
-            selectionPan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue), NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+            selectionPan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
             selectionPan.delegate = self
             selectionPan.isEnabled = false
             host.addGestureRecognizer(selectionPan)
@@ -1261,8 +1392,14 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 // التحديد لخط اليد بالقلم فقط، ويبدأ حتى فوق النص المطبوع.
                 return true
             }
+            if gestureRecognizer === textSelectPress {
+                guard let host else { return false }
+                return host.hiddenTextLayer.containsLine(at: textSelectPress.location(in: host))
+            }
             guard gestureRecognizer === eraserPress, let host else { return true }
             let point = eraserPress.location(in: host)
+            // فوق نص مطبوع: الضغط المطوّل للتحديد والترجمة لا للممحاة.
+            if host.hiddenTextLayer.containsLine(at: point) { return false }
             return !host.shapeHandles.isOverHandle(point) && !host.shapeHandles.isOverBody(point)
         }
         
@@ -1306,6 +1443,23 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             }
         }
         
+        @objc private func handleTextSelectPress(_ gesture: UILongPressGestureRecognizer) {
+            guard let host else { return }
+            let point = gesture.location(in: host)
+            switch gesture.state {
+            case .began:
+                host.hiddenTextLayer.beginSelection(at: point)
+            case .changed:
+                host.hiddenTextLayer.extendSelection(to: point)
+            case .ended:
+                host.hiddenTextLayer.finishSelection()
+            case .cancelled, .failed:
+                host.hiddenTextLayer.endSelection()
+            default:
+                break
+            }
+        }
+
         @objc private func handleSelectPress(_ gesture: UILongPressGestureRecognizer) {
             guard gesture.state == .began, let host else { return }
             parent.onLongPress?(gesture.location(in: host))

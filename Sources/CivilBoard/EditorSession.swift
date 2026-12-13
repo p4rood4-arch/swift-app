@@ -98,6 +98,16 @@ final class EditorSession: ObservableObject {
         UserDefaults.standard.removeObject(forKey: key)
     }
     
+    /// ملف نسخة احتياطية بجانب ملف المستندات: لا يُكتب فوق الأصل
+    /// أبداً قبل حفظ نسخة منه، حتى لا يضيع عمل عمر عند أي خلل.
+    private var documentsBackupURL: URL {
+        documentsFolderURL.appendingPathComponent(fileName + ".bak", isDirectory: false)
+    }
+
+    /// صار التحميل فاشلاً مرة ووجدنا ملفاً غير فارغ: نمنع الحفظ
+    /// الفارغ من مسحه حتى يستعيد عمر ملفاته أو يبدأ من جديد عمداً.
+    private var loadFailedWithExistingFile = false
+
     func load() {
         do {
             try ensureFolders()
@@ -105,28 +115,60 @@ final class EditorSession: ObservableObject {
                 resetToEmpty()
                 return
             }
-            
+
             let data = try Data(contentsOf: documentsFileURL)
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
-            let loaded = try decoder.decode([BoardDocument].self, from: data)
-            
+            let loaded: [BoardDocument]
+            if let full = try? decoder.decode([BoardDocument].self, from: data) {
+                loaded = full
+            } else {
+                // إنقاذ جزئي: مستند واحد تالف أو حقل جديد لا يمسح
+                // مكتبة عمر كلها؛ ننقذ كل مستند يفكّ بنجاح.
+                loaded = Self.salvageDocuments(from: data, decoder: decoder)
+                if loaded.isEmpty && data.count > 64 {
+                    // الملف موجود وغير فارغ لكنه لا يُقرأ: احفظه كما هو
+                    // بنسخة مؤرخة ولا تمسحه، وامنع الحفظ الفارغ فوقه.
+                    loadFailedWithExistingFile = true
+                    let stamp = Int(Date().timeIntervalSince1970)
+                    let preserved = documentsFolderURL.appendingPathComponent(fileName + ".corrupt-\(stamp)")
+                    try? FileManager.default.copyItem(at: documentsFileURL, to: preserved)
+                    print("CivilBoard load failed, preserved original at", preserved.lastPathComponent)
+                }
+            }
+
             documents = loaded
             for index in documents.indices {
                 if documents[index].pages.isEmpty { documents[index].pages = [BoardPageData()] }
                 documents[index].renumberPages()
             }
-            
+
             activeDocumentID = documents.first?.id
             secondaryDocumentID = documents.dropFirst().first?.id ?? documents.first?.id
             activePageIndex = 0
             secondaryPageIndex = 0
         } catch {
             print("CivilBoard load failed:", error.localizedDescription)
+            if FileManager.default.fileExists(atPath: documentsFileURL.path) {
+                loadFailedWithExistingFile = true
+            }
             resetToEmpty()
         }
     }
-    
+
+    private static func salvageDocuments(from data: Data, decoder: JSONDecoder) -> [BoardDocument] {
+        guard let raw = try? JSONSerialization.jsonObject(with: data),
+              let array = raw as? [Any] else { return [] }
+        var salvaged: [BoardDocument] = []
+        for element in array {
+            guard JSONSerialization.isValidJSONObject(element),
+                  let elementData = try? JSONSerialization.data(withJSONObject: element),
+                  let document = try? decoder.decode(BoardDocument.self, from: elementData) else { continue }
+            salvaged.append(document)
+        }
+        return salvaged
+    }
+
     private func resetToEmpty() {
         documents = []
         activeDocumentID = nil
@@ -140,18 +182,27 @@ final class EditorSession: ObservableObject {
     }
     
     func save() {
+        // حماية من المسح: تحميل فاشل + لا مستندات = لا نكتب فوق
+        // ملف عمر الأصلي أبداً.
+        if loadFailedWithExistingFile && documents.isEmpty { return }
         do {
             try ensureFolders()
+            // نسخة احتياطية من آخر ملف سليم قبل أي كتابة فوقه.
+            if FileManager.default.fileExists(atPath: documentsFileURL.path) {
+                try? FileManager.default.removeItem(at: documentsBackupURL)
+                try? FileManager.default.copyItem(at: documentsFileURL, to: documentsBackupURL)
+            }
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(documents)
             try data.write(to: documentsFileURL, options: [.atomic])
+            if !documents.isEmpty { loadFailedWithExistingFile = false }
         } catch {
             print("CivilBoard save failed:", error.localizedDescription)
         }
     }
-    
+
     func scheduleSave() {
         saveWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in Task { @MainActor in self?.save() } }

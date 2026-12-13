@@ -447,6 +447,12 @@ final class LibraryStore: ObservableObject {
         let manager = FileManager.default
         do {
             try manager.createDirectory(at: rootURL, withIntermediateDirectories: true)
+            // نسخة احتياطية من الفهرس قبل الكتابة فوقه.
+            let backupURL = rootURL.appendingPathComponent("CivilBoardLibrary.json.bak")
+            if manager.fileExists(atPath: indexURL.path) {
+                try? manager.removeItem(at: backupURL)
+                try? manager.copyItem(at: indexURL, to: backupURL)
+            }
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -460,13 +466,61 @@ final class LibraryStore: ObservableObject {
     private func load() {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        let candidates = [indexURL, legacyIndexURL]
+        let backupURL = rootURL.appendingPathComponent("CivilBoardLibrary.json.bak")
+        let candidates = [indexURL, backupURL, legacyIndexURL]
         for url in candidates {
-            guard let data = try? Data(contentsOf: url), let decoded = try? decoder.decode([LibraryItem].self, from: data) else { continue }
-            items = decoded
-            if url == legacyIndexURL { save() }
-            return
+            guard let data = try? Data(contentsOf: url) else { continue }
+            if let decoded = try? decoder.decode([LibraryItem].self, from: data) {
+                items = decoded
+                break
+            }
+            // إنقاذ جزئي: عنصر واحد تالف لا يمسح المكتبة كلها.
+            let salvaged = Self.salvageItems(from: data, decoder: decoder)
+            if !salvaged.isEmpty {
+                items = salvaged
+                break
+            }
         }
-        items = []
+        recoverOrphanPDFs()
+    }
+
+    private static func salvageItems(from data: Data, decoder: JSONDecoder) -> [LibraryItem] {
+        guard let raw = try? JSONSerialization.jsonObject(with: data),
+              let array = raw as? [Any] else { return [] }
+        var salvaged: [LibraryItem] = []
+        for element in array {
+            guard JSONSerialization.isValidJSONObject(element),
+                  let elementData = try? JSONSerialization.data(withJSONObject: element),
+                  let item = try? decoder.decode(LibraryItem.self, from: elementData) else { continue }
+            salvaged.append(item)
+        }
+        return salvaged
+    }
+
+    /// استرجاع الملفات اليتيمة: أي PDF موجود على القرص وغير موجود
+    /// في الفهرس (ضاع الفهرس أو تلف) يعود للمكتبة تلقائياً بدل أن
+    /// يظنه عمر محذوفاً. لا نحذف ملفات المستخدم أبداً من هنا.
+    private func recoverOrphanPDFs() {
+        let manager = FileManager.default
+        let knownNames = Set(items.compactMap { $0.fileName })
+        var recovered = false
+        for directory in [pdfDirectory, legacyFilesDirectory] {
+            guard let names = try? manager.contentsOfDirectory(atPath: directory.path) else { continue }
+            for name in names where name.lowercased().hasSuffix(".pdf") && !knownNames.contains(name) {
+                var display = (name as NSString).deletingPathExtension
+                // أسماء التخزين تبدأ بـ UUID- : نزيلها من اسم العرض.
+                if display.count > 37, display[display.index(display.startIndex, offsetBy: 36)] == "-" {
+                    display = String(display.dropFirst(37))
+                }
+                let item = LibraryItem(kind: .pdf,
+                                       name: uniqueName(display.isEmpty ? "ملف مسترجع" : display, in: nil),
+                                       parentID: nil,
+                                       sortIndex: nextSortIndex(in: nil),
+                                       fileName: name)
+                items.append(item)
+                recovered = true
+            }
+        }
+        if recovered { scheduleSave() }
     }
 }

@@ -3,6 +3,8 @@ import UIKit
 // MARK: - Render cache
 
 /// Cache for decoded images and thumbnails so they are not decoded or redrawn on every frame.
+/// الحدّ مقصود صغيراً: حدّ ٦٠٠MB السابق مع معاينات صفحات كاملة كان
+/// يدفع النظام لقتل التطبيق بضغط الذاكرة (كراش مجهول عند عمر).
 final class RenderCache: @unchecked Sendable {
 
     static let shared = RenderCache()
@@ -10,8 +12,14 @@ final class RenderCache: @unchecked Sendable {
     private let cache = NSCache<NSString, UIImage>()
 
     private init() {
-        cache.countLimit = 400
-        cache.totalCostLimit = 600 * 1024 * 1024
+        cache.countLimit = 80
+        cache.totalCostLimit = 128 * 1024 * 1024
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil, queue: nil
+        ) { [weak self] _ in
+            self?.cache.removeAllObjects()
+        }
     }
 
     func image(_ key: String, make: () -> UIImage?) -> UIImage? {
@@ -34,5 +42,25 @@ final class RenderCache: @unchecked Sendable {
 
     func removeAll() {
         cache.removeAllObjects()
+    }
+}
+
+extension Data {
+    /// مفتاح رخيص لبيانات كبيرة (PDF/صورة صفحة): الحجم + عيّنة من
+    /// البداية والنهاية. hashValue الكامل على ميغابايتات عند كل تحديث
+    /// واجهة كان يبطئ تقليب الصفحات بلا داعٍ.
+    var cheapKey: String {
+        let n = count
+        guard n > 0 else { return "0" }
+        var sample: UInt64 = UInt64(n) &* 1099511628211
+        let take = min(n, 256)
+        withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            for i in 0..<take {
+                sample = (sample ^ UInt64(bytes[i])) &* 1099511628211
+                sample = (sample ^ UInt64(bytes[n - 1 - i])) &* 1099511628211
+            }
+        }
+        return "\(n)-\(sample)"
     }
 }
