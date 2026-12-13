@@ -168,7 +168,7 @@ struct BoardPageEditor: View {
                     }
                     .padding(.horizontal, 14).padding(.vertical, 8)
                     .background(Color(uiColor: .secondarySystemBackground))
-                    GlobalKeyboardView(text: $cellDraft, title: "خلية الجدول", usesBindingOnly: true, showsFormatBar: false) {
+                    GlobalKeyboardView(text: $cellDraft, title: "خلية الجدول", usesBindingOnly: true, showsFormatBar: false, fixedScreenSize: true) {
                         finishCellEditing()
                     }
                 }

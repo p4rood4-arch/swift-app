@@ -71,6 +71,9 @@ struct GlobalKeyboardView: View {
     /// وضع المحادثة: الكتابة في النص المربوط فقط، لا في صفحة الملف.
     var usesBindingOnly: Bool = false
     var showsFormatBar: Bool = true
+    /// حجم ثابت بعرض الشاشة كاملة: لا يصغر ولا يتحرك مهما تغيّر
+    /// حجم النافذة العائمة أو الحاوية حوله (طلب عمر).
+    var fixedScreenSize: Bool = false
     let onDone: () -> Void
 
     @AppStorage("CivilBoard.KeyboardArabic") private var isArabic = true
@@ -181,7 +184,7 @@ struct GlobalKeyboardView: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let s: CGFloat = proxy.size.width / 2576
+            let s: CGFloat = (fixedScreenSize ? UIScreen.main.bounds.width : proxy.size.width) / 2576
             VStack(spacing: 18 * s) {
                 if equationMode {
                     equationPanel(s)
@@ -215,7 +218,9 @@ struct GlobalKeyboardView: View {
                 }
             }
         }
-        .aspectRatio(2576.0 / designHeight, contentMode: .fit)
+        .frame(width: fixedScreenSize ? UIScreen.main.bounds.width : nil,
+               height: fixedScreenSize ? UIScreen.main.bounds.width * designHeight / 2576 : nil)
+        .aspectRatio(fixedScreenSize ? nil : 2576.0 / designHeight, contentMode: .fit)
         .background(Color(uiColor: .systemGray5))
         .ignoresSafeArea(.container, edges: .horizontal)
         .environment(\.layoutDirection, .leftToRight)

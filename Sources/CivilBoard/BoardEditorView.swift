@@ -282,22 +282,29 @@ struct BoardEditorView: View {
                 }
             }
             .clipped()
-            
-            // تظهر الكيبورد هنا فوق الشريط السفلي
+            // مساحة ثابتة أسفل المحرر بقدر الكيبورد حتى لا يغطي الصفحة.
             if activeTextId != nil {
-                GlobalKeyboardView(text: $activeTextString) {
-                    commitPageText()
-                }
-                .ignoresSafeArea(.container, edges: .bottom)
-                .transition(.move(edge: .bottom))
-                .zIndex(100)
+                Color.clear.frame(height: UIScreen.main.bounds.width * 776 / 2576)
             }
-            
-            // الكيبورد يحل مكان الشريط السفلي ويلتصق بأسفل الشاشة؛ يعود الشريط عند إغلاق الكيبورد
+
+            // الشريط السفلي يعود عند إغلاق الكيبورد
             if activeTextId == nil { bottomToolbar }
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .overlay { museWindowOverlay }
+        // الكيبورد ثابت أسفل الشاشة بحجم ثابت فوق النوافذ العائمة:
+        // فتح نافذة أو تصغيرها لا يحرّكه ولا يصغّره أبداً.
+        .overlay(alignment: .bottom) {
+            if activeTextId != nil {
+                GlobalKeyboardView(text: $activeTextString, fixedScreenSize: true) {
+                    commitPageText()
+                }
+                .frame(maxWidth: .infinity)
+                .ignoresSafeArea(.container, edges: .bottom)
+                .transition(.move(edge: .bottom))
+                .zIndex(300)
+            }
+        }
         .preferredColorScheme(.light)
         .environment(\.layoutDirection, .rightToLeft)
         .onReceive(NotificationCenter.default.publisher(for: .civilBoardSplitControl)) { note in
