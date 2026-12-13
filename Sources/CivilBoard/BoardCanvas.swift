@@ -66,7 +66,11 @@ final class BackgroundView: UIView {
             // 512pt × دقة 24 = بلاطة 12288px تتجاوز حد القوام فتُخفَّض.
             tiled.levelsOfDetail = 1
             tiled.levelsOfDetailBias = 0
-            tiled.tileSize = CGSize(width: 128, height: 128)
+            // حجم بلاطة ثابت لا يتغيّر أبداً بعد الإنشاء: تغيير tileSize
+            // أو contentsScale أثناء وجود بلاطات مرسومة يجعل النظام
+            // يركّب بلاطات قديمة بهندسة مختلفة فوق الصفحة = بقع منزاحة
+            // من محتوى الصفحة نفسها (شاهدها عمر ٢٠٢٦-١٢-١٣).
+            tiled.tileSize = CGSize(width: 256, height: 256)
         }
         contentScaleFactor = UIScreen.main.scale * 2
         layer.contentsScale = contentScaleFactor
@@ -74,7 +78,15 @@ final class BackgroundView: UIView {
         layer.minificationFilter = .trilinear
     }
     
+    /// CATiledLayer يرسم البلاطات بالتوازي على خيوط متعددة، ورسم
+    /// صفحة PDF نفسها (pdfPage.draw) بالتوازي غير آمن: ينتج بقعاً
+    /// مستطيلة منزاحة من محتوى الصفحة فوق مواضع خاطئة. القفل
+    /// يسرّب رسم البلاطات واحداً تلو الآخر فتخرج الصفحة أصلية تماماً.
+    private let drawLock = NSLock()
+
     override func draw(_ rect: CGRect) {
+        drawLock.lock()
+        defer { drawLock.unlock() }
         super.draw(rect)
         guard let context = UIGraphicsGetCurrentContext() else { return }
         context.interpolationQuality = .high
@@ -118,11 +130,20 @@ final class BackgroundView: UIView {
         let sy = CGFloat(cg.height) / max(pageRect.height, 1)
         let src = CGRect(x: rect.minX * sx, y: rect.minY * sy,
                          width: rect.width * sx, height: rect.height * sy)
-        guard let crop = cg.cropping(to: src.integral) else { return }
+        // قصّ داخل حدود الصورة فقط، ورسم الجزء المقصوص في موضعه
+        // الصحيح من البلاطة بلا تمديد: بلاطة تتجاوز حافة الصفحة كانت
+        // تُمدّد قصاصتها على البلاطة كلها فتنزاح الصورة عن أصلها.
+        let imageBounds = CGRect(x: 0, y: 0, width: cg.width, height: cg.height)
+        let clipped = src.intersection(imageBounds)
+        guard !clipped.isNull, !clipped.isEmpty,
+              let crop = cg.cropping(to: clipped.integral.intersection(imageBounds)) else { return }
+        let dest = CGRect(x: rect.minX + (clipped.minX - src.minX) / sx,
+                          y: rect.minY + (clipped.minY - src.minY) / sy,
+                          width: clipped.width / sx, height: clipped.height / sy)
         context.saveGState()
-        context.translateBy(x: rect.minX, y: rect.maxY)
+        context.translateBy(x: dest.minX, y: dest.maxY)
         context.scaleBy(x: 1, y: -1)
-        context.draw(crop, in: CGRect(x: 0, y: 0, width: rect.width, height: rect.height))
+        context.draw(crop, in: CGRect(x: 0, y: 0, width: dest.width, height: dest.height))
         context.restoreGState()
     }
 
@@ -1098,10 +1119,8 @@ final class BoardCanvasHostView: UIView {
         let screenScale = window?.windowScene?.screen.scale ?? UIScreen.main.scale
         let target = min(max(screenScale * max(displayScale, 1), screenScale), 8)
         guard abs(backgroundView.contentScaleFactor - target) > 0.2 else { return }
-        if let tiled = backgroundView.layer as? CATiledLayer {
-            let tile = min(max(512 / target, 64), 256)
-            tiled.tileSize = CGSize(width: tile, height: tile)
-        }
+        // لا تغيير لحجم البلاطة هنا أبداً (ثابت عند الإنشاء): تغييره
+        // مع بلاطات قائمة يركّب بلاطات قديمة بهندسة خاطئة فوق الصفحة.
         for view in [backgroundView, canvasView, importedImageView, shapeHandles] as [UIView] {
             let vTarget = view === backgroundView ? target : min(target, screenScale * 3)
             view.contentScaleFactor = vTarget
@@ -1113,6 +1132,9 @@ final class BoardCanvasHostView: UIView {
         }
         layer.contentsScale = target
         layer.shouldRasterize = false
+        // إبطال كامل لكل البلاطات عند تغيّر الدقة حتى لا تبقى بلاطة
+        // مرسومة بالدقة القديمة مركّبة فوق الصفحة.
+        backgroundView.layer.setNeedsDisplay()
         backgroundView.setNeedsDisplay()
     }
     

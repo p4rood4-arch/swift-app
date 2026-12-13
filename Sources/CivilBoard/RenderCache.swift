@@ -52,14 +52,20 @@ extension Data {
     var cheapKey: String {
         let n = count
         guard n > 0 else { return "0" }
+        // عيّنة موزّعة على البيانات كلها لا البداية والنهاية فقط:
+        // صفحات PDF المفردة تتشابه في الترويسة والذيل، فعيّنة الطرفين
+        // قد تصطدم بين صفحتين مختلفتين فتُعرض معاينة صفحة مكان أخرى.
         var sample: UInt64 = UInt64(n) &* 1099511628211
-        let take = Swift.min(n, 256)
+        let samples = Swift.min(n, 4096)
+        let stride = Swift.max(n / samples, 1)
         withUnsafeBytes { raw in
             let bytes = raw.bindMemory(to: UInt8.self)
-            for i in 0..<take {
+            var i = 0
+            while i < n {
                 sample = (sample ^ UInt64(bytes[i])) &* 1099511628211
-                sample = (sample ^ UInt64(bytes[n - 1 - i])) &* 1099511628211
+                i += stride
             }
+            sample = (sample ^ UInt64(bytes[n - 1])) &* 1099511628211
         }
         return "\(n)-\(sample)"
     }
