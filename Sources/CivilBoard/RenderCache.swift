@@ -53,7 +53,7 @@ extension Data {
         let n = count
         guard n > 0 else { return "0" }
         var sample: UInt64 = UInt64(n) &* 1099511628211
-        let take = min(n, 256)
+        let take = Swift.min(n, 256)
         withUnsafeBytes { raw in
             let bytes = raw.bindMemory(to: UInt8.self)
             for i in 0..<take {
