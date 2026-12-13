@@ -90,7 +90,7 @@ jobs:
             -configuration Debug \
             -destination "id=$SIMULATOR_UDID" \
             -derivedDataPath DerivedData \
-            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO \
             2>&1 | tee build.log
 
       - name: Launch and smoke-test in simulator
@@ -103,7 +103,7 @@ jobs:
             -destination "id=$SIMULATOR_UDID" \
             -derivedDataPath DerivedData \
             -resultBundlePath TestResults.xcresult \
-            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO \
             2>&1 | tee test.log
 
       - name: Upload logs and test results
