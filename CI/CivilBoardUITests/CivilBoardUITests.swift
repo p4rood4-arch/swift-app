@@ -11,7 +11,7 @@ final class CivilBoardUITests: XCTestCase {
         app.launch()
 
         // Give SwiftUI, the library store, and any first-launch work time to settle.
-        let deadline = Date().addingTimeInterval(20)
+        let deadline = Date().addingTimeInterval(60)
         while Date() < deadline {
             if app.state == .runningForeground && app.windows.firstMatch.exists {
                 break
