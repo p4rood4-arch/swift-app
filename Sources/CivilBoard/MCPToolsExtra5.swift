@@ -232,10 +232,13 @@ extension MCPTools {
             y = min(y, writable.maxY - fontSize)
             usedY.append(y)
             let arabic = isArabicText(text)
+            // ارتفاع يكفي النص الطويل ملتفاً بدل سطر واحد يقصّ الترجمة.
+            let charsPerLine = max(writable.width / (fontSize * 0.55), 10)
+            let estLines = max(ceil(CGFloat(text.count) / charsPerLine), 1)
             var box = BoardText(text: text,
                                 rect: CGRect(x: writable.minX, y: y,
                                              width: writable.width,
-                                             height: fontSize * 1.6),
+                                             height: fontSize * 1.6 * estLines),
                                 languageCode: arabic ? "ar" : "en",
                                 fontSize: fontSize, isItalic: !arabic)
             box.styleRuns.append(TextStyleRun(
@@ -257,18 +260,25 @@ extension MCPTools {
         }
         session.save()
         if animate {
-            // كل ترجمة تُكتب حية أمام عمر واحدة تلو الأخرى بإيقاع النطق.
+            // الكتابة الحية في الخلفية: النتيجة تصل Muse فوراً ولا تنتظر
+            // نهاية التحريك (كان يصل لعشرات الثواني فيبدو الربط صامتاً ميتاً).
             let perBox = doubleArg(args, "seconds").map {
                 max($0 / Double(boxes.count), 0.5)
             }
-            for i in boxes.indices {
-                await liveWriteBox(session: session, documentID: doc.id,
-                                   pageIndex: index, box: boxes[i],
-                                   fullText: fullTexts[i], mode: .typed,
-                                   seconds: perBox,
-                                   pace: doubleArg(args, "pace") ?? 1.4,
-                                   lineSpacing: page.lineSpacing,
-                                   pageSize: page.pageSize)
+            let pace = doubleArg(args, "pace") ?? 1.4
+            let lineSpacing = page.lineSpacing
+            let pageSize = page.pageSize
+            let documentID = doc.id
+            Task { @MainActor in
+                for i in boxes.indices {
+                    await liveWriteBox(session: session, documentID: documentID,
+                                       pageIndex: index, box: boxes[i],
+                                       fullText: fullTexts[i], mode: .typed,
+                                       seconds: perBox,
+                                       pace: pace,
+                                       lineSpacing: lineSpacing,
+                                       pageSize: pageSize)
+                }
             }
         }
         return "كتبت \(boxes.count) ترجمة/شرحاً صغيراً حياً أمام عمر (خط \(Int(fontSize))) تحت سطورها "

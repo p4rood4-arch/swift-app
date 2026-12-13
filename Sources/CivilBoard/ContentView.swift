@@ -97,6 +97,7 @@ struct ContentView: View {
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
                 MCPServerManager.shared.startIfPreviouslyEnabled()
+                MuseRelayManager.shared.foreground()
                 LibraryIndexer.shared.schedule(session: session)
             }
             else { session.save(); library.save() }

@@ -2871,6 +2871,10 @@ final class MuseRelayManager: ObservableObject {
     @Published private(set) var statusMessage = "الربط التلقائي متوقف"
 
     private var streamTask: Task<Void, Never>?
+    private var heartbeatTask: Task<Void, Never>?
+    /// آخر سطر وصل من الخادم (أمر أو keepalive). إن تقادم فالاتصال ميت صامتاً
+    /// (نصف مفتوح بعد الخلفية/تبديل الشبكة) ويجب إعادة الاشتراك لا الانتظار.
+    private var lastLineAt = Date.distantPast
     private var seenMessageIDs: Set<String> = []
     private var seenMessageOrder: [String] = []
     private var lastMessageID: String?
@@ -2888,8 +2892,15 @@ final class MuseRelayManager: ObservableObject {
     }
 
     func start() {
-        guard streamTask == nil else { return }
+        startHeartbeatIfNeeded()
+        if streamTask != nil {
+            // مهمة موجودة لكن صامتة طويلاً = اتصال ميت لا يخطئ ولا يصل:
+            // أعد الاشتراك بدل اعتبار الربط حياً (سبب صمت 2026-12-13 مساءً).
+            if Date().timeIntervalSince(lastLineAt) > 45 { restartStream() }
+            return
+        }
         statusMessage = "جارٍ الاتصال بالربط التلقائي…"
+        lastLineAt = Date()
         streamTask = Task { @MainActor [weak self] in
             var backoff: UInt64 = 2
             while !Task.isCancelled {
@@ -2912,8 +2923,49 @@ final class MuseRelayManager: ObservableObject {
     func stop() {
         streamTask?.cancel()
         streamTask = nil
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
         isConnected = false
         statusMessage = "الربط التلقائي متوقف"
+    }
+
+    /// عودة التطبيق للمقدمة: انشر الحضور فوراً وأعد الاشتراك إن كان التيار صامتاً،
+    /// فالنظام يعلّق التطبيق في الخلفية ويموت الاتصال دون أي خطأ يصلنا.
+    func foreground() {
+        // لا تُحيِ ربطاً عطّله عمر أصلاً.
+        guard UserDefaults.standard.bool(forKey: "CivilBoard.MCP.Enabled") else { return }
+        start()
+        Task { @MainActor in await self.publishPresence() }
+    }
+
+    private func restartStream() {
+        streamTask?.cancel()
+        streamTask = nil
+        isConnected = false
+        start()
+    }
+
+    private func publishPresence() async {
+        await publish(["kind": "presence", "status": "online",
+                       "app": "CivilBoard",
+                       "time": ISO8601DateFormatter().string(from: Date())])
+    }
+
+    /// نبض حضور كل 25 ثانية ما دام التطبيق في المقدمة، ومراقب صمت:
+    /// ntfy يرسل keepalive كل ~45 ثانية، فصمت >90 ثانية يعني اتصالاً ميتاً.
+    private func startHeartbeatIfNeeded() {
+        guard heartbeatTask == nil else { return }
+        heartbeatTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 25_000_000_000)
+                guard let self, !Task.isCancelled, self.streamTask != nil else { continue }
+                if Date().timeIntervalSince(self.lastLineAt) > 90 {
+                    self.statusMessage = "صمت الربط طويلاً، إعادة اشتراك…"
+                    self.restartStream()
+                }
+                await self.publishPresence()
+            }
+        }
     }
 
     func restart() {
@@ -2931,7 +2983,7 @@ final class MuseRelayManager: ObservableObject {
         }
         guard let url = URL(string: urlString) else { return }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 180
+        request.timeoutInterval = 100
         request.setValue("CivilBoard", forHTTPHeaderField: "User-Agent")
         let (bytes, response) = try await URLSession.shared.bytes(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
@@ -2939,14 +2991,12 @@ final class MuseRelayManager: ObservableObject {
         }
         isConnected = true
         statusMessage = "متصل تلقائياً بـ Muse (بلا نفق)"
+        lastLineAt = Date()
         // الحضور لا يعطّل قراءة الأوامر: يُنشر بالتوازي مع بدء الاستماع.
-        Task { @MainActor in
-            await self.publish(["kind": "presence", "status": "online",
-                                "app": "CivilBoard",
-                                "time": ISO8601DateFormatter().string(from: Date())])
-        }
+        Task { @MainActor in await self.publishPresence() }
         for try await line in bytes.lines {
             if Task.isCancelled { return }
+            lastLineAt = Date()
             handleNtfyLine(line)
         }
     }
@@ -2979,7 +3029,7 @@ final class MuseRelayManager: ObservableObject {
             let arguments = payload["arguments"] as? [String: Any] ?? [:]
             Task { @MainActor in
                 do {
-                    let text = try await MCPTools.callTool(name: name, args: arguments)
+                    let text = try await self.callToolWithTimeout(name: name, arguments: arguments)
                     // أثناء الإشارة/التظليل يتحرك Muse في نافذة الاتصال كأنه يشرح بصوته.
                     if ["point_at_text", "highlight_text", "point_sequence", "move_pointer"].contains(name) {
                                 }
@@ -3034,6 +3084,24 @@ final class MuseRelayManager: ObservableObject {
         }
     }
 
+    /// مهلة قصوى لأي أداة: نتيجة (ولو خطأ مهلة) تصل Muse دائماً بدل صمت مفتوح.
+    private func callToolWithTimeout(name: String, arguments: [String: Any]) async throws -> String {
+        try await withThrowingTaskGroup(of: String.self) { group in
+            group.addTask { @MainActor in
+                try await MCPTools.callTool(name: name, args: arguments)
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: 120_000_000_000)
+                throw MCPToolError(message: "انتهت مهلة الأداة \(name) بعد 120 ثانية")
+            }
+            guard let result = try await group.next() else {
+                throw MCPToolError(message: "لا نتيجة من الأداة \(name)")
+            }
+            group.cancelAll()
+            return result
+        }
+    }
+
     private static func idString(_ value: Any?) -> String {
         if let string = value as? String { return string }
         if let number = value as? NSNumber { return number.stringValue }
@@ -3049,9 +3117,11 @@ final class MuseRelayManager: ObservableObject {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("CivilBoard", forHTTPHeaderField: "Title")
         request.httpBody = MCPServerManager.jsonData(payload)
-        // محاولة ثانية واحدة: نتيجة ضائعة تعني انتظاراً وإعادة من Muse (بطء محسوس).
-        for attempt in 0...1 {
-            if attempt == 1 { try? await Task.sleep(nanoseconds: 400_000_000) }
+        // ثلاث محاولات بتراجع: نتيجة ضائعة تعني انتظاراً وإعادة من Muse (بطء محسوس).
+        for attempt in 0...2 {
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(attempt) * 600_000_000)
+            }
             if let (_, response) = try? await URLSession.shared.data(for: request),
                let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
                 return
