@@ -4,8 +4,8 @@ import UIKit
 enum ToolbarItemID: String, CaseIterable, Identifiable {
     case pages, split, record, audioRecord, camera, insert, shapes, tables, select, pen, handwriting, highlighter, pointer, prev, next, settings, search, muse
     var id: String { rawValue }
-    var systemImage: String { switch self { case .pages: return "square.grid.2x2"; case .split: return "rectangle.split.1x2"; case .record: return "record.circle"; case .audioRecord: return AudioAnchorIcon.systemName; case .camera: return "camera"; case .insert: return "plus"; case .shapes: return "square.on.circle"; case .tables: return "tablecells"; case .search: return "magnifyingglass"; case .select: return "cursorarrow.rays"; case .pen: return "pencil.tip"; case .handwriting: return "scribble.variable"; case .highlighter: return "highlighter"; case .pointer: return "cursorarrow"; case .prev: return "chevron.backward"; case .next: return "chevron.forward"; case .settings: return "slider.horizontal.3"; case .muse: return "sparkles" } }
-    var displayName: String { switch self { case .pages: return "قائمة الصفحات"; case .split: return "تقسيم الشاشة"; case .record: return "تسجيل فيديو وصوت"; case .audioRecord: return "تسجيل صوتي"; case .camera: return "الكاميرا"; case .insert: return "إدراج"; case .shapes: return "الأشكال"; case .tables: return "الجداول"; case .search: return "بحث"; case .select: return "التحديد/الكتابة"; case .pen: return "القلم"; case .handwriting: return "خط اليد إلى نص"; case .highlighter: return "الهايلايتر"; case .pointer: return "الماوس"; case .prev: return "السابق"; case .next: return "التالي"; case .settings: return "إعدادات الصفحة"; case .muse: return "Muse (MCP)" } }
+    var systemImage: String { switch self { case .pages: return "square.grid.2x2"; case .split: return "rectangle.split.1x2"; case .record: return "record.circle"; case .audioRecord: return AudioAnchorIcon.systemName; case .camera: return "camera"; case .insert: return "plus"; case .shapes: return "square.on.circle"; case .tables: return "tablecells"; case .search: return "magnifyingglass"; case .select: return "cursorarrow.rays"; case .pen: return "pencil.tip"; case .handwriting: return "scribble.variable"; case .highlighter: return "highlighter"; case .pointer: return "cursorarrow.rays"; case .prev: return "chevron.backward"; case .next: return "chevron.forward"; case .settings: return "slider.horizontal.3"; case .muse: return "sparkles" } }
+    var displayName: String { switch self { case .pages: return "قائمة الصفحات"; case .split: return "تقسيم الشاشة"; case .record: return "تسجيل فيديو وصوت"; case .audioRecord: return "تسجيل صوتي"; case .camera: return "الكاميرا"; case .insert: return "إدراج"; case .shapes: return "الأشكال"; case .tables: return "الجداول"; case .search: return "بحث"; case .select: return "التحديد/الكتابة"; case .pen: return "القلم"; case .handwriting: return "خط اليد إلى نص"; case .highlighter: return "الهايلايتر"; case .pointer: return "السهم والليزر"; case .prev: return "السابق"; case .next: return "التالي"; case .settings: return "إعدادات الصفحة"; case .muse: return "Muse (MCP)" } }
 }
 
 private struct PendingCapturedPhoto: Identifiable {
@@ -27,7 +27,10 @@ struct BoardEditorView: View {
     @State private var highlighterColor: UIColor = .hlYellow
     @State private var highlighterWidth: CGFloat = 24
     @AppStorage("CivilBoard.EraseHighlighterWithEraser") private var eraseHighlighterWithEraser = true
-    @State private var fingerDrawing = false
+    /// «الكتابة بالقلم فقط» مفعّلة افتراضياً بمفتاح جديد: قيمة
+    /// CivilBoard.FingerDrawing القديمة (لو كانت مفعّلة) تُتجاهل
+    /// تماماً، فلا يكتب الإصبع أبداً إلا إن أطفأها عمر من الإعدادات.
+    @AppStorage("CivilBoard.PencilOnlyWriting") private var pencilOnlyWriting = true
     @State private var shapeRecognitionEnabled = false
     @AppStorage("CivilBoard.HandwritingEnabled") private var handwritingEnabled: Bool = false
     @State private var recognitionLanguage = "auto"
@@ -207,7 +210,7 @@ struct BoardEditorView: View {
         .onChange(of: showPageList) { _, newValue in if newValue { showDeletedPages = false } }
         .onReceive(NotificationCenter.default.publisher(for: .civilBoardSettingsControl)) { note in
             let info = note.userInfo ?? [:]
-            if let v = info["fingerDrawing"] as? Bool { fingerDrawing = v }
+            // fingerDrawing من MCP/قيم قديمة يُتجاهل عمداً: الإطفاء من إعدادات القلم فقط.
             if let v = info["shapeRecognition"] as? Bool { shapeRecognitionEnabled = v }
             if let v = info["handwriting"] as? Bool { handwritingEnabled = v }
             if let v = info["recognitionLanguage"] as? String { recognitionLanguage = v }
@@ -228,7 +231,7 @@ struct BoardEditorView: View {
                let c = UIColor(hex: hex) { highlighterColor = c }
             let savedWidth = defaults.double(forKey: "CivilBoard.HighlighterWidth")
             if savedWidth > 0 { highlighterWidth = CGFloat(savedWidth) }
-            fingerDrawing = defaults.bool(forKey: "CivilBoard.FingerDrawing")
+            // لا نقرأ CivilBoard.FingerDrawing القديم أبداً (انظر pencilOnlyWriting).
             // التعرف على الأشكال مفعّل افتراضياً كما طلب عمر (رسم + توقف = شكل مثالي)؛
             // إيقافه الصريح من الإعدادات يبقى محفوظاً.
             shapeRecognitionEnabled = defaults.object(forKey: "CivilBoard.ShapeRecognition") as? Bool ?? true
@@ -240,7 +243,7 @@ struct BoardEditorView: View {
             MCPBridge.shared.setToolHandler = { newTool in tool = newTool }
         }
         .onChange(of: activeDocumentForPane) { _, _ in loadLastToolForActiveDocument() }
-        .onChange(of: tool) { _, newTool in if let documentID = activeDocumentForPane { session.setLastTool(newTool, for: documentID) } }
+        .onChange(of: tool) { _, newTool in if newTool != .mouse { pointerController.clearLaser() }; if let documentID = activeDocumentForPane { session.setLastTool(newTool, for: documentID) } }
         // عقد تحرير فيديو مضمّن/تسجيل: BoardVideoPlaybackCenter.requestEdit
         .onReceive(NotificationCenter.default.publisher(for: .civilBoardEditVideo)) { note in
             let info = note.userInfo ?? [:]
@@ -264,7 +267,7 @@ struct BoardEditorView: View {
 
     private var editorWithSheets: some View {
         editorCore
-        .sheet(isPresented: $showPenSettings) { PenSettingsView(penColor: $penColor, fingerDrawing: $fingerDrawing, shapeRecognitionEnabled: $shapeRecognitionEnabled, handwritingEnabled: $handwritingEnabled, recognitionLanguage: $recognitionLanguage, highlighterWidthReadOnly: highlighterWidth, toolbarOrderString: $toolbarOrderString) }
+        .sheet(isPresented: $showPenSettings) { PenSettingsView(penColor: $penColor, pencilOnlyWriting: $pencilOnlyWriting, shapeRecognitionEnabled: $shapeRecognitionEnabled, handwritingEnabled: $handwritingEnabled, recognitionLanguage: $recognitionLanguage, highlighterWidthReadOnly: highlighterWidth, toolbarOrderString: $toolbarOrderString) }
         .sheet(isPresented: $showHighlighterSettings) { HighlighterSettingsView(highlighterColor: $highlighterColor, highlighterWidth: $highlighterWidth, eraseHighlighterWithEraser: $eraseHighlighterWithEraser) }
         .sheet(isPresented: $showPageSettings) { if let docID = activeDocumentForPane { PageSettingsView(session: session, documentID: docID, pageIndex: activeIndex) } }
         .confirmationDialog("تقسيم الشاشة", isPresented: $showSplitOptions, titleVisibility: .visible) {
@@ -528,7 +531,7 @@ struct BoardEditorView: View {
                     pagePane(documentID: firstDocID, pageIndex: $session.activePageIndex, pane: 0).frame(height: max((geometry.size.height - 8) * currentRatio, 0))
                     pagePane(documentID: secondDocID, pageIndex: $session.secondaryPageIndex, pane: 1).frame(height: max((geometry.size.height - 8) * (1 - currentRatio), 0))
                 }
-                ZStack { Capsule().fill(Color(uiColor: .tertiarySystemFill)).frame(width: 60, height: 16); Capsule().fill(Color.gray.opacity(0.8)).frame(width: 40, height: 4) }.contentShape(Rectangle()).frame(width: 100, height: 30).position(x: geometry.size.width / 2, y: (geometry.size.height - 8) * currentRatio + 4).gesture(DragGesture().updating($dragSplitRatio) { value, state, _ in let newRatio = splitRatio + (value.translation.height / (geometry.size.height - 8)); state = min(max(newRatio, 0.1), 0.9) }.onEnded { value in let newRatio = splitRatio + (value.translation.height / (geometry.size.height - 8)); splitRatio = min(max(newRatio, 0.1), 0.9) })
+                ZStack { Capsule().fill(Color(uiColor: .tertiarySystemFill)).frame(width: 60, height: 16); Capsule().fill(Color.gray.opacity(0.8)).frame(width: 40, height: 4) }.contentShape(Rectangle()).frame(width: 100, height: 30).position(x: geometry.size.width / 2, y: (geometry.size.height - 8) * currentRatio + 4).gesture(DragGesture().updating($dragSplitRatio) { value, state, _ in let newRatio = splitRatio + (value.translation.height / max(geometry.size.height - 8, 1)); state = min(max(newRatio, 0.1), 0.9) }.onEnded { value in let newRatio = splitRatio + (value.translation.height / max(geometry.size.height - 8, 1)); splitRatio = min(max(newRatio, 0.1), 0.9) })
             }
         }
     }
@@ -599,7 +602,7 @@ struct BoardEditorView: View {
     }
 
     private func singlePageEditor(documentID: UUID, index: Int, activeIndex: Int, pane: Int) -> some View {
-        BoardPageEditor(session: session, documentID: documentID, pageIndex: .constant(index), tool: $tool, activeTextId: $activeTextId, activeTextString: $activeTextString, penColor: penColor, highlighterColor: highlighterColor, highlighterWidth: highlighterWidth, eraseHighlighterWithEraser: eraseHighlighterWithEraser, fingerDrawing: fingerDrawing, shapeRecognitionEnabled: shapeRecognitionEnabled, handwritingEnabled: handwritingEnabled, recognitionLanguage: recognitionLanguage, pointerController: pointerController, deleteSelectionRequest: deleteSelectionRequest, reportMessage: { newMessage in message = newMessage }, onTextTap: { rect, textId in
+        BoardPageEditor(session: session, documentID: documentID, pageIndex: .constant(index), tool: $tool, activeTextId: $activeTextId, activeTextString: $activeTextString, penColor: penColor, highlighterColor: highlighterColor, highlighterWidth: highlighterWidth, eraseHighlighterWithEraser: eraseHighlighterWithEraser, pencilOnlyWriting: pencilOnlyWriting, shapeRecognitionEnabled: shapeRecognitionEnabled, handwritingEnabled: handwritingEnabled, recognitionLanguage: recognitionLanguage, pointerController: pointerController, deleteSelectionRequest: deleteSelectionRequest, reportMessage: { newMessage in message = newMessage }, onTextTap: { rect, textId in
             activePane = pane
             activeTextId = textId; activeTextPageIndex = index
             if let doc = session.document(documentID), doc.pages.indices.contains(index), let textItem = doc.pages[index].extras.texts.first(where: { $0.id == textId }) { activeTextString = textItem.text } else { activeTextString = "" }
@@ -699,8 +702,10 @@ extension BoardEditorView {
         NavigationButtonView(icon: icon, selected: selected, tap: action, longPress: longPress)
     }
 
+    /// أداة السهم والليزر: نقرة تفعّلها، والسحب بالقلم أو الإصبع
+    /// يرسم خط الليزر المضيء من رأس السهم ثم يختفي تدريجياً.
     private var pointerToolbarButton: some View {
-        editorToolbarButton(selected: tool == .mouse, icon: "cursorarrow", action: { tool = tool == .mouse ? .none : .mouse }, longPress: nil)
+        editorToolbarButton(selected: tool == .mouse, icon: "cursorarrow.rays", action: { tool = tool == .mouse ? .none : .mouse }, longPress: nil)
     }
 
     private var activeIndexBinding: Binding<Int> { activePane == 0 ? $session.activePageIndex : $session.secondaryPageIndex }

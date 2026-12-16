@@ -7,7 +7,7 @@ private func colorBinding(_ source: Binding<UIColor>) -> Binding<Color> {
 
 struct PenSettingsView: View {
     @Binding var penColor: UIColor
-    @Binding var fingerDrawing: Bool
+    @Binding var pencilOnlyWriting: Bool
     @Binding var shapeRecognitionEnabled: Bool
     @Binding var handwritingEnabled: Bool
     @Binding var recognitionLanguage: String
@@ -26,8 +26,13 @@ struct PenSettingsView: View {
                 .padding(.bottom, 4)
             Form {
                 ColorPicker("لون القلم", selection: colorBinding($penColor))
-                Toggle("الرسم بالإصبع", isOn: $fingerDrawing)
-                    .tint(PagesTheme.accent)
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("الكتابة بالقلم فقط", isOn: $pencilOnlyWriting)
+                        .tint(PagesTheme.accent)
+                    Text("الإصبع يمرّر وينقر ويسحب ويحدّد، ولا يكتب ولا يرسم ولا يظلّل أبداً. الممحاة بالضغط المطوّل تعمل بالإصبع دائماً.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
                 Toggle("التعرف على الأشكال", isOn: $shapeRecognitionEnabled)
                     .tint(PagesTheme.accent)
                 Toggle("تحويل خط اليد", isOn: $handwritingEnabled)

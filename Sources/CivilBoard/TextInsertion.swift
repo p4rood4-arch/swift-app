@@ -65,7 +65,9 @@ extension EditorSession {
         if measured.hasSuffix("\n") { measured.append(" ") }
         let styled = TextFlow.attributed(measured, font: font, spacing: spacing, color: .clear, arabic: body.isArabic)
         let height = styled.boundingRect(with: CGSize(width: writable.width, height: CGFloat.greatestFiniteMagnitude), options: .usesLineFragmentOrigin, context: nil).height
-        guard height <= writable.height.rounded(.up) else { return }
+        // سماح بسطر واحد فوق الحد: الكتابة على آخر سطر قد تتجاوز
+        // القياس بتقريب بسيط، ورفضها هنا يضيّع النص بعد حذف حبره.
+        guard height <= writable.height.rounded(.up) + lineHeight else { return }
 
         texts[bodyIndex].text = result
         documents[di].pages[pageIndex].extras.texts = texts

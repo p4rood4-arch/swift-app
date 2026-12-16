@@ -54,7 +54,11 @@ struct BoardPageEditor: View {
     let highlighterColor: UIColor
     let highlighterWidth: CGFloat
     let eraseHighlighterWithEraser: Bool
-    let fingerDrawing: Bool
+    /// «الكتابة بالقلم فقط»: الإصبع يمرّر وينقر ويسحب ويحدّد ولا
+    /// يكتب/يرسم/يظلّل أبداً (drawingPolicy وgesture الهايلايتر في
+    /// BoardCanvas يستقبلان fingerDrawing = عكسها).
+    let pencilOnlyWriting: Bool
+    private var fingerDrawing: Bool { !pencilOnlyWriting }
     let shapeRecognitionEnabled: Bool
     let handwritingEnabled: Bool
     let recognitionLanguage: String
@@ -149,8 +153,8 @@ struct BoardPageEditor: View {
             if activeTextId != nil { onDoneEditing?() }
             showMarginGuides = false
         }
-        .onChange(of: pageIndex) { finishCellEditing(); normalizePageIndex(); selectedImageIDs.removeAll(); selectedVideoID = nil; tableLivePreviews = [:]; tableRowBadges = [:]; tableColumnBadges = [:]; clearRegionSelection(); currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false; prefetchAdjacentPages() }
-        .onChange(of: documentID) { normalizePageIndex(); selectedImageIDs.removeAll(); selectedVideoID = nil; tableLivePreviews = [:]; tableRowBadges = [:]; tableColumnBadges = [:]; clearRegionSelection(); currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false }
+        .onChange(of: pageIndex) { finishCellEditing(); normalizePageIndex(); selectedImageIDs.removeAll(); selectedVideoID = nil; selectedShapeID = nil; shapeLiveRects = [:]; tableLivePreviews = [:]; tableRowBadges = [:]; tableColumnBadges = [:]; clearRegionSelection(); currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false; prefetchAdjacentPages() }
+        .onChange(of: documentID) { normalizePageIndex(); selectedImageIDs.removeAll(); selectedVideoID = nil; selectedShapeID = nil; shapeLiveRects = [:]; tableLivePreviews = [:]; tableRowBadges = [:]; tableColumnBadges = [:]; clearRegionSelection(); currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false }
         .onChange(of: deleteSelectionRequest) { handleDeleteSelectionRequest() }
         .sheet(isPresented: $showPhotoPicker) {
             BoardPhotoImporter(onPick: { image in
@@ -216,7 +220,7 @@ struct BoardPageEditor: View {
         editingCellTableID = table.id
         editingCellRow = row
         editingCellCol = col
-        cellDraft = (row < table.cells.count && col < table.cells[row].count) ? table.cells[row][col] : ""
+        cellDraft = (row >= 0 && col >= 0 && row < table.cells.count && col < table.cells[row].count) ? table.cells[row][col] : ""
     }
 
     private func finishCellEditing() {
@@ -246,21 +250,21 @@ struct BoardPageEditor: View {
         editingCellRow = next / cols
         editingCellCol = next % cols
         let r = editingCellRow, c = editingCellCol
-        cellDraft = (r < table.cells.count && c < table.cells[r].count) ? table.cells[r][c] : ""
+        cellDraft = (r >= 0 && c >= 0 && r < table.cells.count && c < table.cells[r].count) ? table.cells[r][c] : ""
     }
 
-    /// زر X أحمر صغير لحذف شكل/جدول مباشرة (قابل للتراجع).
+    /// زر X أحمر واضح لحذف شكل مباشرة بمنطقة لمس 44×44 (قابل للتراجع).
     private func deleteXButton(action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: "xmark.circle.fill")
-                .font(.system(size: 20))
+                .font(.system(size: 24))
                 .foregroundStyle(Color.white, Color.red)
                 .background(Circle().fill(Color.white))
-                .frame(width: 30, height: 30)
+                .frame(width: 44, height: 44)
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("حذف")
+        .accessibilityLabel("حذف الشكل")
     }
 
     /// مواضع المقابض الثمانية كنسب من إطار الشكل (زوايا + منتصفات أضلاع).
@@ -273,6 +277,7 @@ struct BoardPageEditor: View {
     private func resizedShapeRect(_ original: CGRect, handle: Int, translation: CGSize) -> CGRect {
         var minX = original.minX, maxX = original.maxX
         var minY = original.minY, maxY = original.maxY
+        guard Self.shapeHandleFractions.indices.contains(handle) else { return original }
         let fraction = Self.shapeHandleFractions[handle]
         if fraction.0 == 0 { minX += translation.width }
         if fraction.0 == 1 { maxX += translation.width }
@@ -455,7 +460,8 @@ struct BoardPageEditor: View {
         }
         
         // 2. إنشاء نص جديد على السطر المطلوب
-        guard let di = session.documents.firstIndex(where: { $0.id == documentID }) else { return }
+        guard let di = session.documents.firstIndex(where: { $0.id == documentID }),
+              session.documents[di].pages.indices.contains(pageIndex) else { return }
         var texts = session.documents[di].pages[pageIndex].extras.texts
         let index: Int
         if let found = texts.firstIndex(where: { $0.id == page.id || $0.rect == writable }) {
@@ -484,7 +490,10 @@ struct BoardPageEditor: View {
             imagesLayer(page: page)
             videosLayer(page: page)
             selectionLayer(page: page)
-            shapesLayer(page: page).allowsHitTesting(tool != .select)
+            // الأشكال تُنقر وتُحدَّد في كل الأدوات بما فيها أداة التحديد
+            // نفسها (كان حجب اللمس فيها يخفي زر الحذف عن عمر)؛ سحب
+            // جسمها معطّل في أداة التحديد وحدها حتى لا يسرق سحب المنطقة.
+            shapesLayer(page: page)
             tablesLayer(page: page).allowsHitTesting(tool != .select)
             anchorsLayer(page: page).allowsHitTesting(tool != .select)
             guidesAndOverlaysLayer(page: page)
@@ -492,6 +501,18 @@ struct BoardPageEditor: View {
         .frame(width: page.pageSize.width, height: page.pageSize.height)
         .coordinateSpace(name: BoardPageSpace.name)
         .contentShape(Rectangle())
+        .onChange(of: page.extras.shapes.map(\.id)) { oldIDs, newIDs in
+            // شكل أُدرج/كُرّر للتو في هذه الصفحة: يُحدَّد فوراً فيظهر
+            // شريط إجراءاته وزر حذفه دون أن يبحث عنه عمر. تبديل
+            // الصفحة لا يطابق شرط الاحتواء فلا تحديد وهمي.
+            guard isActivePage, Set(oldIDs).isSubset(of: Set(newIDs)) else { return }
+            let added = newIDs.filter { !oldIDs.contains($0) }
+            if added.count == 1, let newID = added.first {
+                selectedShapeID = newID
+                selectedVideoID = nil
+                selectedImageIDs.removeAll()
+            }
+        }
     }
 
     @ViewBuilder
@@ -901,7 +922,7 @@ struct BoardPageEditor: View {
                             currentAlignmentGuides = []
                             showMarginGuides = false
                             session.updateShape(id: shape.id, rect: snapped, documentID: documentID, pageIndex: pageIndex)
-                        })
+                        }, including: tool == .select ? .none : .all)
                     .contextMenu {
                         Button {
                             if let newID = session.shapeDuplicate(id: shape.id, documentID: documentID, pageIndex: pageIndex) {
@@ -1251,7 +1272,7 @@ struct BoardPageEditor: View {
                 imageActionBar(for: selectedImage, page: page).position(x: min(max(selectedImage.rect.midX, 150), page.pageSize.width - 150), y: min(selectedImage.rect.maxY + 30, page.pageSize.height - 20)).zIndex(1000)
             }
             
-            if tool != .select, let shapeID = selectedShapeID,
+            if let shapeID = selectedShapeID,
                let selectedShape = page.extras.shapes.first(where: { $0.id == shapeID }) {
                 let shapeDrag = objectDragOffsets[selectedShape.id] ?? .zero
                 let shapeRect = (shapeLiveRects[selectedShape.id] ?? selectedShape.rect)
@@ -1259,7 +1280,7 @@ struct BoardPageEditor: View {
                 let barY = shapeRect.maxY + 118 < page.pageSize.height
                     ? shapeRect.maxY + 70
                     : max(shapeRect.minY - 70, 52)
-                let barHalfWidth = min(200, max(page.pageSize.width / 2 - 8, 60))
+                let barHalfWidth = min(232, max(page.pageSize.width / 2 - 8, 60))
                 shapeActionBar(shape: selectedShape, page: page)
                     .position(x: min(max(shapeRect.midX, barHalfWidth),
                                      max(page.pageSize.width - barHalfWidth, barHalfWidth)),
@@ -1549,6 +1570,7 @@ struct BoardPageEditor: View {
     /// الحواف المتحركة فعلاً لمقبض شكل، مع مراعاة انعكاس الاتجاه عند
     /// تجاوز السحب للضلع المقابل (عندها تصبح الحافة المتحركة هي الأخرى).
     private func shapeSnapEdges(handle: Int, original: CGRect, translation: CGSize) -> SnapEdges {
+        guard Self.shapeHandleFractions.indices.contains(handle) else { return [] }
         let fraction = Self.shapeHandleFractions[handle]
         var edges: SnapEdges = []
         if fraction.0 == 0 {
@@ -1587,7 +1609,7 @@ struct BoardPageEditor: View {
     /// محتوى الخلية نص أو صورة (بنصيها فوقها وتحتها): النقصان
     /// بالمقبض أو المحرر لا يحذف خانات فيها محتوى بصمت أبداً.
     private func tableCellHasContent(_ table: BoardTableObject, row: Int, col: Int) -> Bool {
-        if row < table.cells.count, col < table.cells[row].count,
+        if row >= 0, col >= 0, row < table.cells.count, col < table.cells[row].count,
            !table.cells[row][col].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return true
         }
@@ -1624,6 +1646,9 @@ struct BoardPageEditor: View {
                                rect: CGRect) -> BoardTableObject {
         var updated = table
         updated.normalizeCells()
+        // حدود صلبة: لا صفر/سالب ولا أعداد ضخمة من سحب شاذ.
+        let rowCount = rowCount.map { min(max($0, 1), 60) }
+        let columnCount = columnCount.map { min(max($0, 1), 30) }
         if let rowCount, rowCount != updated.rowCount {
             while updated.cells.count < rowCount {
                 updated.cells.append(Array(repeating: "", count: updated.columnCount))
@@ -1655,7 +1680,8 @@ struct BoardPageEditor: View {
         let base = constrainedTableRect(table.rect, writable: writable, resizing: false)
         if rows {
             let cellHeight = max(base.height / CGFloat(max(table.rowCount, 1)), 1)
-            let desiredHeight = base.height + translation.height
+            let desiredHeight = translation.height.isFinite
+                ? base.height + translation.height : base.height
             let desiredCount = min(max(Int((desiredHeight / cellHeight).rounded()),
                                        minimumTableRows(table)), 60)
             let height = min(max(desiredHeight, min(50, writable.height)),
@@ -1664,7 +1690,8 @@ struct BoardPageEditor: View {
             return adjustedTable(table, rowCount: desiredCount, columnCount: nil, rect: rect)
         }
         let cellWidth = max(base.width / CGFloat(max(table.columnCount, 1)), 1)
-        let desiredWidth = base.width + translation.width
+        let desiredWidth = translation.width.isFinite
+            ? base.width + translation.width : base.width
         let desiredCount = min(max(Int((desiredWidth / cellWidth).rounded()),
                                    minimumTableColumns(table)), 30)
         let width = min(max(desiredWidth, min(80, writable.width)),
@@ -1823,13 +1850,24 @@ struct BoardPageEditor: View {
                         selectedShapeID = newID
                     }
                 }
-                actionButton(systemName: "trash", label: "حذف الشكل",
-                             tint: .red) {
+                // حذف واضح موسوم (لا أيقونة وحدها) بمنطقة لمس كبيرة،
+                // وخطوة تراجع واحدة عبر deleteShape.
+                Button {
                     session.deleteShape(id: shape.id,
                                         documentID: documentID,
                                         pageIndex: pageIndex)
                     selectedShapeID = nil
+                } label: {
+                    Label("حذف الشكل", systemImage: "trash")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 14)
+                        .frame(height: 44)
+                        .background(Capsule().fill(Color.red))
+                        .contentShape(Capsule())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("حذف الشكل")
                 actionButton(systemName: "xmark", label: "إلغاء تحديد الشكل") {
                     selectedShapeID = nil
                 }
@@ -2075,7 +2113,11 @@ struct BoardShapeView: View {
         case .rectangle:
             return Path(r)
         case .roundedRectangle:
-            return Path(roundedRect: r, cornerRadius: min(r.width, r.height) * 0.18)
+            // طلب عمر: المربع/المستطيل حواف مستقيمة حادة الزوايا
+            // تماماً (cornerRadius صفر) في الإدراج والعرض وPDF —
+            // وPDF يرسم عبر BoardShapeView نفسه. يبقى النوع لتوافق
+            // المستندات القديمة لكنه يُرسم حاداً كالمستطيل.
+            return Path(roundedRect: r, cornerRadius: 0)
         case .circle:
             let side = min(r.width, r.height)
             return Path(ellipseIn: CGRect(x: r.midX - side / 2, y: r.midY - side / 2, width: side, height: side))
@@ -2183,10 +2225,11 @@ struct BoardTableView: View {
     @State private var previewRows: [CGFloat]?
     var body: some View {
         GeometryReader { geo in
-            let rows = table.rowCount
-            let cols = table.columnCount
             let colFractions = previewColumns ?? table.resolvedColumnFractions
             let rowFractions = previewRows ?? table.resolvedRowFractions
+            // لا فهرس خارج النطاق لو اختلف عدد الكسور عن عدد الخانات.
+            let rows = max(min(table.rowCount, rowFractions.count), 0)
+            let cols = max(min(table.columnCount, colFractions.count), 0)
             let colX = cumulative(colFractions, total: geo.size.width)
             let rowY = cumulative(rowFractions, total: geo.size.height)
             let textColor = table.textColorHex.flatMap { UIColor(hex: $0) }.map { Color(uiColor: $0) } ?? Color.black
@@ -2242,7 +2285,7 @@ struct BoardTableView: View {
     }
 
     private func cellText(row: Int, col: Int) -> String {
-        guard row < table.cells.count, col < table.cells[row].count else { return "" }
+        guard row >= 0, col >= 0, row < table.cells.count, col < table.cells[row].count else { return "" }
         return table.cells[row][col]
     }
 
@@ -2259,11 +2302,13 @@ struct BoardTableView: View {
     /// حتى لا تخرج عن الخلية أو تدفع الجدول خارج الهامش.
     @ViewBuilder
     private func cellImageView(_ cellImage: BoardTableCellImage, cellWidth: CGFloat, cellHeight: CGFloat) -> some View {
+        let aspectRatio: CGFloat = cellImage.aspectRatio.isFinite
+            ? min(max(cellImage.aspectRatio, 0.05), 20) : 1
         let availableWidth: CGFloat = max(cellWidth - 8, 1)
-        let wantedWidth: CGFloat = availableWidth * cellImage.widthFraction
+        let wantedWidth: CGFloat = availableWidth * min(max(cellImage.widthFraction, 0), 1)
         let maxHeight: CGFloat = max(cellHeight - table.fontSize * table.lineSpacing * 2 - 16, 20)
-        let imageHeight: CGFloat = min(wantedWidth / cellImage.aspectRatio, maxHeight)
-        let imageWidth: CGFloat = imageHeight * cellImage.aspectRatio
+        let imageHeight: CGFloat = min(wantedWidth / aspectRatio, maxHeight)
+        let imageWidth: CGFloat = imageHeight * aspectRatio
         if let uiImage = cellImage.image {
             Image(uiImage: uiImage)
                 .resizable()
@@ -2339,7 +2384,7 @@ struct BoardTableView: View {
 
     private func isBoldCell(row: Int, col: Int) -> Bool {
         // شكل موحد: لا صف رأس عريض؛ يبقى صف «المجموع» وحده عريضاً.
-        if row < table.cells.count, let first = table.cells[row].first,
+        if row >= 0, row < table.cells.count, let first = table.cells[row].first,
            first.trimmingCharacters(in: .whitespaces) == "المجموع" { return true }
         return false
     }
@@ -2557,7 +2602,7 @@ struct BoardTableEditorView: View {
         // يبقى على القرص ليصلح التراجع (نفس سلوك فيديو الصفحة).
         if let image = selectedCellImage, !image.textAbove.isEmpty {
             table.normalizeCells()
-            if selectedRow < table.cells.count, selectedCol < table.cells[selectedRow].count {
+            if selectedRow >= 0, selectedCol >= 0, selectedRow < table.cells.count, selectedCol < table.cells[selectedRow].count {
                 let below = table.cells[selectedRow][selectedCol]
                 table.cells[selectedRow][selectedCol] = below.isEmpty ? image.textAbove : image.textAbove + "\n" + below
             }
@@ -2573,8 +2618,10 @@ struct BoardTableEditorView: View {
         let colFractions = table.resolvedColumnFractions
         let rowFractions = table.resolvedRowFractions
         guard colFractions.indices.contains(col), rowFractions.indices.contains(row) else { return }
+        let aspectRatio: CGFloat = image.aspectRatio.isFinite
+            ? min(max(image.aspectRatio, 0.05), 20) : 1
         let cellWidth: CGFloat = table.w * colFractions[col]
-        let imageHeight: CGFloat = (cellWidth - 8) * image.widthFraction / image.aspectRatio
+        let imageHeight: CGFloat = max(cellWidth - 8, 0) * min(max(image.widthFraction, 0), 1) / aspectRatio
         let lineHeight: CGFloat = table.fontSize * table.lineSpacing
         var needed: CGFloat = imageHeight + 18
         if !image.textAbove.isEmpty { needed += lineHeight + 4 }
@@ -2585,7 +2632,7 @@ struct BoardTableEditorView: View {
         var heights: [CGFloat] = rowFractions.map { $0 * table.h }
         heights[row] += delta
         table.h += delta
-        table.rowFractions = heights.map { $0 / table.h }
+        table.rowFractions = heights.map { $0 / max(table.h, 1) }
     }
 
     // MARK: جدول المهندس الذكي: مجاميع ومتوسطات حية وترتيب (أرقام عربية/إنجليزية)
@@ -2721,15 +2768,15 @@ struct BoardTableEditorView: View {
 
     private func columnLetter(_ col: Int) -> String {
         let letters = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-        return col < letters.count ? String(letters[col]) : "\(col + 1)"
+        return (col >= 0 && col < letters.count) ? String(letters[col]) : "\(col + 1)"
     }
 
     private func cellBinding(row: Int, col: Int) -> Binding<String> {
         Binding(
-            get: { (row < table.cells.count && col < table.cells[row].count) ? table.cells[row][col] : "" },
+            get: { (row >= 0 && col >= 0 && row < table.cells.count && col < table.cells[row].count) ? table.cells[row][col] : "" },
             set: { newValue in
                 table.normalizeCells()
-                if row < table.cells.count && col < table.cells[row].count {
+                if row >= 0 && col >= 0 && row < table.cells.count && col < table.cells[row].count {
                     table.cells[row][col] = newValue
                 }
             }
@@ -2747,8 +2794,9 @@ struct BoardTableEditorView: View {
         // لا حذف صامت: الصف الأخير يُحذف فقط إن كان فارغاً تماماً
         // (نصاً وصوراً)، وحد أدنى صف واحد.
         table.normalizeCells()
+        guard !table.cells.isEmpty else { return }
         let lastRow = table.cells.count - 1
-        let lastRowHasContent = (0..<table.columnCount).contains { col in
+        let lastRowHasContent = (0..<min(table.columnCount, table.cells[lastRow].count)).contains { col in
             !table.cells[lastRow][col].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || table.cellImage(row: lastRow, col: col) != nil
         }
@@ -2777,8 +2825,10 @@ struct BoardTableEditorView: View {
         // (نصاً وصوراً)، وحد أدنى عمود واحد.
         table.normalizeCells()
         let lastCol = table.columnCount - 1
-        let lastColHasContent = (0..<table.rowCount).contains { row in
-            !table.cells[row][lastCol].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard lastCol >= 0 else { return }
+        let lastColHasContent = table.cells.indices.contains { row in
+            lastCol < table.cells[row].count
+                && !table.cells[row][lastCol].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || table.cellImage(row: row, col: lastCol) != nil
         }
         guard table.columnCount > 1, !lastColHasContent else { return }

@@ -36,7 +36,10 @@ struct VideoEditorClip: Identifiable {
     var thumbnails: [UIImage] = []
 
     var isImage: Bool { sourceURL == nil }
-    var duration: Double { max(trimEnd - trimStart, 0) }
+    var duration: Double {
+        let value = trimEnd - trimStart
+        return value.isFinite ? max(value, 0) : 0
+    }
 }
 
 enum VideoEditorError: LocalizedError {
@@ -89,6 +92,12 @@ final class VideoEditorModel: ObservableObject {
     private var exportCancelRequested = false
     /// مقاطع الصور المؤقتة المولّدة، مفتاحها معرّف المقطع ومدته.
     private var imageVideoCache: [String: URL] = [:]
+    /// مفاتيح صور تُولَّد الآن؛ كاتبان على نفس الملف المؤقت يُفسدانه.
+    private var imageVideoInFlight: Set<String> = []
+    /// جيل إعادة البناء: نتيجة بناء قديم لا تطغى على معاينة أحدث.
+    private var rebuildGeneration = 0
+    /// جيل التعديل: تصدير بدأ قبل تعديل لا يُقدَّم كناتج حالي.
+    private var editGeneration = 0
 
     /// أقصر مدة مقطع بعد القص/التقسيم.
     static let minimumClipDuration: Double = 0.2
@@ -140,7 +149,10 @@ final class VideoEditorModel: ObservableObject {
         do {
             let duration = try await asset.load(.duration).seconds
             let videoTracks = try await asset.loadTracks(withMediaType: .video)
-            guard duration.isFinite, duration > 0.1, !videoTracks.isEmpty else {
+            // حدّ أقصى معقول: مدة فاسدة ضخمة تُفجّر الخط الزمني والذاكرة.
+            guard duration.isFinite, duration > 0.1, duration <= 86_400,
+                  !videoTracks.isEmpty,
+                  FileManager.default.fileExists(atPath: url.path) else {
                 errorMessage = VideoEditorError.unreadableClip(title).localizedDescription
                 return
             }
@@ -161,6 +173,7 @@ final class VideoEditorModel: ObservableObject {
 
     /// يولّد إطارات الشريط الفيلمي في الخلفية ويحدّث المقطع عند جهوزها.
     private func loadThumbnails(forClipID id: UUID, url: URL, duration: Double) {
+        guard duration.isFinite, duration > 0 else { return }
         Task { [weak self] in
             let asset = AVURLAsset(url: url)
             let count = 10
@@ -196,6 +209,7 @@ final class VideoEditorModel: ObservableObject {
 
     /// مصغرة إطار من الفيديو بـAVAssetImageGenerator.
     private static func thumbnail(for asset: AVAsset, at seconds: Double) async -> UIImage? {
+        guard seconds.isFinite else { return nil }
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 240, height: 240)
@@ -203,7 +217,7 @@ final class VideoEditorModel: ObservableObject {
         generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
         do {
             let result = try await generator.image(
-                at: CMTime(seconds: max(seconds, 0), preferredTimescale: 600))
+                at: CMTime(seconds: min(max(seconds, 0), 86_400), preferredTimescale: 600))
             return UIImage(cgImage: result.image)
         } catch {
             return nil
@@ -214,8 +228,11 @@ final class VideoEditorModel: ObservableObject {
     /// التصدير ولا تثقل الذاكرة.
     private static func normalized(_ image: UIImage, maxDimension: CGFloat) -> UIImage {
         let size = image.size
-        guard size.width > 0, size.height > 0 else { return image }
+        guard size.width.isFinite, size.height.isFinite,
+              size.width > 0, size.height > 0,
+              maxDimension.isFinite, maxDimension > 0 else { return image }
         let scale = min(1, maxDimension / max(size.width, size.height))
+        guard scale.isFinite, scale > 0 else { return image }
         let target = CGSize(width: max((size.width * scale).rounded(), 2),
                             height: max((size.height * scale).rounded(), 2))
         let renderer = UIGraphicsImageRenderer(size: target)
@@ -237,14 +254,17 @@ final class VideoEditorModel: ObservableObject {
     /// قص بمقابض المقطع: حدود صارمة داخل المصدر وبحد أدنى للمدة.
     /// rebuild=false أثناء السحب، وtrue عند إفلات المقبض.
     func updateTrim(id: UUID, start: Double, end: Double, rebuild: Bool) {
-        guard let index = clips.firstIndex(where: { $0.id == id }) else { return }
+        // سحب بمقدار غير منتهٍ لا يسمّم حدود القص أبداً.
+        guard start.isFinite, end.isFinite,
+              let index = clips.firstIndex(where: { $0.id == id }) else { return }
         var clip = clips[index]
+        guard clip.sourceDuration.isFinite, clip.sourceDuration > 0 else { return }
         if clip.isImage {
             clip.trimStart = 0
             clip.trimEnd = min(max(end, 0.5), Self.maximumImageDuration)
         } else {
             let clampedStart = min(max(start, 0),
-                                   clip.sourceDuration - Self.minimumClipDuration)
+                                   max(clip.sourceDuration - Self.minimumClipDuration, 0))
             let clampedEnd = min(max(end, clampedStart + Self.minimumClipDuration),
                                  clip.sourceDuration)
             clip.trimStart = clampedStart
@@ -265,6 +285,10 @@ final class VideoEditorModel: ObservableObject {
 
     /// تقسيم المقطع الواقع تحت مؤشر التشغيل إلى مقطعين.
     func splitAtPlayhead() {
+        guard playhead.isFinite else {
+            errorMessage = "ضع مؤشر التشغيل داخل مقطع (لا عند حافته) ثم اضغط تقسيم."
+            return
+        }
         var cursor: Double = 0
         for (index, clip) in clips.enumerated() {
             let offset = playhead - cursor
@@ -358,6 +382,7 @@ final class VideoEditorModel: ObservableObject {
 
     private func invalidateExport() {
         // أي تعديل يجعل الناتج السابق قديماً؛ لا يُدرج/يُشارك بالخطأ.
+        editGeneration += 1
         exportedURL = nil
         statusMessage = nil
         errorMessage = nil
@@ -372,7 +397,8 @@ final class VideoEditorModel: ObservableObject {
             isPlaying = false
             return
         }
-        if playhead >= totalDuration - 0.05 {
+        guard totalDuration.isFinite, totalDuration > 0 else { return }
+        if !playhead.isFinite || playhead >= totalDuration - 0.05 {
             seek(to: 0)
         }
         // تشغيل المعاينة بيد المستخدم يوقف صوت النافذة العائمة/المضمّن
@@ -388,7 +414,9 @@ final class VideoEditorModel: ObservableObject {
     }
 
     func seek(to seconds: Double) {
-        let target = min(max(seconds, 0), totalDuration)
+        guard seconds.isFinite else { return }
+        let total = totalDuration.isFinite ? max(totalDuration, 0) : 0
+        let target = min(max(seconds, 0), total)
         playhead = target
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
                     toleranceBefore: CMTime(seconds: 0.05, preferredTimescale: 600),
@@ -400,6 +428,7 @@ final class VideoEditorModel: ObservableObject {
     /// السحب مباشرة (seek مخنوق زمنياً حتى لا يختنق المشغّل)،
     /// والتشغيل يتوقف أثناء السحب ويُستأنف بعده إن كان يعمل.
     func scrub(to seconds: Double) {
+        guard seconds.isFinite else { return }
         if !isScrubbing {
             scrubWasPlaying = isPlaying
             if isPlaying {
@@ -408,7 +437,7 @@ final class VideoEditorModel: ObservableObject {
             }
         }
         isScrubbing = true
-        playhead = min(max(seconds, 0), totalDuration)
+        playhead = min(max(seconds, 0), totalDuration.isFinite ? max(totalDuration, 0) : 0)
         let now = Date()
         if now.timeIntervalSince(lastScrubSeekAt) > 0.07 {
             lastScrubSeekAt = now
@@ -432,6 +461,7 @@ final class VideoEditorModel: ObservableObject {
 
     /// تراجع/تقدم زمني من أزرار النقل قرب الخط الزمني.
     func skip(by seconds: Double) {
+        guard seconds.isFinite, playhead.isFinite else { return }
         seek(to: playhead + seconds)
     }
 
@@ -444,6 +474,7 @@ final class VideoEditorModel: ObservableObject {
     }
 
     private func scheduleRebuild() {
+        rebuildGeneration += 1
         rebuildTask?.cancel()
         rebuildTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 150_000_000)
@@ -453,6 +484,7 @@ final class VideoEditorModel: ObservableObject {
     }
 
     private func rebuildPreview() async {
+        let generation = rebuildGeneration
         guard !clips.isEmpty else {
             player.replaceCurrentItem(with: nil)
             playhead = 0
@@ -463,10 +495,13 @@ final class VideoEditorModel: ObservableObject {
         defer { isRebuilding = false }
         do {
             let built = try await buildComposition()
+            // تعديل أحدث أثناء البناء: لا نركّب معاينة قديمة فوقه.
+            guard generation == rebuildGeneration, !Task.isCancelled else { return }
             let item = AVPlayerItem(asset: built.composition)
             item.videoComposition = built.videoComposition
             let wasPlaying = isPlaying
-            let target = min(playhead, totalDuration)
+            let target = playhead.isFinite
+                ? min(max(playhead, 0), max(totalDuration, 0)) : 0
             player.replaceCurrentItem(with: item)
             playhead = target
             player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
@@ -476,6 +511,7 @@ final class VideoEditorModel: ObservableObject {
                 player.play()
             }
         } catch {
+            guard generation == rebuildGeneration else { return }
             errorMessage = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
         }
@@ -496,8 +532,18 @@ final class VideoEditorModel: ObservableObject {
             let preferredTransform: CGAffineTransform
         }
 
+        // لقطة ثابتة: تعديل أثناء الانتظار لا يخلط مقاطع قديمة وجديدة.
+        let snapshot = clips
         var sources: [Source] = []
-        for clip in clips {
+        for clip in snapshot {
+            guard clip.trimStart.isFinite, clip.trimEnd.isFinite,
+                  clip.trimEnd > clip.trimStart, clip.duration > 0.01 else {
+                throw VideoEditorError.unreadableClip(clip.title)
+            }
+            if let sourceURL = clip.sourceURL,
+               !FileManager.default.fileExists(atPath: sourceURL.path) {
+                throw VideoEditorError.unreadableClip(clip.title)
+            }
             let url: URL
             if let sourceURL = clip.sourceURL {
                 url = sourceURL
@@ -511,7 +557,15 @@ final class VideoEditorModel: ObservableObject {
             }
             let audioTracks = try await asset.loadTracks(withMediaType: .audio)
             let naturalSize = try await videoTrack.load(.naturalSize)
-            let transform = try await videoTrack.load(.preferredTransform)
+            guard naturalSize.width.isFinite, naturalSize.height.isFinite,
+                  naturalSize.width > 0, naturalSize.height > 0 else {
+                throw VideoEditorError.unreadableClip(clip.title)
+            }
+            let loadedTransform = try await videoTrack.load(.preferredTransform)
+            // تحويل غير منتهٍ في تركيب الفيديو قد يُسقط المعاينة/التصدير.
+            let transform = [loadedTransform.a, loadedTransform.b, loadedTransform.c,
+                             loadedTransform.d, loadedTransform.tx, loadedTransform.ty]
+                .allSatisfy(\.isFinite) ? loadedTransform : .identity
             sources.append(Source(clip: clip, asset: asset,
                                   videoTrack: videoTrack,
                                   audioTrack: audioTracks.first,
@@ -541,10 +595,14 @@ final class VideoEditorModel: ObservableObject {
             // المجال الفعلي داخل مسار الفيديو: مدة الأصل قد تختلف قليلاً
             // عن مدة المسار، وإدراج ما يتجاوزه يرمي خطأ.
             let trackRange = try await source.videoTrack.load(.timeRange)
-            let startSeconds = max(source.clip.trimStart, trackRange.start.seconds)
-            let endSeconds = min(source.clip.trimEnd,
-                                 trackRange.start.seconds + trackRange.duration.seconds)
-            guard endSeconds > startSeconds else {
+            let trackStart = trackRange.start.seconds
+            let trackDuration = trackRange.duration.seconds
+            guard trackStart.isFinite, trackDuration.isFinite, trackDuration > 0 else {
+                throw VideoEditorError.unreadableClip(source.clip.title)
+            }
+            let startSeconds = max(source.clip.trimStart, trackStart, 0)
+            let endSeconds = min(source.clip.trimEnd, trackStart + trackDuration)
+            guard endSeconds > startSeconds + 0.01 else {
                 throw VideoEditorError.unreadableClip(source.clip.title)
             }
             let range = CMTimeRange(
@@ -556,10 +614,12 @@ final class VideoEditorModel: ObservableObject {
                 var insertedAudio = false
                 if let audioTrack = source.audioTrack {
                     let audioRange = try await audioTrack.load(.timeRange)
-                    let audioStart = max(startSeconds, audioRange.start.seconds)
-                    let audioEnd = min(endSeconds,
-                                       audioRange.start.seconds + audioRange.duration.seconds)
-                    if audioEnd > audioStart {
+                    let audioTrackStart = audioRange.start.seconds
+                    let audioTrackDuration = audioRange.duration.seconds
+                    let audioStart = max(startSeconds, audioTrackStart)
+                    let audioEnd = min(endSeconds, audioTrackStart + audioTrackDuration)
+                    if audioTrackStart.isFinite, audioTrackDuration.isFinite,
+                       audioTrackDuration > 0, audioEnd > audioStart + 0.01 {
                         let audioInsert = CMTimeRange(
                             start: CMTime(seconds: audioStart, preferredTimescale: 600),
                             duration: CMTime(seconds: audioEnd - audioStart,
@@ -585,6 +645,12 @@ final class VideoEditorModel: ObservableObject {
                                   into: renderSize),
                 at: cursor)
             cursor = CMTimeAdd(cursor, range.duration)
+            guard cursor.seconds.isFinite, cursor.seconds > 0 else {
+                throw VideoEditorError.exportFailed("مدة التركيب غير صالحة.")
+            }
+        }
+        guard cursor.seconds.isFinite, cursor.seconds > 0.01 else {
+            throw VideoEditorError.exportFailed("مدة التركيب غير صالحة.")
         }
 
         let instruction = AVMutableVideoCompositionInstruction()
@@ -606,19 +672,24 @@ final class VideoEditorModel: ObservableObject {
         for sources: [(size: CGSize, transform: CGAffineTransform, isImage: Bool)]
     ) -> CGSize {
         var size = CGSize(width: 1280, height: 720)
-        if let first = sources.first(where: { !$0.isImage }) {
+        if let first = sources.first(where: { !$0.isImage }),
+           first.size.width.isFinite, first.size.height.isFinite,
+           first.size.width > 0, first.size.height > 0 {
             let rect = CGRect(origin: .zero, size: first.size).applying(first.transform)
-            if rect.width > 0, rect.height > 0 {
+            if rect.width.isFinite, rect.height.isFinite,
+               rect.width > 0, rect.height > 0 {
                 size = CGSize(width: abs(rect.width), height: abs(rect.height))
             }
         }
         let longest = max(size.width, size.height)
-        if longest > 1920 {
+        if longest.isFinite, longest > 1920 {
             let scale = 1920 / longest
             size = CGSize(width: size.width * scale, height: size.height * scale)
         }
         func even(_ value: CGFloat) -> CGFloat {
-            max((value / 2).rounded() * 2, 2)
+            // أبعاد زوجية منتهية ومحصورة كما يتطلب H.264.
+            guard value.isFinite else { return 2 }
+            return min(max((value / 2).rounded() * 2, 2), 1920)
         }
         return CGSize(width: even(size.width), height: even(size.height))
     }
@@ -628,10 +699,16 @@ final class VideoEditorModel: ObservableObject {
     private static func fitTransform(naturalSize: CGSize,
                                      preferredTransform: CGAffineTransform,
                                      into renderSize: CGSize) -> CGAffineTransform {
+        guard naturalSize.width.isFinite, naturalSize.height.isFinite,
+              renderSize.width.isFinite, renderSize.height.isFinite,
+              renderSize.width > 0, renderSize.height > 0 else { return .identity }
         let rect = CGRect(origin: .zero, size: naturalSize).applying(preferredTransform)
-        guard rect.width > 0, rect.height > 0 else { return preferredTransform }
+        guard rect.width.isFinite, rect.height.isFinite,
+              rect.minX.isFinite, rect.minY.isFinite,
+              rect.width > 0, rect.height > 0 else { return .identity }
         let scale = min(renderSize.width / abs(rect.width),
                         renderSize.height / abs(rect.height))
+        guard scale.isFinite, scale > 0 else { return .identity }
         let tx = (renderSize.width - abs(rect.width) * scale) / 2 - rect.minX * scale
         let ty = (renderSize.height - abs(rect.height) * scale) / 2 - rect.minY * scale
         return preferredTransform
@@ -642,18 +719,35 @@ final class VideoEditorModel: ObservableObject {
     // MARK: مقطع صورة مؤقت
 
     private func imageVideoURL(for clip: VideoEditorClip) async throws -> URL {
-        guard let image = clip.image else { throw VideoEditorError.imageClipFailed }
-        let key = "\(clip.id.uuidString)-\(Int((clip.duration * 10).rounded()))"
+        guard let image = clip.image, clip.duration.isFinite, clip.duration > 0 else {
+            throw VideoEditorError.imageClipFailed
+        }
+        let safeDuration = min(max(clip.duration, 0.1), Self.maximumImageDuration)
+        let key = "\(clip.id.uuidString)-\(Int((safeDuration * 10).rounded()))"
         if let cached = imageVideoCache[key],
            FileManager.default.fileExists(atPath: cached.path) {
             return cached
         }
+        // بناء معاينة وتصدير معاً قد يطلبان نفس الصورة: انتظر الكاتب الأول
+        // بدل كتابة ملفين فوق نفس المسار.
+        var waits = 0
+        while imageVideoInFlight.contains(key) {
+            waits += 1
+            guard waits <= 600 else { throw VideoEditorError.imageClipFailed }
+            try await Task.sleep(nanoseconds: 50_000_000)
+            if let cached = imageVideoCache[key],
+               FileManager.default.fileExists(atPath: cached.path) {
+                return cached
+            }
+        }
+        imageVideoInFlight.insert(key)
+        defer { imageVideoInFlight.remove(key) }
         let folder = FileManager.default.temporaryDirectory
             .appendingPathComponent("CivilBoardVideoEditor", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let url = folder.appendingPathComponent(key + ".mp4")
         try? FileManager.default.removeItem(at: url)
-        let duration = clip.duration
+        let duration = safeDuration
         try await Task.detached(priority: .userInitiated) {
             try await Self.writeImageVideo(image: image, duration: duration, to: url)
         }.value
@@ -666,6 +760,12 @@ final class VideoEditorModel: ObservableObject {
     private nonisolated static func writeImageVideo(image: UIImage,
                                                     duration: Double,
                                                     to url: URL) async throws {
+        guard duration.isFinite, duration > 0,
+              image.size.width.isFinite, image.size.height.isFinite,
+              image.size.width > 0, image.size.height > 0 else {
+            throw VideoEditorError.imageClipFailed
+        }
+        let safeDuration = min(max(duration, 0.1), 30)
         let width = 1280
         let height = 720
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
@@ -696,20 +796,25 @@ final class VideoEditorModel: ObservableObject {
             throw writer.error ?? VideoEditorError.imageClipFailed
         }
         writer.startSession(atSourceTime: .zero)
-        let frameCount = max(Int((duration * 10).rounded()), 1)
+        let frameCount = max(Int((safeDuration * 10).rounded()), 1)
         for frame in 0..<frameCount {
             var spins = 0
             while !input.isReadyForMoreMediaData {
                 spins += 1
-                if spins > 2000 || writer.status == .failed {
+                if spins > 2000 || writer.status == .failed || writer.status == .cancelled {
+                    if writer.status == .writing { writer.cancelWriting() }
                     throw writer.error ?? VideoEditorError.imageClipFailed
                 }
                 try await Task.sleep(nanoseconds: 5_000_000)
             }
             let time = CMTime(seconds: Double(frame) / 10, preferredTimescale: 600)
             if !adaptor.append(pixelBuffer, withPresentationTime: time) {
+                if writer.status == .writing { writer.cancelWriting() }
                 throw writer.error ?? VideoEditorError.imageClipFailed
             }
+        }
+        guard writer.status == .writing else {
+            throw writer.error ?? VideoEditorError.imageClipFailed
         }
         input.markAsFinished()
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -738,8 +843,12 @@ final class VideoEditorModel: ObservableObject {
         let bounds = CGRect(x: 0, y: 0, width: width, height: height)
         let background = CIImage(color: .black).cropped(to: bounds)
         let source = CIImage(cgImage: cgImage)
+        guard source.extent.width.isFinite, source.extent.height.isFinite,
+              source.extent.width > 0, source.extent.height > 0,
+              source.extent.minX.isFinite, source.extent.minY.isFinite else { return nil }
         let scale = min(CGFloat(width) / source.extent.width,
                         CGFloat(height) / source.extent.height)
+        guard scale.isFinite, scale > 0 else { return nil }
         let scaledWidth = source.extent.width * scale
         let scaledHeight = source.extent.height * scale
         let foreground = source.transformed(by: CGAffineTransform(
@@ -754,6 +863,11 @@ final class VideoEditorModel: ObservableObject {
 
     /// حذف مقاطع الصور المؤقتة عند إغلاق المحرر (تُولّد من جديد عند الحاجة).
     func cleanupTempFiles() {
+        rebuildTask?.cancel()
+        rebuildGeneration += 1
+        // تصدير جارٍ يقرأ هذه الملفات؛ حذفها تحته يُسقطه. تبقى مؤقتة
+        // وتُستبدل عند الحاجة التالية.
+        guard !isExporting, imageVideoInFlight.isEmpty else { return }
         for url in imageVideoCache.values {
             try? FileManager.default.removeItem(at: url)
         }
@@ -769,6 +883,7 @@ final class VideoEditorModel: ObservableObject {
         statusMessage = "جارٍ تجهيز التصدير…"
         exportCancelRequested = false
         exportProgress = 0
+        let generation = editGeneration
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -782,10 +897,14 @@ final class VideoEditorModel: ObservableObject {
                 session.shouldOptimizeForNetworkUse = true
                 self.exportSession = session
                 let output = Self.exportOutputURL()
+                try FileManager.default.createDirectory(
+                    at: output.deletingLastPathComponent(),
+                    withIntermediateDirectories: true)
                 self.statusMessage = "جارٍ التصدير إلى MP4…"
                 let polling = Task { [weak self] in
                     while !Task.isCancelled {
-                        self?.exportProgress = Double(session.progress)
+                        let value = Double(session.progress)
+                        self?.exportProgress = value.isFinite ? min(max(value, 0), 1) : 0
                         try? await Task.sleep(nanoseconds: 200_000_000)
                     }
                 }
@@ -798,6 +917,17 @@ final class VideoEditorModel: ObservableObject {
                 polling.cancel()
                 self.exportProgress = nil
                 self.exportSession = nil
+                let size = (try? output.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                guard FileManager.default.fileExists(atPath: output.path), size > 0 else {
+                    try? FileManager.default.removeItem(at: output)
+                    throw VideoEditorError.exportFailed("لم يُنشأ ملف الناتج.")
+                }
+                if generation != self.editGeneration {
+                    // عُدّلت المقاطع أثناء التصدير: الناتج قديم لا يُعرض كحالي.
+                    try? FileManager.default.removeItem(at: output)
+                    self.statusMessage = "عُدّلت المقاطع أثناء التصدير؛ صدّر من جديد."
+                    return
+                }
                 self.exportedURL = output
                 self.statusMessage = "اكتمل التصدير: \(output.lastPathComponent) في ملفات التطبيق."
             } catch {
@@ -844,7 +974,11 @@ final class VideoEditorModel: ObservableObject {
     /// NSPhotoLibraryAddUsageDescription في Info.plist؛ بدونه ينهار
     /// التطبيق عند طلب الصلاحية، فنمتنع ونشرح بدل الانهيار.
     func saveExportedToPhotos() async {
-        guard let exportedURL else { return }
+        guard let exportedURL,
+              FileManager.default.fileExists(atPath: exportedURL.path) else {
+            if exportedURL != nil { errorMessage = "ملف الناتج لم يعد موجوداً؛ صدّر من جديد." }
+            return
+        }
         guard Bundle.main.object(
             forInfoDictionaryKey: "NSPhotoLibraryAddUsageDescription") != nil else {
             errorMessage = "الحفظ في الصور غير مفعّل: ينقص NSPhotoLibraryAddUsageDescription في إعدادات المشروع. الناتج محفوظ في ملفات التطبيق ويمكن مشاركته."
@@ -1197,7 +1331,9 @@ struct VideoEditorView: View {
 
     /// عرض كل مقطع بالنقاط حسب مدته ومقياس الخط الزمني.
     private func clipWidth(_ clip: VideoEditorClip) -> CGFloat {
-        max(CGFloat(clip.duration) * pixelsPerSecond, 44)
+        let pps = pixelsPerSecond.isFinite ? min(max(pixelsPerSecond, 1), 200) : 30
+        let width = CGFloat(clip.duration) * pps
+        return width.isFinite ? max(width, 44) : 44
     }
 
     private var timelineContentWidth: CGFloat {
@@ -1224,6 +1360,7 @@ struct VideoEditorView: View {
     }
 
     private func xPosition(forTime seconds: Double) -> CGFloat {
+        guard seconds.isFinite else { return 0 }
         var x: CGFloat = 0
         var cursor: Double = 0
         for clip in model.clips {
@@ -1241,6 +1378,7 @@ struct VideoEditorView: View {
 
     /// تحويل موضع أفقي (إزاحة تمرير الخط) إلى زمن على الخط الزمني.
     private func time(atX x: CGFloat) -> Double {
+        guard x.isFinite else { return 0 }
         var cursorX: CGFloat = 0
         var cursor: Double = 0
         for clip in model.clips {
@@ -1334,7 +1472,8 @@ struct VideoEditorView: View {
                 if zoomStartPPS == nil {
                     zoomStartPPS = pixelsPerSecond
                 }
-                guard let start = zoomStartPPS else { return }
+                guard let start = zoomStartPPS, start.isFinite,
+                      value.magnification.isFinite else { return }
                 pixelsPerSecond = min(max(start * value.magnification, 6), 90)
             }
             .onEnded { _ in
@@ -1373,9 +1512,13 @@ struct VideoEditorView: View {
     }
 
     private var rulerMarks: [Int] {
-        let total = Int(model.totalDuration.rounded(.up))
+        guard model.totalDuration.isFinite, model.totalDuration > 0 else { return [0] }
+        let total = Int(min(model.totalDuration, 86_400).rounded(.up))
         guard total > 0 else { return [0] }
-        return Array(stride(from: 0, through: total, by: rulerStep))
+        // مقطع طويل جداً لا يولّد آلاف العلامات في الواجهة.
+        var step = max(rulerStep, 1)
+        while total / step > 600 { step *= 2 }
+        return Array(stride(from: 0, through: total, by: step))
     }
 
     private var ruler: some View {
@@ -1518,8 +1661,12 @@ struct VideoEditorView: View {
     /// شريط مصغرات متصلة على طول المقطع مثل CapCut.
     private func filmstrip(clip: VideoEditorClip, width: CGFloat,
                            height: CGFloat) -> some View {
-        let tileWidth = height * 0.92
-        let tileCount = max(1, Int((width / tileWidth).rounded(.up)))
+        let baseTileWidth = max(height * 0.92, 1)
+        // مقطع طويل/مكبّر لا يولّد آلاف البلاطات؛ البلاطة تتسع بدلاً من ذلك.
+        let tileWidth = width.isFinite
+            ? max(baseTileWidth, width / 120) : baseTileWidth
+        let rawCount = width.isFinite ? (width / tileWidth).rounded(.up) : 1
+        let tileCount = min(max(1, Int(min(max(rawCount, 1), 120))), 120)
         return HStack(spacing: 0) {
             ForEach(0..<tileCount, id: \.self) { index in
                 filmstripTile(clip: clip,
@@ -1557,10 +1704,12 @@ struct VideoEditorView: View {
         if clip.isImage {
             return clip.thumbnail
         }
-        if !clip.thumbnails.isEmpty, clip.sourceDuration > 0 {
-            let sourceTime = clip.trimStart + fraction * clip.duration
-            let index = Int(sourceTime / clip.sourceDuration
-                            * Double(clip.thumbnails.count))
+        if !clip.thumbnails.isEmpty, clip.sourceDuration.isFinite,
+           clip.sourceDuration > 0, fraction.isFinite {
+            let sourceTime = clip.trimStart + min(max(fraction, 0), 1) * clip.duration
+            guard sourceTime.isFinite else { return clip.thumbnail }
+            let ratio = min(max(sourceTime / clip.sourceDuration, 0), 1)
+            let index = Int(ratio * Double(clip.thumbnails.count))
             return clip.thumbnails[min(max(index, 0), clip.thumbnails.count - 1)]
         }
         return clip.thumbnail
@@ -1603,7 +1752,10 @@ struct VideoEditorView: View {
                     guard let origin = trimDragOrigin else { return }
                     let pointsPerSecond = max(
                         clipWidth(clip) / CGFloat(max(clip.duration, 0.1)), 1)
+                    guard value.translation.width.isFinite,
+                          pointsPerSecond.isFinite, pointsPerSecond > 0 else { return }
                     let delta = Double(value.translation.width / pointsPerSecond)
+                    guard delta.isFinite else { return }
                     if clip.isImage {
                         // الصورة: المقبضان يغيّران المدة.
                         model.updateTrim(id: clip.id, start: 0,
@@ -1643,7 +1795,7 @@ struct VideoEditorView: View {
                     beginReorder(clip: clip)
                 case .second(true, let drag):
                     beginReorder(clip: clip)
-                    if let drag {
+                    if let drag, drag.translation.width.isFinite {
                         dragTranslationX = drag.translation.width
                         dropTargetIndex = reorderTargetIndex(
                             clip: clip, translationX: drag.translation.width)
@@ -1727,9 +1879,9 @@ struct VideoEditorView: View {
     private var statusStrip: some View {
         if let progress = model.exportProgress {
             HStack(spacing: 12) {
-                ProgressView(value: progress)
+                ProgressView(value: progress.isFinite ? min(max(progress, 0), 1) : 0)
                     .tint(capCutYellow)
-                Text("\(Int((progress * 100).rounded()))٪")
+                Text("\(Int((min(max(progress.isFinite ? progress : 0, 0), 1) * 100).rounded()))٪")
                     .font(.footnote.monospacedDigit())
                     .foregroundStyle(Color.white)
                 Button("إلغاء التصدير", role: .destructive) {
@@ -1931,7 +2083,8 @@ struct VideoEditorView: View {
     }
 
     private static func formatTime(_ seconds: Double) -> String {
-        let clamped = max(seconds, 0)
+        // Int(قيمة غير منتهية/ضخمة) ينهار؛ نثبّت أولاً.
+        let clamped = seconds.isFinite ? min(max(seconds, 0), 604_800) : 0
         let minutes = Int(clamped) / 60
         let rest = clamped - Double(minutes * 60)
         return String(format: "%d:%04.1f", minutes, rest)

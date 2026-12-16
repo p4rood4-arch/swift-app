@@ -150,6 +150,9 @@ enum ShapeDetector {
     private static func rectangleShape(from box: OrientedBox) -> DetectedShape {
         var w = box.width, h = box.height
         var angle = box.angle
+        // زاوية/أبعاد غير منتهية: حلقة التطبيع أدناه لا تنتهي مع inf.
+        guard w.isFinite, h.isFinite, angle.isFinite,
+              box.center.x.isFinite, box.center.y.isFinite else { return .unknown }
 
         // Normalize the angle to the range -45° to 45°
         while angle > .pi / 4 { angle -= .pi / 2; swap(&w, &h) }
@@ -172,6 +175,9 @@ enum ShapeDetector {
     }
 
     private static func ellipseShape(from box: OrientedBox) -> DetectedShape {
+        guard box.width.isFinite, box.height.isFinite, box.angle.isFinite,
+              box.center.x.isFinite, box.center.y.isFinite,
+              box.width > 0, box.height > 0 else { return .unknown }
         let longSide = max(box.width, box.height)
         let shortSide = min(box.width, box.height)
         if shortSide / longSide >= 0.88 {
@@ -241,9 +247,9 @@ enum ShapeDetector {
             guard distanceToTip >= 8, distanceToTip <= fullLength * 0.42 else { continue }
             let side = cross(start, tip, point)
             if side > 0 {
-                if left == nil || distance(point, tip) > distance(left!, tip) { left = point }
+                if left.map({ distance(point, tip) > distance($0, tip) }) ?? true { left = point }
             } else if side < 0 {
-                if right == nil || distance(point, tip) > distance(right!, tip) { right = point }
+                if right.map({ distance(point, tip) > distance($0, tip) }) ?? true { right = point }
             }
         }
         guard let left, let right else { return nil }
@@ -307,9 +313,9 @@ enum ShapeDetector {
 
     /// Resamples the stroke at equal distances along its length.
     private static func resample(_ points: [CGPoint], count: Int) -> [CGPoint] {
-        guard points.count >= 2 else { return points }
+        guard points.count >= 2, count >= 2 else { return points }
         let total = pathLength(points)
-        guard total > 0 else { return points }
+        guard total > 0, total.isFinite else { return points }
         let step = total / CGFloat(count - 1)
         var result: [CGPoint] = [points[0]]
         var carried: CGFloat = 0
@@ -317,7 +323,8 @@ enum ShapeDetector {
         for index in 1..<points.count {
             var current = points[index]
             var segment = distance(previous, current)
-            while carried + segment >= step, segment > 0 {
+            // سقف صلب: تقريب فاصلة عائمة عند إحداثيات ضخمة لا يعلّق الحلقة.
+            while carried + segment >= step, segment > 0, result.count <= count * 4 {
                 let t = (step - carried) / segment
                 let point = CGPoint(x: previous.x + (current.x - previous.x) * t, y: previous.y + (current.y - previous.y) * t)
                 result.append(point)
@@ -350,6 +357,9 @@ enum ShapeDetector {
     }
 
     private static func minimumAreaBox(_ hull: [CGPoint]) -> OrientedBox {
+        guard hull.count >= 2 else {
+            return OrientedBox(center: hull.first ?? .zero, width: 0, height: 0, angle: 0)
+        }
         var best = OrientedBox(center: .zero, width: .greatestFiniteMagnitude, height: .greatestFiniteMagnitude, angle: 0)
         var bestArea = CGFloat.greatestFiniteMagnitude
         for index in hull.indices {
@@ -394,7 +404,8 @@ enum ShapeDetector {
             while upper.count >= 2, turn(upper[upper.count - 2], upper[upper.count - 1], p) <= 0 { upper.removeLast() }
             upper.append(p)
         }
-        lower.removeLast(); upper.removeLast()
+        if !lower.isEmpty { lower.removeLast() }
+        if !upper.isEmpty { upper.removeLast() }
         return lower + upper
     }
 
@@ -452,8 +463,10 @@ enum ShapeDetector {
     // MARK: Builders
 
     private static func buildStroke(points: [CGPoint], ink: PKInk, width: CGFloat) -> PKStroke? {
-        guard points.count >= 2 else { return nil }
-        let safeWidth = max(width, 1)
+        let finitePoints = points.filter { $0.x.isFinite && $0.y.isFinite }
+        guard finitePoints.count >= 2 else { return nil }
+        let points = finitePoints
+        let safeWidth = width.isFinite ? min(max(width, 1), 64) : 3
         let controlPoints = points.enumerated().map { index, point in
             PKStrokePoint(location: point, timeOffset: TimeInterval(index) * 0.008, size: CGSize(width: safeWidth, height: safeWidth), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
         }
@@ -463,7 +476,9 @@ enum ShapeDetector {
 
     private static func interpolatedLine(from start: CGPoint, to end: CGPoint) -> [CGPoint] {
         let length = distance(start, end)
-        let segmentCount = max(Int(length / 3), 2)
+        guard length.isFinite else { return [start, end] }
+        // خط عملاق/تالف لا يولّد ملايين النقاط ولا Int(inf).
+        let segmentCount = min(max(Int(min(length / 3, 4096)), 2), 4096)
         return (0...segmentCount).map { index in
             let progress = CGFloat(index) / CGFloat(segmentCount)
             return CGPoint(x: start.x + (end.x - start.x) * progress, y: start.y + (end.y - start.y) * progress)
@@ -620,7 +635,10 @@ final class HandwritingRecognizer {
     func recogniseStrokes(_ strokes: [PKStroke], language: String) async -> HandwritingRecognitionResult? {
         guard !strokes.isEmpty else { return nil }
         let bounds = strokes.map(\.renderBounds).reduce(CGRect.null) { $0.union($1) }.standardized
-        guard !bounds.isNull, !bounds.isEmpty else { return nil }
+        // حدود غير منتهية = لا صورة ولا تحويل، والحبر يبقى بصمت.
+        guard !bounds.isNull, !bounds.isEmpty,
+              bounds.minX.isFinite, bounds.minY.isFinite,
+              bounds.width.isFinite, bounds.height.isFinite else { return nil }
 
         let preferArabic = !language.lowercased().hasPrefix("en")
         let arabicSupported = Self.supportsArabic()
@@ -733,14 +751,21 @@ final class HandwritingRecognizer {
     private static func render(strokes: [PKStroke], bounds: CGRect,
                                thicken: CGFloat, widthCap: CGFloat,
                                padFraction: CGFloat, targetHeight: CGFloat) -> CGImage? {
+        guard bounds.width.isFinite, bounds.height.isFinite,
+              bounds.width > 0, bounds.height > 0 else { return nil }
         var scale = targetHeight / max(bounds.height, 1)
         scale = min(max(scale, 4), 32)
         if bounds.width * scale > 3000 { scale = 3000 / max(bounds.width, 1) }
+        // ضربة طويلة عمودياً (خط/شكل تسلل للتحويل) لا تصنع صورة
+        // بارتفاع آلاف البكسلات تستهلك الذاكرة أو تفشل صامتة.
+        if bounds.height * scale > 1400 { scale = 1400 / max(bounds.height, 1) }
+        guard scale.isFinite, scale > 0 else { return nil }
         let glyphHeight = bounds.height * scale
         let pad = max(glyphHeight * padFraction, 48)
         let width = bounds.width * scale + pad * 2
         let height = glyphHeight + pad * 2
-        guard width >= 32, height >= 32 else { return nil }
+        guard width.isFinite, height.isFinite,
+              width >= 32, height >= 32, width <= 4200, height <= 3200 else { return nil }
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
@@ -1019,6 +1044,7 @@ struct InteractiveBoardImageView: View {
         let a0 = atan2(Double(value.startLocation.y - o.y), Double(value.startLocation.x - o.x))
         let a1 = atan2(Double(value.location.y - o.y), Double(value.location.x - o.x))
         var delta = a1 - a0
+        guard delta.isFinite, start.isFinite else { return start.isFinite ? start : 0 }
         while delta > .pi { delta -= 2 * .pi }
         while delta < -.pi { delta += 2 * .pi }
         return start + delta
@@ -1139,7 +1165,7 @@ struct ImageCropView: View {
         HStack(spacing: 10) {
             Text(label).font(.caption).foregroundStyle(.secondary).frame(width: 42, alignment: .leading)
             Slider(value: value, in: range)
-            Text("\(Int(value.wrappedValue * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 48, alignment: .trailing)
+            Text("\(Int(min(max(value.wrappedValue.isFinite ? value.wrappedValue : 0, 0), 1) * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 48, alignment: .trailing)
         }
     }
 }

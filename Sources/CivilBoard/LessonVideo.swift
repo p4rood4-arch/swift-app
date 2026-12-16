@@ -60,7 +60,7 @@ final class LessonVideoRecorder: ObservableObject {
         let segments = Array(rawSegments.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.prefix(20))
         guard !segments.isEmpty else { throw MCPToolError(message: "segments مطلوبة: مصفوفة {text, point_text?, seconds?}.") }
         guard let docID = session.activeDocumentID ?? session.documents.first?.id,
-              let doc = session.document(docID) else {
+              let doc = session.document(docID), !doc.pages.isEmpty else {
             throw MCPToolError(message: "لا يوجد ملف مفتوح لتصوير شرحه.")
         }
         let pageIndex = min(max(session.activePageIndex, 0), max(doc.pages.count - 1, 0))
@@ -125,11 +125,17 @@ final class LessonVideoRecorder: ObservableObject {
         for (i, segment) in segments.enumerated() {
             let audioDuration = Double(narrations[i].count) / Self.sampleRate
             let estimate = max(Double(segment.text.count) / 13.0, 2.5)
-            let wanted = segment.seconds ?? max(audioDuration + 0.5, estimate)
-            durations.append(min(max(wanted, audioDuration + 0.3, 2.5), 45))
+            // seconds غير منتهية تسمّم المجموع كله (وInt(NaN) ينهار).
+            let requested = segment.seconds.flatMap { $0.isFinite ? $0 : nil }
+            let wanted = requested ?? max(audioDuration + 0.5, estimate)
+            let duration = min(max(wanted, audioDuration + 0.3, 2.5), 45)
+            durations.append(duration.isFinite ? duration : 2.5)
         }
         let total = intro + durations.reduce(0, +) + outro
-        guard total <= 240 else { throw MCPToolError(message: "الشرح طويل جداً (\(Int(total)) ثانية)؛ قلّل المقاطع.") }
+        guard total.isFinite, total > 0, total <= 240 else {
+            let shown = total.isFinite ? Int(min(max(total, 0), 86_400)) : 0
+            throw MCPToolError(message: "الشرح طويل جداً (\(shown) ثانية)؛ قلّل المقاطع.")
+        }
 
         // مسار الصوت الكامل: تعليق + نقرات انتقال + نغمة مقدمة/خاتمة خفيفة.
         var audio = [Float](repeating: 0, count: Int(total * Self.sampleRate) + 4410)
@@ -182,6 +188,10 @@ final class LessonVideoRecorder: ObservableObject {
     }
 
     private static func saveToPhotos(_ url: URL) async -> Bool {
+        // بلا وصف الصلاحية في Info.plist ينهار التطبيق عند طلبها.
+        guard Bundle.main.object(
+            forInfoDictionaryKey: "NSPhotoLibraryAddUsageDescription") != nil,
+              FileManager.default.fileExists(atPath: url.path) else { return false }
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else { return false }
         return await withCheckedContinuation { continuation in
@@ -207,8 +217,13 @@ extension LessonVideoRecorder {
         func append(_ buffer: AVAudioPCMBuffer) {
             lock.lock(); defer { lock.unlock() }
             if buffer.frameLength == 0 { finished = true; return }
+            // بلا قنوات يكون channels[0] خارج الحدود؛ وسقف عينات يحمي الذاكرة
+            // من نص تعليق طويل جداً.
+            guard buffer.format.channelCount > 0,
+                  buffer.format.sampleRate.isFinite, buffer.format.sampleRate > 0,
+                  samples.count < 5_292_000 else { return }
             rate = buffer.format.sampleRate
-            let frames = Int(buffer.frameLength)
+            let frames = min(Int(buffer.frameLength), 5_292_000 - samples.count)
             if let channels = buffer.floatChannelData {
                 samples.append(contentsOf: UnsafeBufferPointer(start: channels[0], count: frames))
             } else if let channels = buffer.int16ChannelData {
@@ -247,15 +262,19 @@ extension LessonVideoRecorder {
         }
         if !collector.isFinished { synthesizer.stopSpeaking(at: .immediate) }
         let (samples, rate) = collector.result()
-        guard !samples.isEmpty, rate > 0 else { return [] }
+        guard !samples.isEmpty, rate.isFinite, rate > 0 else { return [] }
         if abs(rate - sampleRate) < 1 { return samples }
         // إعادة معاينة خطية إلى 44.1kHz.
         let ratio = sampleRate / rate
-        let count = Int(Double(samples.count) * ratio)
+        guard ratio.isFinite, ratio > 0 else { return [] }
+        let rawCount = Double(samples.count) * ratio
+        guard rawCount.isFinite, rawCount > 0 else { return [] }
+        let count = Int(min(rawCount, 5_292_000))
         var out = [Float](repeating: 0, count: count)
         for i in 0..<count {
             let pos = Double(i) / ratio
-            let lo = min(Int(pos), samples.count - 1)
+            guard pos.isFinite else { break }
+            let lo = min(max(Int(min(pos, Double(samples.count - 1))), 0), samples.count - 1)
             let hi = min(lo + 1, samples.count - 1)
             let frac = Float(pos - Double(lo))
             out[i] = samples[lo] * (1 - frac) + samples[hi] * frac
@@ -264,10 +283,11 @@ extension LessonVideoRecorder {
     }
 
     static func mix(_ source: [Float], into track: inout [Float], at seconds: Double) {
-        let start = Int(seconds * sampleRate)
+        guard seconds.isFinite, !track.isEmpty else { return }
+        let start = Int(min(max(seconds, 0), 300) * sampleRate)
         for (i, value) in source.enumerated() {
             let index = start + i
-            if index >= 0 && index < track.count {
+            if index >= 0 && index < track.count, value.isFinite {
                 track[index] = min(max(track[index] + value, -0.98), 0.98)
             }
         }
@@ -275,8 +295,10 @@ extension LessonVideoRecorder {
 
     static func addTone(into track: inout [Float], at seconds: Double,
                         frequency: Double, seconds length: Double, amplitude: Float) {
-        let start = Int(seconds * sampleRate)
-        let count = Int(length * sampleRate)
+        guard seconds.isFinite, length.isFinite, frequency.isFinite,
+              length > 0, !track.isEmpty else { return }
+        let start = Int(min(max(seconds, 0), 300) * sampleRate)
+        let count = Int(min(length, 5) * sampleRate)
         for i in 0..<count {
             let index = start + i
             guard index >= 0 && index < track.count else { continue }
@@ -296,6 +318,12 @@ extension LessonVideoRecorder {
     private func renderVideo(fileURL: URL, title: String, pageImage: UIImage,
                              segments: [LessonSegment], rects: [CGRect], durations: [Double],
                              intro: Double, outro: Double, total: Double, audio: [Float]) async throws {
+        guard total.isFinite, total > 0, total <= 300,
+              intro.isFinite, outro.isFinite, intro >= 0, outro >= 0,
+              segments.count == rects.count, segments.count == durations.count,
+              durations.allSatisfy({ $0.isFinite && $0 > 0 }) else {
+            throw MCPToolError(message: "بيانات فيديو الشرح غير صالحة.")
+        }
         try? FileManager.default.removeItem(at: fileURL)
         let writer = try AVAssetWriter(outputURL: fileURL, fileType: .mp4)
         let videoSettings: [String: Any] = [
@@ -333,6 +361,9 @@ extension LessonVideoRecorder {
             AVNumberOfChannelsKey: 1,
             AVEncoderBitRateKey: 96000
         ]
+        guard formatDescription != nil else {
+            throw MCPToolError(message: "تعذّر تجهيز صوت الفيديو.")
+        }
         let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings,
                                             sourceFormatHint: formatDescription)
         audioInput.expectsMediaDataInRealTime = false
@@ -356,45 +387,57 @@ extension LessonVideoRecorder {
         }
         let pageRect = Self.pageRect(for: pageImage)
 
-        let frameCount = Int(total * Self.fps)
+        let frameCount = max(Int(min(total, 300) * Self.fps), 1)
         var audioCursor = 0 // عينات أُرسلت حتى الآن
         let chunkSamples = Int(Self.sampleRate / 2)
 
         func appendAudio(upTo seconds: Double) {
-            let target = min(Int(seconds * Self.sampleRate), audio.count)
+            guard seconds.isFinite else { return }
+            let target = min(Int(min(max(seconds, 0), 300) * Self.sampleRate), audio.count)
             while audioCursor < target {
                 if cancelRequested { return }
+                var spins = 0
                 while !audioInput.isReadyForMoreMediaData {
-                    if writer.status == .failed || cancelRequested { return }
+                    spins += 1
+                    if writer.status == .failed || writer.status == .cancelled
+                        || cancelRequested || spins > 4000 { return }
                     usleep(5000)
                 }
                 let count = min(chunkSamples, target - audioCursor)
-                if let sample = Self.makeAudioSampleBuffer(
+                if count > 0, audioCursor >= 0, audioCursor + count <= audio.count,
+                   let sample = Self.makeAudioSampleBuffer(
                     samples: Array(audio[audioCursor..<(audioCursor + count)]),
                     startSample: audioCursor, formatDescription: formatDescription) {
-                    audioInput.append(sample)
+                    if !audioInput.append(sample), writer.status == .failed { return }
                 }
                 audioCursor += count
             }
         }
 
         for frame in 0...frameCount {
-            if cancelRequested { writer.cancelWriting(); return }
+            if cancelRequested { if writer.status == .writing { writer.cancelWriting() }; return }
             let time = Double(frame) / Self.fps
             appendAudio(upTo: time + 0.5)
+            var spins = 0
             while !videoInput.isReadyForMoreMediaData {
-                if writer.status == .failed {
+                spins += 1
+                if writer.status == .failed || writer.status == .cancelled || spins > 4000 {
+                    if writer.status == .writing { writer.cancelWriting() }
                     throw MCPToolError(message: "فشلت كتابة الفيديو: \(writer.error?.localizedDescription ?? "")")
                 }
-                if cancelRequested { writer.cancelWriting(); return }
+                if cancelRequested { if writer.status == .writing { writer.cancelWriting() }; return }
                 usleep(5000)
             }
             let image = Self.drawFrame(time: time, intro: intro, outro: outro, total: total,
                                        durations: durations, rects: rects, pageRect: pageRect,
                                        introBG: introBG, outroBG: outroBG, segmentBGs: segmentBGs,
                                        avatar: Self.avatarImage)
-            if let buffer = Self.pixelBuffer(from: image, pool: adaptor.pixelBufferPool) {
-                adaptor.append(buffer, withPresentationTime: CMTime(seconds: time, preferredTimescale: 600))
+            if let buffer = Self.pixelBuffer(from: image, pool: adaptor.pixelBufferPool),
+               time.isFinite, time >= 0 {
+                if !adaptor.append(buffer, withPresentationTime: CMTime(seconds: time, preferredTimescale: 600)),
+                   writer.status == .failed {
+                    throw MCPToolError(message: "فشلت كتابة الفيديو: \(writer.error?.localizedDescription ?? "")")
+                }
             }
             if frame % 20 == 0 {
                 progress = 0.25 + 0.7 * Double(frame) / Double(max(frameCount, 1))
@@ -403,6 +446,9 @@ extension LessonVideoRecorder {
             }
         }
         appendAudio(upTo: total)
+        guard writer.status == .writing else {
+            throw MCPToolError(message: "لم يكتمل الفيديو: \(writer.error?.localizedDescription ?? "حالة \(writer.status.rawValue)")")
+        }
         videoInput.markAsFinished()
         audioInput.markAsFinished()
         await withCheckedContinuation { continuation in
@@ -415,8 +461,8 @@ extension LessonVideoRecorder {
 
     private static func makeAudioSampleBuffer(samples: [Float], startSample: Int,
                                               formatDescription: CMAudioFormatDescription?) -> CMSampleBuffer? {
-        guard let formatDescription, !samples.isEmpty else { return nil }
-        var int16 = samples.map { Int16(min(max($0, -1), 1) * 32767) }
+        guard let formatDescription, !samples.isEmpty, startSample >= 0 else { return nil }
+        var int16 = samples.map { $0.isFinite ? Int16(min(max($0, -1), 1) * 32767) : Int16(0) }
         let byteCount = int16.count * 2
         var blockBuffer: CMBlockBuffer?
         guard CMBlockBufferCreateWithMemoryBlock(
@@ -424,9 +470,10 @@ extension LessonVideoRecorder {
             blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
             offsetToData: 0, dataLength: byteCount, flags: 0,
             blockBufferOut: &blockBuffer) == kCMBlockBufferNoErr, let blockBuffer else { return nil }
-        let copied = int16.withUnsafeMutableBytes { raw in
-            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: blockBuffer,
-                                          offsetIntoDestination: 0, dataLength: byteCount)
+        let copied: OSStatus = int16.withUnsafeMutableBytes { raw in
+            guard let baseAddress = raw.baseAddress else { return kCMBlockBufferBadCustomBlockSourceErr }
+            return CMBlockBufferReplaceDataBytes(with: baseAddress, blockBuffer: blockBuffer,
+                                                 offsetIntoDestination: 0, dataLength: byteCount)
         }
         guard copied == kCMBlockBufferNoErr else { return nil }
         var sampleBuffer: CMSampleBuffer?
@@ -455,8 +502,10 @@ extension LessonVideoRecorder {
         guard let buffer else { return nil }
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
-        guard let context = CGContext(
-            data: CVPixelBufferGetBaseAddress(buffer),
+        guard let baseAddress = CVPixelBufferGetBaseAddress(buffer),
+              CVPixelBufferGetBytesPerRow(buffer) > 0,
+              let context = CGContext(
+            data: baseAddress,
             width: Int(canvas.width), height: Int(canvas.height),
             bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
             space: CGColorSpaceCreateDeviceRGB(),
@@ -473,7 +522,10 @@ extension LessonVideoRecorder {
 extension LessonVideoRecorder {
     private static func pageRect(for pageImage: UIImage) -> CGRect {
         let maxRect = CGRect(x: 36, y: 24, width: 820, height: 560)
+        guard pageImage.size.width.isFinite, pageImage.size.height.isFinite,
+              pageImage.size.width > 0, pageImage.size.height > 0 else { return maxRect }
         let aspect = pageImage.size.width / max(pageImage.size.height, 1)
+        guard aspect.isFinite, aspect > 0 else { return maxRect }
         var size = CGSize(width: maxRect.height * aspect, height: maxRect.height)
         if size.width > maxRect.width {
             size = CGSize(width: maxRect.width, height: maxRect.width / aspect)
@@ -514,7 +566,8 @@ extension LessonVideoRecorder {
         }
         let imageRect = CGRect(x: card.minX + 10, y: card.minY + 10,
                                width: card.width - 20, height: card.height - 92)
-        if let avatar {
+        if let avatar, avatar.size.width.isFinite, avatar.size.height.isFinite,
+           avatar.size.width > 0, avatar.size.height > 0 {
             let clip = UIBezierPath(roundedRect: imageRect, cornerRadius: 28)
             UIGraphicsGetCurrentContext()?.saveGState()
             clip.addClip()
@@ -675,6 +728,8 @@ extension LessonVideoRecorder {
             }
             var start = intro
             for i in durations.indices {
+                guard i < rects.count, i < segmentBGs.count,
+                      durations[i].isFinite, durations[i] > 0 else { break }
                 let end = start + durations[i]
                 if time < end || i == durations.count - 1 && time < total - outro {
                     segmentBGs[i].draw(in: CGRect(origin: .zero, size: canvas))
@@ -750,7 +805,7 @@ struct LessonVideoSettingsSection: View {
                     }
                 }
             if recorder.isRendering {
-                ProgressView(value: recorder.progress) {
+                ProgressView(value: recorder.progress.isFinite ? min(max(recorder.progress, 0), 1) : 0) {
                     Text(recorder.statusMessage).font(.footnote)
                 }
                 Button(role: .destructive) { recorder.cancel() } label: {

@@ -109,6 +109,39 @@ final class PointerController: ObservableObject {
     var mousePointerSize: CGFloat = 30
     var selectionHeight: CGFloat = 24
 
+    /// أثر خط الليزر من رأس السهم: ذاكرة فقط، لا يُحفظ في المستند
+    /// ولا يظهر في PDF/التصدير (الرسم من نموذج الصفحة وحده).
+    @Published var laserSamples: [LaserTrailSample] = []
+    let laserLifetime: TimeInterval = 2.8
+    private var laserClearWork: DispatchWorkItem?
+
+    /// يضيف نقطة لخط الليزر (بخنق مسافة حتى لا تتضخم العينات)،
+    /// ويجدول مسح الأثر كله بعد انتهاء عمره من آخر نقطة.
+    func addLaserSample(at point: CGPoint) {
+        guard point.x.isFinite, point.y.isFinite else { return }
+        if let last = laserSamples.last,
+           hypot(point.x - last.location.x, point.y - last.location.y) < 2 {
+            return
+        }
+        laserSamples.append(LaserTrailSample(location: point))
+        if laserSamples.count > 900 {
+            laserSamples.removeFirst(laserSamples.count - 900)
+        }
+        laserClearWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.laserSamples = []
+        }
+        laserClearWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + laserLifetime + 0.15,
+                                      execute: work)
+    }
+
+    func clearLaser() {
+        laserClearWork?.cancel()
+        laserClearWork = nil
+        if !laserSamples.isEmpty { laserSamples = [] }
+    }
+
     private var selectionStart: CGPoint?
 
     func move(to location: CGPoint) {
@@ -118,9 +151,9 @@ final class PointerController: ObservableObject {
         } else {
             let size = mousePointerSize
             let minX = pageBounds.minX + size * 0.06
-            let maxX = pageBounds.maxX - size * 0.94
+            let maxX = max(pageBounds.maxX - size * 0.94, minX)
             let minY = pageBounds.minY + size * 0.02
-            let maxY = pageBounds.maxY - size * 0.98
+            let maxY = max(pageBounds.maxY - size * 0.98, minY)
 
             clamped = CGPoint(
                 x: min(max(location.x, minX), maxX),
@@ -198,6 +231,10 @@ struct MousePointerOverlay: View {
                                 if distance > 5 { controller.isDragging = true }
 
                                 controller.move(to: value.location)
+                                // خط الليزر يتبع رأس السهم نفسه بالقلم أو الإصبع.
+                                controller.addLaserSample(at: CGPoint(
+                                    x: controller.pointerLocation.x - mousePointerSize * 0.04,
+                                    y: controller.pointerLocation.y - mousePointerSize * 1.03))
 
                                 if controller.selectionMode && controller.isDragging {
                                     let tipLocation = CGPoint(
@@ -241,6 +278,20 @@ struct MousePointerOverlay: View {
                         controller.mousePointerSize = mousePointerSize
                         controller.pageBounds = CGRect(origin: .zero, size: newSize)
                     }
+
+                // أثر الليزر المتلاشي تحت السهم: يُعاد رسمه مع الوقت
+                // حتى يختفي تدريجياً بعد ثوانٍ من توقف الحركة.
+                if !controller.laserSamples.isEmpty {
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                        LaserPointerOverlay(
+                            samples: controller.laserSamples,
+                            color: .red,
+                            lineWidth: 5,
+                            currentDate: timeline.date,
+                            lifetime: controller.laserLifetime)
+                    }
+                    .allowsHitTesting(false)
+                }
 
                 if let rect = controller.selectionRect, rect.width > 0.5 {
                     Rectangle()
@@ -322,8 +373,27 @@ struct LaserPointerOverlay: View {
 
     var body: some View {
         Canvas { context, _ in
+            guard lifetime > 0 else { return }
             let visibleSamples = samples.filter {
-                currentDate.timeIntervalSince($0.createdAt) < lifetime
+                let age = currentDate.timeIntervalSince($0.createdAt)
+                return age >= 0 && age < lifetime
+                    && $0.location.x.isFinite && $0.location.y.isFinite
+            }
+
+            // نقرة واحدة بلا سحب: نقطة ليزر مضيئة تتلاشى.
+            if visibleSamples.count == 1, let only = visibleSamples.first {
+                let remaining = max(0, 1 - currentDate.timeIntervalSince(only.createdAt) / lifetime)
+                let glow = CGRect(x: only.location.x - lineWidth * 2,
+                                  y: only.location.y - lineWidth * 2,
+                                  width: lineWidth * 4, height: lineWidth * 4)
+                context.fill(Path(ellipseIn: glow),
+                             with: .color(color.opacity(0.35 * remaining)))
+                let core = CGRect(x: only.location.x - lineWidth * 0.7,
+                                  y: only.location.y - lineWidth * 0.7,
+                                  width: lineWidth * 1.4, height: lineWidth * 1.4)
+                context.fill(Path(ellipseIn: core),
+                             with: .color(color.opacity(remaining)))
+                return
             }
 
             guard visibleSamples.count > 1 else {
@@ -347,12 +417,31 @@ struct LaserPointerOverlay: View {
                 segment.move(to: previous.location)
                 segment.addLine(to: current.location)
 
-                // No glow, only a fading line trail
+                // خط مضيء: هالة عريضة شفافة + قلب ملوّن + قلب أبيض رفيع،
+                // والكل يتلاشى مع عمر النقطة.
+                context.stroke(
+                    segment,
+                    with: .color(color.opacity(0.32 * remainingLife)),
+                    style: StrokeStyle(
+                        lineWidth: lineWidth * 3,
+                        lineCap: .round,
+                        lineJoin: .round
+                    )
+                )
                 context.stroke(
                     segment,
                     with: .color(color.opacity(remainingLife)),
                     style: StrokeStyle(
                         lineWidth: lineWidth,
+                        lineCap: .round,
+                        lineJoin: .round
+                    )
+                )
+                context.stroke(
+                    segment,
+                    with: .color(Color.white.opacity(0.75 * remainingLife)),
+                    style: StrokeStyle(
+                        lineWidth: max(lineWidth * 0.35, 1),
                         lineCap: .round,
                         lineJoin: .round
                     )

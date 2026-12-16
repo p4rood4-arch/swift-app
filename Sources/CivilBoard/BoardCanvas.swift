@@ -130,6 +130,7 @@ final class BackgroundView: UIView {
         let pageRect = pageSize.rect
         let sx = CGFloat(cg.width) / max(pageRect.width, 1)
         let sy = CGFloat(cg.height) / max(pageRect.height, 1)
+        guard sx.isFinite, sy.isFinite, sx > 0, sy > 0 else { return }
         let src = CGRect(x: rect.minX * sx, y: rect.minY * sy,
                          width: rect.width * sx, height: rect.height * sy)
         // قصّ داخل حدود الصورة فقط، ورسم الجزء المقصوص في موضعه
@@ -173,8 +174,11 @@ final class BackgroundView: UIView {
         context.setStrokeColor(UIColor.systemBlue.withAlphaComponent(0.10).cgColor)
         context.setLineWidth(0.55)
         
-        let rowHeight: CGFloat = PageMetrics.fontSize * lineSpacing
-        let rowCount: Int = max(Int(writable.height / rowHeight), 1)
+        // lineSpacing تالف (صفر/سالب/NaN من بيانات قديمة) لا يحوّل
+        // القسمة إلى Int(inf) فينهار الرسم؛ سطر افتراضي آمن بدلاً منه.
+        let rawRowHeight: CGFloat = PageMetrics.fontSize * lineSpacing
+        let rowHeight: CGFloat = rawRowHeight.isFinite ? min(max(rawRowHeight, 4), 200) : PageMetrics.lineHeight
+        let rowCount: Int = min(max(Int(writable.height / rowHeight), 1), 400)
         for index in 0...rowCount {
             let y: CGFloat = writable.minY + CGFloat(index) * rowHeight
             context.move(to: CGPoint(x: writable.minX, y: y))
@@ -191,7 +195,9 @@ final class BackgroundView: UIView {
         context.clip(to: writable)
         context.setStrokeColor(UIColor.systemBlue.withAlphaComponent(0.14).cgColor)
         context.setLineWidth(0.6)
-        let step: CGFloat = PageMetrics.fontSize * lineSpacing
+        // خطوة صفر/سالبة = حلقة while لا تنتهي؛ تُسقَّف من الأسفل دائماً.
+        let rawStep: CGFloat = PageMetrics.fontSize * lineSpacing
+        let step: CGFloat = rawStep.isFinite ? min(max(rawStep, 4), 200) : PageMetrics.lineHeight
         switch template {
         case .grid:
             var x = writable.minX
@@ -372,9 +378,12 @@ final class ShapeHandlesOverlay: UIView {
     var onMoveBegan: (() -> Void)?
     var onMoveChanged: ((CGSize) -> Void)?
     var onMoveEnded: (() -> Void)?
+    /// حذف الشكل المحدد (زر واضح عند الزاوية، بطلب Omar).
+    var onDelete: (() -> Void)?
     
     private let outline = CAShapeLayer()
     private var handleViews: [(Handle, UIView)] = []
+    private let deleteButton = UIButton(type: .system)
     private(set) var contentRect: CGRect = .null
     private let visualSize: CGFloat = 14
     private let touchSize: CGFloat = 40
@@ -411,8 +420,25 @@ final class ShapeHandlesOverlay: UIView {
             addSubview(container)
             handleViews.append((handle, container))
         }
+
+        deleteButton.frame = CGRect(x: 0, y: 0, width: 44, height: 44)
+        deleteButton.setImage(UIImage(systemName: "xmark.circle.fill",
+                                      withConfiguration: UIImage.SymbolConfiguration(pointSize: 26, weight: .semibold)),
+                              for: .normal)
+        deleteButton.tintColor = .systemRed
+        deleteButton.backgroundColor = .white
+        deleteButton.layer.cornerRadius = 22
+        deleteButton.layer.shadowColor = UIColor.black.cgColor
+        deleteButton.layer.shadowOpacity = 0.2
+        deleteButton.layer.shadowRadius = 3
+        deleteButton.layer.shadowOffset = CGSize(width: 0, height: 1)
+        deleteButton.accessibilityLabel = "حذف الشكل"
+        deleteButton.addTarget(self, action: #selector(handleDeleteTap), for: .touchUpInside)
+        addSubview(deleteButton)
     }
     
+    @objc private func handleDeleteTap() { onDelete?() }
+
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     
     func show(rect: CGRect) {
@@ -453,7 +479,8 @@ final class ShapeHandlesOverlay: UIView {
     
     func isOverHandle(_ point: CGPoint) -> Bool {
         guard !isHidden else { return false }
-        return handleViews.contains { $0.1.frame.contains(point) }
+        return deleteButton.frame.contains(point)
+            || handleViews.contains { $0.1.frame.contains(point) }
     }
     
     /// هل النقطة داخل إطار الشكل المحدد (للتحريك بالسحب من أي موضع داخله)؟
@@ -495,6 +522,10 @@ final class ShapeHandlesOverlay: UIView {
             }
             view.center = point
         }
+        // زر الحذف عند الزاوية العلوية اليمنى، مزاحاً قليلاً للخارج
+        // حتى لا يغطي مقبض الزاوية نفسه.
+        deleteButton.center = CGPoint(x: r.maxX + 16, y: r.minY - 16)
+        bringSubviewToFront(deleteButton)
     }
     
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
@@ -514,6 +545,7 @@ final class ShapeHandlesOverlay: UIView {
     
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden else { return nil }
+        if deleteButton.frame.contains(point) { return deleteButton }
         for (_, view) in handleViews where view.frame.contains(point) {
             return view
         }
@@ -613,7 +645,12 @@ final class HiddenTextLayerView: UIView, UIEditMenuInteractionDelegate {
 
     /// موضع السطر داخل lineTextViews المبنية (لا فهرس lines الخام).
     func lineIndex(at point: CGPoint) -> Int? {
-        builtLineIndices.indices.first { pageRect(for: lines[builtLineIndices[$0]]).contains(point) }
+        // حاجز فهرس: builtLineIndices وlines يُبنيان معاً، لكن أي
+        // تحديث متداخل لا يجب أن يحوّل فهرساً قديماً إلى كراش.
+        builtLineIndices.indices.first {
+            lines.indices.contains(builtLineIndices[$0])
+                && pageRect(for: lines[builtLineIndices[$0]]).contains(point)
+        }
     }
 
     func containsLine(at point: CGPoint) -> Bool {
@@ -650,9 +687,11 @@ final class HiddenTextLayerView: UIView, UIEditMenuInteractionDelegate {
         let textView = lineTextViews[index]
         let local = convert(point, to: textView)
         let offset = characterOffset(in: textView, at: local)
-        let start = min(selectionAnchor, offset)
-        let end = max(selectionAnchor, offset)
-        textView.selectedRange = NSRange(location: start, length: max(end - start, 1))
+        let textLength = (textView.text as NSString).length
+        guard textLength > 0 else { return }
+        let start = min(max(min(selectionAnchor, offset), 0), textLength - 1)
+        let end = min(max(max(selectionAnchor, offset), start + 1), textLength)
+        textView.selectedRange = NSRange(location: start, length: end - start)
     }
 
     /// انتهى السحب: أظهر قائمة نسخ/ترجمة فوق التحديد.
@@ -1327,10 +1366,11 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         
         private var pendingHandwritingStrokes: [PKStroke] = []
         private var handwritingWork: DispatchWorkItem?
-        /// تحويل فوري كلمةً كلمة: توقف قصير بعد آخر ضربة يكفي لاعتبار
-        /// الكلمة اكتملت (نقاطها تُكتب عادة فوراً)، والبدء بكلمة بعيدة
-        /// أو سطر جديد يحوّل السابقة فوراً دون انتظار أصلاً.
-        private let handwritingIdleDelay: TimeInterval = 0.35
+        /// تحويل كلمةً كلمة بمهلة متكيفة (انظر scheduleHandwritingConversion):
+        /// الحرف/الحرفان الأوّلان ينتظران أطول لأن عمر يكتب حرفاً حرفاً
+        /// بفواصل قصيرة، فلا يُحوَّل كل حرف وحده قبل وصول أخيه؛ والكلمة
+        /// المكتملة الملامح تُحوَّل أسرع. البدء بكلمة بعيدة أو سطر جديد
+        /// يحوّل السابقة فوراً دون انتظار أصلاً.
         /// سلسلة تحويل تسلسلية: الكلمات تُدرج بترتيب كتابتها دائماً ولو
         /// تفاوت زمن تعرّف كل كلمة، ولا تحويل مكرر للضربة نفسها.
         private var conversionChain: Task<Void, Never>?
@@ -1346,8 +1386,14 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 creationDate = stroke.path.creationDate
                 pointCount = stroke.path.count
                 let b = stroke.renderBounds
-                minX = Int((b.minX * 10).rounded()); minY = Int((b.minY * 10).rounded())
-                width = Int((b.width * 10).rounded()); height = Int((b.height * 10).rounded())
+                // حدود فارغة/غير منتهية (ضربة بلا نقاط) لا تتحول إلى
+                // Int(inf/NaN) فينهار التحويل كله؛ بصمة صفرية آمنة.
+                func scaled(_ value: CGFloat) -> Int {
+                    guard value.isFinite else { return 0 }
+                    return Int(min(max((value * 10).rounded(), -1_000_000), 1_000_000))
+                }
+                minX = scaled(b.minX); minY = scaled(b.minY)
+                width = scaled(b.width); height = scaled(b.height)
             }
         }
         
@@ -1431,6 +1477,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             host.shapeHandles.onMoveBegan = { [weak self] in self?.shapeResizeBegan() }
             host.shapeHandles.onMoveChanged = { [weak self] delta in self?.shapeMoved(by: delta) }
             host.shapeHandles.onMoveEnded = { [weak self] in self?.shapeResizeEnded() }
+            host.shapeHandles.onDelete = { [weak self] in self?.deleteSelectedShapeStroke() }
         }
         
         func syncGestures(host: BoardCanvasHostView, tool: BoardTool, fingerDrawing: Bool) {
@@ -1452,7 +1499,9 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             // الضغط المطوّل لإدراج صورة أُلغي: الإدراج صار من زر الكاميرا (ضغطة مطوّلة).
             selectPress.isEnabled = false
             selectionPan.isEnabled = (tool == .select)
-            shapeTap.isEnabled = (tool == .pen && !fingerDrawing)
+            // نقر شكل متحول يحدّده ويظهر زر حذفه في القلم والتحديد
+            // وبلا أداة؛ الهايلايتر والماوس لهما لمستهما الخاصة.
+            shapeTap.isEnabled = (!fingerDrawing && tool != .highlighter && tool != .mouse)
             highlighterGesture.isEnabled = (tool == .highlighter)
             
             var types: [NSNumber] = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
@@ -1688,7 +1737,10 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             let dx = point.x - previous.x
             let dy = point.y - previous.y
             let distance = hypot(dx, dy)
-            let steps = max(1, Int((distance / max(side / 3, 1)).rounded(.up)))
+            // مسافة غير منتهية/عملاقة لا تصنع Int(inf) ولا ملايين
+            // المستطيلات؛ سقف خطوات يكفي لأي مسحة عبر الصفحة.
+            let rawSteps = distance.isFinite ? (distance / max(side / 3, 1)).rounded(.up) : 1
+            let steps = min(max(1, Int(min(rawSteps, 512))), 512)
             var rects: [CGRect] = []
             rects.reserveCapacity(steps)
             for index in 1...steps {
@@ -1961,6 +2013,33 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             host.shapeHandles.show(rect: bounds)
         }
         
+        /// حذف الشكل اليدوي المتحول المحدد بزر الحذف الظاهر عند
+        /// زاويته، خطوة تراجع واحدة، ودون أن يُعاد تحويله خطَّ يد.
+        private func deleteSelectedShapeStroke() {
+            guard let host, let index = shapeIndex else { return }
+            let before = host.canvasView.drawing
+            guard before.strokes.indices.contains(index) else {
+                shapeIndex = nil
+                host.shapeHandles.hide()
+                return
+            }
+            let removed = before.strokes[index]
+            var strokes = before.strokes
+            strokes.remove(at: index)
+            let finished = PKDrawing(strokes: strokes)
+            pendingHandwritingStrokes.removeAll { StrokeKey($0) == StrokeKey(removed) }
+            queuedStrokeKeys.remove(StrokeKey(removed))
+            shapeIndex = nil
+            shapeOriginalStroke = nil
+            host.shapeHandles.hide()
+            isApplyingChange = true
+            host.canvasView.drawing = finished
+            isApplyingChange = false
+            lastProcessedStrokeCount = finished.strokes.count
+            registerDrawingUndo(before: before)
+            emit(finished)
+        }
+
         private static func outlinePoints(of stroke: PKStroke) -> [CGPoint] {
             var result: [CGPoint] = []
             let path = stroke.path
@@ -2030,8 +2109,11 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 ax = o.minX
                 if let r = ratio(p.x, anchor: ax, grab: o.maxX) { sx = r }
             }
-            sx = min(max(sx, minSide), 40)
-            sy = min(max(sy, minSide), 40)
+            // إحداثيات غير منتهية لا تتسرب لنقاط ضربة جديدة.
+            guard o.minX.isFinite, o.minY.isFinite, o.width.isFinite, o.height.isFinite,
+                  p.x.isFinite, p.y.isFinite else { return }
+            sx = sx.isFinite ? min(max(sx, minSide), 40) : 1
+            sy = sy.isFinite ? min(max(sy, minSide), 40) : 1
             
             let path = original.path
             var scaled: [CGPoint] = []
@@ -2041,9 +2123,11 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 scaled.append(CGPoint(x: ax + (loc.x - ax) * sx, y: ay + (loc.y - ay) * sy))
             }
             let dense = Self.densify(scaled, maxSpacing: 4)
-            
+
             var points: [PKStrokePoint] = []
             points.reserveCapacity(dense.count)
+            // ضربة بلا نقاط: لا قالب نأخذ منه الحجم/الضغط، ولا فهرس صفر.
+            guard path.count > 0 else { return }
             let template = path[0]
             for (i, location) in dense.enumerated() {
                 points.append(PKStrokePoint(location: location, timeOffset: TimeInterval(i) * 0.008, size: template.size, opacity: template.opacity, force: template.force, azimuth: template.azimuth, altitude: template.altitude))
@@ -2068,8 +2152,10 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         
         /// تحريك الشكل المحدد داخل حدود الورقة؛ يجوز تجاوز الهامش.
         private func shapeMoved(by delta: CGSize) {
-            guard let host, let index = shapeIndex, let original = shapeOriginalStroke else { return }
+            guard let host, let index = shapeIndex, let original = shapeOriginalStroke,
+                  delta.width.isFinite, delta.height.isFinite else { return }
             let o = shapeOriginalBounds
+            guard o.minX.isFinite, o.minY.isFinite, o.width.isFinite, o.height.isFinite else { return }
             let area = parent.pageSize.rect
             let dx = min(max(delta.width, area.minX - o.minX), area.maxX - o.maxX)
             let dy = min(max(delta.height, area.minY - o.minY), area.maxY - o.maxY)
@@ -2113,12 +2199,14 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         }
         
         private static func densify(_ points: [CGPoint], maxSpacing: CGFloat) -> [CGPoint] {
-            guard points.count >= 2 else { return points }
+            guard points.count >= 2, maxSpacing.isFinite, maxSpacing > 0 else { return points }
             var result: [CGPoint] = [points[0]]
             for i in 1..<points.count {
                 let a = points[i - 1], b = points[i]
                 let d = hypot(b.x - a.x, b.y - a.y)
-                let steps = max(Int((d / maxSpacing).rounded(.up)), 1)
+                // تكبير شكل ضخم لا يولّد ملايين النقاط ولا Int(inf).
+                let rawSteps = d.isFinite ? (d / maxSpacing).rounded(.up) : 1
+                let steps = min(max(Int(min(rawSteps, 1024)), 1), 1024)
                 if steps > 1 {
                     for k in 1..<steps {
                         let t = CGFloat(k) / CGFloat(steps)
@@ -2196,7 +2284,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             guard !unprocessedStrokes.isEmpty else { return }
             lastProcessedStrokeCount = drawing.strokes.count
 
-            let latest = drawing.strokes[drawing.strokes.count - 1]
+            guard let latest = drawing.strokes.last else { return }
 
             if parent.handwritingEnabled, lastTool == .pen {
                 for stroke in unprocessedStrokes {
@@ -2232,29 +2320,114 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             emit(drawing)
         }
 
-        /// هل تبدأ هذه الضربة كلمة جديدة بعد المعلّقة؟ فجوة أفقية واسعة
-        /// أو انتقال لسطر آخر. نقاط/همزات الكلمة نفسها تقع فوق مداها
-        /// الأفقي فلا تفصلها عنها.
+        // MARK: - تجميع خط اليد: سطر واحد سخي، وكلمة واحدة سخية
+        //
+        // القاعدة: حروف متتالية على خط أساس واحد تقريباً تبقى كلمة/سطراً
+        // واحداً مهما انحرفت قليلاً صعوداً/نزولاً؛ لا سطر جديد إلا بفجوة
+        // عمودية واضحة قريبة من مسافة سطر كاملة، ولا كلمة جديدة إلا
+        // بفجوة أفقية أوسع بوضوح من فجوات الحروف. العتبات كلها متناسبة
+        // مع ارتفاع الحروف الفعلي وتباعد الأسطر معاً، لا أرقام ضيقة ثابتة:
+        // العتبة الضيقة كانت تفصل «o m a r» حرفاً حرفاً، فيفشل OCR بعضها
+        // وحده ويُدرج بعضها على سطر تالٍ.
+
+        /// ارتفاع سطر آمن من تباعد الصفحة (بيانات تالفة لا تكسر التجميع).
+        private static func safeRowHeight(_ rowHeight: CGFloat) -> CGFloat {
+            rowHeight.isFinite ? min(max(rowHeight, 8), 80) : PageMetrics.lineHeight
+        }
+
+        private static func median(_ values: [CGFloat], fallback: CGFloat) -> CGFloat {
+            let finite = values.filter { $0.isFinite }.sorted()
+            guard !finite.isEmpty else { return fallback }
+            return finite[finite.count / 2]
+        }
+
+        /// نقطة/همزة صغيرة فوق الحرف أو تحته، لا حرف قائم بذاته.
+        private static func isMark(_ stroke: PKStroke, rowHeight: CGFloat) -> Bool {
+            let b = stroke.renderBounds
+            let row = safeRowHeight(rowHeight)
+            return b.height < row * 0.55 && b.width < row * 0.8
+        }
+
+        /// ضربات جسم الحروف (بلا نقاط/همزات)؛ إن كانت كلها صغيرة فهي الجسم.
+        private static func mainStrokes(_ strokes: [PKStroke], rowHeight: CGFloat) -> [PKStroke] {
+            let main = strokes.filter { !isMark($0, rowHeight: rowHeight) }
+            return main.isEmpty ? strokes : main
+        }
+
+        /// مسافة السطر الفعلية لهذه الكتابة: الأكبر من تباعد الصفحة
+        /// وارتفاع الحروف الوسيط، فالكتابة الكبيرة تُقاس بمسطرتها هي.
+        private static func effectiveLineHeight(rowHeight: CGFloat, main: [PKStroke]) -> CGFloat {
+            let row = safeRowHeight(rowHeight)
+            let glyph = median(main.map { $0.renderBounds.height }, fallback: row)
+            return max(row, min(glyph, row * 2.5))
+        }
+
+        /// هل الضربة على سطر المعلّقة نفسه؟ مركزها ضمن ٨٥٪ من مسافة
+        /// سطر كاملة من مركز حروف المعلّقة الوسيط، أو تتداخل عمودياً
+        /// مع شريط حروفها تداخلاً واضحاً (حرف طويل/ذو ذيل). سطر جديد
+        /// بمسافة سطر كاملة: مركز بعيد ~١٠٠٪ ولا تداخل، فينفصل.
+        private static func isSameLine(_ box: CGRect, main: [PKStroke], rowHeight: CGFloat) -> Bool {
+            guard !main.isEmpty, box.midY.isFinite else { return true }
+            let line = effectiveLineHeight(rowHeight: rowHeight, main: main)
+            let centerY = median(main.map { $0.renderBounds.midY }, fallback: box.midY)
+            let centerDistance = abs(box.midY - centerY)
+            if centerDistance <= line * 0.85 { return true }
+            let glyphHeight = median(main.map { $0.renderBounds.height }, fallback: line)
+            let band = CGRect(x: 0, y: centerY - glyphHeight / 2,
+                              width: 1, height: max(glyphHeight, 1))
+            let overlap = min(box.maxY, band.maxY) - max(box.minY, band.minY)
+            return overlap >= min(box.height, glyphHeight) * 0.45
+                && centerDistance <= line * 1.15
+        }
+
+        /// فجوة فصل الكلمات: أوسع بوضوح من فجوة بين حرفين متتاليين.
+        private static func wordGapThreshold(rowHeight: CGFloat, main: [PKStroke]) -> CGFloat {
+            let row = safeRowHeight(rowHeight)
+            let glyph = median(main.map { $0.renderBounds.height }, fallback: row)
+            return min(max(glyph * 1.7, row * 1.45, 20), 52)
+        }
+
+        /// هل تبدأ هذه الضربة كلمة/سطراً جديداً بعد المعلّقة فيُحوَّل ما
+        /// قبلها فوراً؟ الترتيب مهم: السطر الجديد يُفحص أولاً حتى لو
+        /// تداخل أفقياً مع السطر فوقه (كتابة تحت الكلمة نفسها)، والنقطة/
+        /// الهمزة القريبة لا تفصل كلمتها أبداً.
         private static func startsNewWord(_ stroke: PKStroke, after pending: [PKStroke], rowHeight: CGFloat) -> Bool {
             let pendingBounds = pending.map(\.renderBounds).reduce(CGRect.null) { $0.union($1) }
-            guard !pendingBounds.isNull else { return false }
+            guard !pendingBounds.isNull, !pending.isEmpty else { return false }
             let box = stroke.renderBounds
-            let overlapsX = box.minX < pendingBounds.maxX && box.maxX > pendingBounds.minX
-            if overlapsX { return false }
-            let horizontalGap = box.minX > pendingBounds.maxX
-                ? box.minX - pendingBounds.maxX
-                : pendingBounds.minX - box.maxX
-            if horizontalGap > max(22, rowHeight * 1.25) { return true }
-            // سطر جديد أسفل/أعلى بفارق سطر كامل تقريباً.
-            return abs(box.midY - pendingBounds.midY) > rowHeight * 0.9
-                && horizontalGap > rowHeight * 0.5
+            guard box.minX.isFinite, box.midY.isFinite else { return false }
+            let main = mainStrokes(pending, rowHeight: rowHeight)
+            let horizontalGap = max(pendingBounds.minX - box.maxX,
+                                    box.minX - pendingBounds.maxX, 0)
+            if isMark(stroke, rowHeight: rowHeight) {
+                // نقطة/همزة قرب مدى المعلّقة: من كلمتها مهما علت/نزلت.
+                let row = safeRowHeight(rowHeight)
+                let centerY = median(main.map { $0.renderBounds.midY }, fallback: box.midY)
+                if horizontalGap <= row * 2.5, abs(box.midY - centerY) <= row * 1.1 {
+                    return false
+                }
+            }
+            // سطر آخر بفجوة عمودية قريبة من سطر كامل: كلمة جديدة حتماً.
+            if !isSameLine(box, main: main, rowHeight: rowHeight) { return true }
+            // على السطر نفسه: لا فصل إلا بفجوة كلمات واسعة بوضوح.
+            return horizontalGap > wordGapThreshold(rowHeight: rowHeight, main: main)
         }
 
         private func scheduleHandwritingConversion() {
             handwritingWork?.cancel()
+            // مهلة متكيفة: بداية كلمة (ضربات قليلة/مدى ضيق) تنتظر
+            // الحرف التالي بفواصل زمنية قصيرة فلا تُقطع الكلمة حرفاً
+            // حرفاً؛ كلمة اتسع مداها اكتملت غالباً فتُحوَّل أسرع.
+            // كلمةً كلمة تبقى: بدء كلمة بعيدة/سطر جديد يفرّغ فوراً.
+            let rowHeight = Self.safeRowHeight(PageMetrics.fontSize * parent.lineSpacing)
+            let bounds = pendingHandwritingStrokes.map(\.renderBounds)
+                .reduce(CGRect.null) { $0.union($1) }
+            let stillStarting = pendingHandwritingStrokes.count <= 3
+                || bounds.isNull || bounds.width < rowHeight * 2.6
+            let delay: TimeInterval = stillStarting ? 1.05 : 0.5
             let work = DispatchWorkItem { [weak self] in self?.flushHandwriting() }
             handwritingWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + handwritingIdleDelay, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
 
         /// يحوّل الضربات المعلّقة الآن كلمةً كلمة بترتيب كتابتها: كل
@@ -2273,7 +2446,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 return
             }
             let language = parent.recognitionLanguage
-            let rowHeight = PageMetrics.fontSize * parent.lineSpacing
+            let rowHeight = Self.safeRowHeight(PageMetrics.fontSize * parent.lineSpacing)
             let rightToLeft = !language.lowercased().hasPrefix("en")
             let previous = conversionChain
             conversionChain = Task { @MainActor [weak self] in
@@ -2291,46 +2464,129 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 let rows = Self.wordGroups(strokes, rowHeight: rowHeight, rightToLeft: rightToLeft)
                 for row in rows {
                     for word in row {
-                        // مُسحت/تُراجع عنها قبل التعرّف: لا إحياء لها نصاً.
-                        guard self.strokesStillPresent(word, in: host) else { continue }
-                        // أفضل تخمين يُحوَّل دائماً مهما هبطت ثقته، ولو
-                        // حرفاً واحداً؛ ولا مرشح إطلاقاً = بقاء الحبر
-                        // بصمت تام، بلا تنبيه أو رسالة خطأ أبداً.
-                        guard let result = await HandwritingRecognizer()
-                            .recogniseStrokes(word, language: language) else { continue }
-                        let clean = result.text
-                            .components(separatedBy: .whitespacesAndNewlines)
-                            .filter { !$0.isEmpty }
-                            .joined(separator: " ")
-                        guard !clean.isEmpty else { continue }
-                        // قد يكون عمر مسحها أثناء التعرّف نفسه.
-                        guard self.strokesStillPresent(word, in: host),
-                              let onText = self.parent.onRecognizedText else { continue }
-                        let bounds = word.map(\.renderBounds).reduce(CGRect.null) { $0.union($1) }
-                        // موضع الإدراج: مركز الكلمة أفقياً وخط أساسها
-                        // عمودياً، فيقع النص على سطر الكتابة نفسه.
-                        let point = CGPoint(x: bounds.midX,
-                                            y: bounds.maxY - min(4, bounds.height * 0.12))
-                        let beforeExtras = self.parent.extras
-                        let beforeDrawing = host.canvasView.drawing
-                        self.showConversionFlash(bounds)
-                        convertedKeys.formUnion(word.map(StrokeKey.init))
-                        self.removeConvertedStrokes(word, in: host)
-                        let afterData = host.canvasView.drawing.dataRepresentation()
-                        if self.parent.onPageUndoSnapshot != nil {
-                            // تراجع واحد للكلمة: يعيد حبرها ويحذف نصها معاً.
-                            self.emit(host.canvasView.drawing, recordUndo: false)
-                            onText(clean, point)
-                            self.parent.onPageUndoSnapshot?(beforeExtras,
-                                                            beforeDrawing.dataRepresentation(),
-                                                            afterData)
-                        } else {
-                            self.emit(host.canvasView.drawing)
-                            onText(clean, point)
-                        }
+                        let done = await self.convertWord(word, in: host, language: language,
+                                                          rowHeight: rowHeight,
+                                                          rightToLeft: rightToLeft)
+                        convertedKeys.formUnion(done)
                     }
                 }
             }
+        }
+
+        /// نقطة إدراج النص المحوَّل: حافة الكلمة البادئة أفقياً (يمينها
+        /// عربياً، يسارها إنجليزياً) حتى لا يقع المؤشر وسط كلمة سابقة
+        /// فيشطرها، ومركز سطر الكتابة عمودياً لا خط أساس الحروف نفسه.
+        /// المستقبِل يحسب السطر بقسمة y على ارتفاع السطر (floor)،
+        /// فإرسال أسفل الحرف (maxY تقريباً) كان يعبر حد السطر كلما
+        /// نزلت الكتابة قليلاً فينزل الحرف الثاني سطراً جديداً. هنا y
+        /// أعلى خط الأساس بنصف سطر تقريباً وضمن شريط الحروف، فيبقى
+        /// على سطر الكتابة نفسه حتى مع انحراف نزولاً بجزء من سطر.
+        private static func insertionPoint(for word: [PKStroke], rowHeight: CGFloat,
+                                           rightToLeft: Bool) -> CGPoint {
+            let bounds = word.map(\.renderBounds).reduce(CGRect.null) { $0.union($1) }
+            guard !bounds.isNull, bounds.midX.isFinite, bounds.midY.isFinite else {
+                return CGPoint(x: 0, y: 0)
+            }
+            let row = safeRowHeight(rowHeight)
+            let main = mainStrokes(word, rowHeight: row)
+            // خط أساس تقديري من الربع الأدنى لقواعد الحروف: ذيل حرف
+            // واحد نازل (g/ج) لا يجرّ السطر كله معه.
+            let bases = main.map { $0.renderBounds.maxY }.filter { $0.isFinite }.sorted()
+            let baseline = bases.isEmpty ? bounds.maxY : bases[bases.count / 4]
+            let centerY = median(main.map { $0.renderBounds.midY }, fallback: bounds.midY)
+            let y = min(baseline - row * 0.5, centerY + row * 0.15)
+            let inset = min(4, bounds.width * 0.15)
+            let x = rightToLeft ? bounds.maxX - inset : bounds.minX + inset
+            return CGPoint(x: x, y: y)
+        }
+
+        /// يحوّل كلمة واحدة ويدرجها على سطرها، ويعيد مفاتيح ضرباتها
+        /// المحوَّلة. أفضل تخمين يُقبل دائماً مهما هبطت ثقته، ولو حرفاً
+        /// واحداً؛ لا بوابات ثقة/حجم أبداً. فشل الكلمة كلها لا يوقف
+        /// شيئاً: تُجرَّب حروفها واحداً واحداً (بنقاطها) فيتحول ما
+        /// يمكن، وضربة فشلت وحدها تبقى حبراً بصمت تام — لا تُحذف،
+        /// ولا تنبيه، ولا تسمم تجميع ما بعدها لأنها خارج المعلّقة.
+        @MainActor
+        private func convertWord(_ word: [PKStroke], in host: BoardCanvasHostView,
+                                 language: String, rowHeight: CGFloat,
+                                 rightToLeft: Bool) async -> Set<StrokeKey> {
+            // مُسحت/تُراجع عنها قبل التعرّف: لا إحياء لها نصاً.
+            guard !word.isEmpty, strokesStillPresent(word, in: host) else { return [] }
+            let result = await HandwritingRecognizer()
+                .recogniseStrokes(word, language: language)
+            let clean = (result?.text ?? "")
+                .components(separatedBy: .whitespacesAndNewlines)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            if clean.isEmpty {
+                // لا مرشح للكلمة مجتمعة: حروفها منفردة أسهل على OCR
+                // أحياناً (حروف متباعدة كتبها عمر حرفاً حرفاً). مجموعة
+                // واحدة = ضربة فاشلة تبقى حبراً كما هي وتنتهي هنا.
+                let subgroups = Self.letterSubgroups(word, rowHeight: rowHeight,
+                                                     rightToLeft: rightToLeft)
+                guard subgroups.count > 1 else { return [] }
+                var done: Set<StrokeKey> = []
+                for subgroup in subgroups {
+                    let converted = await convertWord(subgroup, in: host, language: language,
+                                                      rowHeight: rowHeight,
+                                                      rightToLeft: rightToLeft)
+                    done.formUnion(converted)
+                }
+                return done
+            }
+            // قد يكون عمر مسحها أثناء التعرّف نفسه.
+            guard strokesStillPresent(word, in: host),
+                  let onText = parent.onRecognizedText else { return [] }
+            let bounds = word.map(\.renderBounds).reduce(CGRect.null) { $0.union($1) }
+            let point = Self.insertionPoint(for: word, rowHeight: rowHeight,
+                                            rightToLeft: rightToLeft)
+            let beforeExtras = parent.extras
+            let beforeDrawing = host.canvasView.drawing
+            showConversionFlash(bounds)
+            let keys = Set(word.map(StrokeKey.init))
+            removeConvertedStrokes(word, in: host)
+            let afterData = host.canvasView.drawing.dataRepresentation()
+            if parent.onPageUndoSnapshot != nil {
+                // تراجع واحد للكلمة: يعيد حبرها ويحذف نصها معاً.
+                emit(host.canvasView.drawing, recordUndo: false)
+                onText(clean, point)
+                parent.onPageUndoSnapshot?(beforeExtras,
+                                           beforeDrawing.dataRepresentation(),
+                                           afterData)
+            } else {
+                emit(host.canvasView.drawing)
+                onText(clean, point)
+            }
+            return keys
+        }
+
+        /// يقسم كلمة فشل تعرّفها مجتمعة إلى حروف بترتيب القراءة: كل
+        /// ضربة جسم حرف، والنقاط/الهمزات تلحق أقرب حرف إليها أفقياً
+        /// فلا تبقى نقطة يتيمة حبراً بعد تحويل حرفها.
+        private static func letterSubgroups(_ word: [PKStroke], rowHeight: CGFloat,
+                                            rightToLeft: Bool) -> [[PKStroke]] {
+            let main = word.filter { !isMark($0, rowHeight: rowHeight) }
+            guard main.count > 1 else { return [word] }
+            let ordered = main.sorted {
+                rightToLeft ? $0.renderBounds.midX > $1.renderBounds.midX
+                            : $0.renderBounds.midX < $1.renderBounds.midX
+            }
+            var groups: [[PKStroke]] = ordered.map { [$0] }
+            for mark in word where isMark(mark, rowHeight: rowHeight) {
+                let box = mark.renderBounds
+                var bestIndex = 0
+                var bestGap = CGFloat.greatestFiniteMagnitude
+                for (index, group) in groups.enumerated() {
+                    guard let body = group.first else { continue }
+                    let bodyBox = body.renderBounds
+                    let gap = max(bodyBox.minX - box.maxX, box.minX - bodyBox.maxX, 0)
+                    if gap < bestGap { bestGap = gap; bestIndex = index }
+                }
+                if groups.indices.contains(bestIndex) {
+                    groups[bestIndex].append(mark)
+                }
+            }
+            return groups
         }
 
         private func strokesStillPresent(_ word: [PKStroke], in host: BoardCanvasHostView) -> Bool {
@@ -2369,38 +2625,45 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             isApplyingChange = false
         }
 
-        /// يقسم الضربات إلى أسطر ثم كلمات بترتيب القراءة. النقاط
-        /// والهمزات الصغيرة تُلصق بسطر/كلمة مداها الأفقي مهما علت أو
-        /// نزلت، وفجوة الكلمات تُقدَّر من ارتفاع الحروف نفسه لا من
-        /// عرض الممحاة/الهايلايتر.
+        /// يقسم الضربات إلى أسطر ثم كلمات بترتيب القراءة، بنفس عتبات
+        /// startsNewWord السخية: مركز الحرف ضمن ٨٥٪ من مسافة سطر كاملة
+        /// من مركز سطره الوسيط يبقيه على السطر نفسه (لا عتبة ٥٥٪
+        /// الضيقة التي كانت تنزل الحرف المنحرف قليلاً سطراً جديداً)،
+        /// وفجوة الكلمات أوسع بوضوح من فجوة الحروف فلا تتفتت الكلمة
+        /// المكتوبة حرفاً حرفاً. المقارنة بوسيط السطر لا بحدوده
+        /// المتراكمة، فلا يزحف السطر تدريجياً ليبتلع السطر الذي تحته.
         private static func wordGroups(_ strokes: [PKStroke], rowHeight: CGFloat, rightToLeft: Bool) -> [[[PKStroke]]] {
-            func isMark(_ stroke: PKStroke) -> Bool {
-                let b = stroke.renderBounds
-                return b.height < rowHeight * 0.5 && b.width < rowHeight * 0.7
-            }
-            let main = strokes.filter { !isMark($0) }
-            let marks = strokes.filter(isMark)
+            let row = safeRowHeight(rowHeight)
+            let main = strokes.filter { !isMark($0, rowHeight: row) }
+            let marks = strokes.filter { isMark($0, rowHeight: row) }
             let seed = main.isEmpty ? strokes : main
 
-            var rows: [(bounds: CGRect, strokes: [PKStroke])] = []
+            // كل سطر يحتفظ بضربات جسمه منفصلة لحساب وسيط مركزه/ارتفاعه.
+            var rows: [(bounds: CGRect, body: [PKStroke], strokes: [PKStroke])] = []
             for stroke in seed.sorted(by: { $0.renderBounds.midY < $1.renderBounds.midY }) {
                 let box = stroke.renderBounds
-                var placed = false
+                var bestIndex: Int?
+                var bestDistance = CGFloat.greatestFiniteMagnitude
                 for i in rows.indices {
-                    let rowBox = rows[i].bounds
-                    let overlap = min(box.maxY, rowBox.maxY) - max(box.minY, rowBox.minY)
-                    let centerDistance = abs(box.midY - rowBox.midY)
-                    if overlap > min(box.height, rowBox.height) * 0.3
-                        || centerDistance < rowHeight * 0.55 {
-                        rows[i].strokes.append(stroke)
-                        rows[i].bounds = rowBox.union(box)
-                        placed = true
-                        break
+                    guard isSameLine(box, main: rows[i].body, rowHeight: row) else { continue }
+                    let centerY = median(rows[i].body.map { $0.renderBounds.midY },
+                                         fallback: box.midY)
+                    let distance = abs(box.midY - centerY)
+                    if distance < bestDistance {
+                        bestDistance = distance
+                        bestIndex = i
                     }
                 }
-                if !placed { rows.append((box, [stroke])) }
+                if let bestIndex, rows.indices.contains(bestIndex) {
+                    rows[bestIndex].body.append(stroke)
+                    rows[bestIndex].strokes.append(stroke)
+                    rows[bestIndex].bounds = rows[bestIndex].bounds.union(box)
+                } else {
+                    rows.append((box, [stroke], [stroke]))
+                }
             }
-            // النقاط/الهمزات: أقرب سطر يتداخل معها أفقياً أو يقاربها.
+            // النقاط/الهمزات: أقرب سطر عمودياً ضمن مدى أفقي سخي؛
+            // نقطة حرف في آخر كلمة طويلة لا تنفصل عن سطرها لفجوة أفقية.
             if !main.isEmpty {
                 for mark in marks {
                     let box = mark.renderBounds
@@ -2408,40 +2671,43 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                     var bestDistance = CGFloat.greatestFiniteMagnitude
                     for i in rows.indices {
                         let rowBox = rows[i].bounds
-                        let horizontalGap = max(rowBox.minX - box.maxX, box.minX - rowBox.maxX, 0)
-                        guard horizontalGap < rowHeight else { continue }
-                        let distance = abs(box.midY - rowBox.midY) + horizontalGap
+                        let horizontalGap = max(rowBox.minX - box.maxX,
+                                                box.minX - rowBox.maxX, 0)
+                        guard horizontalGap <= row * 3 else { continue }
+                        let centerY = median(rows[i].body.map { $0.renderBounds.midY },
+                                             fallback: box.midY)
+                        let distance = abs(box.midY - centerY) + horizontalGap * 0.35
                         if distance < bestDistance {
                             bestDistance = distance
                             best = i
                         }
                     }
-                    if let best {
+                    if let best, rows.indices.contains(best) {
                         rows[best].strokes.append(mark)
                         rows[best].bounds = rows[best].bounds.union(box)
                     } else {
-                        rows.append((box, [mark]))
+                        rows.append((box, [mark], [mark]))
                     }
                 }
             }
-            rows.sort { $0.bounds.minY < $1.bounds.minY }
-
-            // فجوة فصل الكلمات من ارتفاع الحروف الوسيط في هذه الدفعة.
-            let heights = seed.map(\.renderBounds.height).sorted()
-            let medianHeight = heights.isEmpty ? rowHeight : heights[heights.count / 2]
-            let gap = min(max(medianHeight * 0.75, 9), 24)
+            rows.sort {
+                median($0.body.map { $0.renderBounds.midY }, fallback: $0.bounds.midY)
+                    < median($1.body.map { $0.renderBounds.midY }, fallback: $1.bounds.midY)
+            }
 
             var result: [[[PKStroke]]] = []
-            for row in rows {
-                let sorted = row.strokes.sorted { $0.renderBounds.minX < $1.renderBounds.minX }
+            for rowGroup in rows {
+                let gap = wordGapThreshold(rowHeight: row, main: rowGroup.body)
+                let sorted = rowGroup.strokes.sorted { $0.renderBounds.minX < $1.renderBounds.minX }
                 var words: [[PKStroke]] = []
                 var current: [PKStroke] = []
                 var currentBounds = CGRect.null
                 for stroke in sorted {
                     let box = stroke.renderBounds
-                    let horizontalGap = box.minX - currentBounds.maxX
-                    let overlapsX = box.minX < currentBounds.maxX && box.maxX > currentBounds.minX
-                    if current.isEmpty || horizontalGap < gap || overlapsX {
+                    let horizontalGap = currentBounds.isNull ? 0 : box.minX - currentBounds.maxX
+                    let overlapsX = !currentBounds.isNull
+                        && box.minX < currentBounds.maxX && box.maxX > currentBounds.minX
+                    if current.isEmpty || horizontalGap <= gap || overlapsX {
                         current.append(stroke)
                         currentBounds = currentBounds.isNull ? box : currentBounds.union(box)
                     } else {

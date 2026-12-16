@@ -108,7 +108,7 @@ final class YouTubeSession: NSObject, WKScriptMessageHandler {
     }
     func startURL() -> URL? {
         let d = UserDefaults.standard; guard let saved = d.string(forKey: Key.url), var comps = URLComponents(string: saved), (comps.host ?? "").contains("youtube.com") else { return YouTubeLink.homeURL }
-        let t = Int(d.double(forKey: Key.time)); if t > 2, (comps.path.hasPrefix("/watch")) { var items = (comps.queryItems ?? []).filter { $0.name != "t" && $0.name != "start" }; items.append(URLQueryItem(name: "t", value: "\(t)s")); comps.queryItems = items }
+        let savedTime = d.double(forKey: Key.time); let t = savedTime.isFinite ? Int(min(max(savedTime, 0), 86_400)) : 0; if t > 2, (comps.path.hasPrefix("/watch")) { var items = (comps.queryItems ?? []).filter { $0.name != "t" && $0.name != "start" }; items.append(URLQueryItem(name: "t", value: "\(t)s")); comps.queryItems = items }
         return comps.url ?? YouTubeLink.homeURL
     }
     func refreshLayout() { webView.setNeedsLayout(); webView.layoutIfNeeded(); webView.evaluateJavaScript("window.dispatchEvent(new Event('resize')); if (window.__cbFit) window.__cbFit();", completionHandler: nil) }
@@ -123,8 +123,8 @@ final class YouTubeSession: NSObject, WKScriptMessageHandler {
     func setBrowseMode(_ browse: Bool) {
         webView.evaluateJavaScript("window.__cbBrowse = \(browse ? "true" : "false"); if (window.__cbFit) window.__cbFit(); window.dispatchEvent(new Event('resize'));", completionHandler: nil)
     }
-    nonisolated static func loadOffset() -> CGSize { let d = UserDefaults.standard; return CGSize(width: d.double(forKey: Key.offX), height: d.double(forKey: Key.offY)) }
-    nonisolated static func loadScale() -> CGFloat { let v = UserDefaults.standard.double(forKey: Key.scale); return v > 0 ? CGFloat(v) : 1.0 }
+    nonisolated static func loadOffset() -> CGSize { let d = UserDefaults.standard; let x = d.double(forKey: Key.offX); let y = d.double(forKey: Key.offY); return CGSize(width: x.isFinite ? x : 0, height: y.isFinite ? y : 0) }
+    nonisolated static func loadScale() -> CGFloat { let v = UserDefaults.standard.double(forKey: Key.scale); return v.isFinite && v > 0 ? CGFloat(min(v, 10)) : 1.0 }
     nonisolated static func saveWindow(offset: CGSize, scale: CGFloat) { let d = UserDefaults.standard; d.set(Double(offset.width), forKey: Key.offX); d.set(Double(offset.height), forKey: Key.offY); d.set(Double(scale), forKey: Key.scale) }
 }
 
@@ -161,8 +161,8 @@ struct FloatingYouTubeView: View {
                 let liveScale = min(max(scale + resizeTranslation, 0.5), maxScale)
                 let liveVisualScale: CGFloat = (minimized || browseMode || resizeTranslation == 0) ? 1 : liveScale / committedScale
                 // مصغّرة: مشغّل صغير في الزاوية والفيديو يعمل. تصفح: نافذة طويلة لتصفح يوتيوب.
-                let width = minimized ? min(230, geo.size.width - 16) : (browseMode ? min(max(baseWidth * committedScale, 520), geo.size.width - 16) : baseWidth * committedScale)
-                let contentHeight = browseMode ? min(geo.size.height - topBarHeight - 16, 760) : width * 9 / 16
+                let width = max(minimized ? min(230, geo.size.width - 16) : (browseMode ? min(max(baseWidth * committedScale, 520), geo.size.width - 16) : baseWidth * committedScale), 1)
+                let contentHeight = max(browseMode ? min(geo.size.height - topBarHeight - 16, 760) : width * 9 / 16, 1)
                 let height = contentHeight + topBarHeight
                 VStack(spacing: 0) {
                     HStack(spacing: 8) {
@@ -209,7 +209,7 @@ struct FloatingYouTubeView: View {
                                 minimized = true
                                 YouTubeSession.shared.setBrowseMode(false)
                                 // إلى الزاوية السفلية: الفيديو يبقى يعمل صغيراً.
-                                let miniW = min(230, geo.size.width - 16)
+                                let miniW = max(min(230, geo.size.width - 16), 1)
                                 let miniH = miniW * 9 / 16 + topBarHeight
                                 offset = CGSize(width: max(0, (geo.size.width - miniW) / 2 - 10), height: max(0, (geo.size.height - miniH) / 2 - 10))
                             }
@@ -374,7 +374,7 @@ final class ScreenRecorder: ObservableObject {
     private let folderName = "CivilBoard/Recordings"
     
     init() { createFolderIfNeeded(); reload(); isRecording = RPScreenRecorder.shared().isRecording }
-    private var folderURL: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent(folderName, isDirectory: true) }
+    private var folderURL: URL { (FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory).appendingPathComponent(folderName, isDirectory: true) }
     private func createFolderIfNeeded() { try? FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true) }
     private func newRecordingURL() -> URL { let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.dateFormat = "yyyy-MM-dd-HHmmss"; let name = "CivilBoard-\(formatter.string(from: Date()))"; return folderURL.appendingPathComponent(name).appendingPathExtension("mp4") }
     
@@ -462,32 +462,151 @@ struct RecordingLibraryView: View {
 
 extension ScreenRecorder {
     /// ينشئ مقطعاً جديداً من مجالات زمنية للمقطع الأصلي (قص / تقطيع / حذف جزء) ويحفظه في مجلد التسجيلات.
+    /// كل مجال يُثبَّت داخل حدود مسار الفيديو ومسار الصوت الفعليين قبل الإدراج:
+    /// إدراج مجال يتجاوز نهاية مسار (الصوت في تسجيلات الشاشة أقصر من الفيديو
+    /// عادةً) أو يبدأ قبل الصفر أو يحمل زمناً غير منتهٍ قد يرمي استثناءً لا
+    /// يمسكه do/catch فينهار التطبيق، لذا لا يصل insertTimeRange إلا مجال سليم.
     @discardableResult
     func exportClip(from url: URL, ranges: [CMTimeRange], suffix: String) async -> URL? {
-        let usable: [CMTimeRange] = ranges.filter { $0.duration.seconds > 0.1 }
-        guard !usable.isEmpty else { errorMessage = "المجال المحدد فارغ."; return nil }
+        // تنقية المجالات: أزمنة منتهية فقط، بداية غير سالبة، ومدة حقيقية.
+        let requested: [(start: Double, end: Double)] = ranges.compactMap { range in
+            let start = range.start.seconds
+            let end = range.end.seconds
+            guard start.isFinite, end.isFinite else { return nil }
+            let clampedStart = max(start, 0)
+            guard end > clampedStart + 0.1 else { return nil }
+            return (clampedStart, end)
+        }
+        guard !requested.isEmpty else { errorMessage = "المجال المحدد فارغ."; return nil }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            errorMessage = "الملف الأصلي لم يعد موجوداً."
+            return nil
+        }
         let asset = AVURLAsset(url: url)
         let composition = AVMutableComposition()
+        var output: URL?
         do {
+            let assetDuration = try await asset.load(.duration).seconds
+            guard assetDuration.isFinite, assetDuration > 0.1 else {
+                errorMessage = "تعذّرت قراءة مدة المقطع."
+                return nil
+            }
             let videoTracks = try await asset.loadTracks(withMediaType: .video)
             let audioTracks = try await asset.loadTracks(withMediaType: .audio)
-            let videoTrack = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
-            let audioTrack = audioTracks.isEmpty ? nil : composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
-            if let source = videoTracks.first { videoTrack?.preferredTransform = try await source.load(.preferredTransform) }
+            guard videoTracks.first != nil || audioTracks.first != nil else {
+                errorMessage = "المقطع لا يحتوي مسار فيديو أو صوت صالحاً."
+                return nil
+            }
+            // لا نضيف مساراً فارغاً أبداً: مسار فيديو بلا أي إدراج قد يُسقط التصدير.
+            var videoTrack: AVMutableCompositionTrack?
+            if videoTracks.first != nil {
+                videoTrack = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
+                guard videoTrack != nil else { errorMessage = "تعذّر تجهيز مسار الفيديو."; return nil }
+            }
+            var audioTrack: AVMutableCompositionTrack?
+            if audioTracks.first != nil {
+                audioTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+                guard audioTrack != nil else { errorMessage = "تعذّر تجهيز مسار الصوت."; return nil }
+            }
+            if let source = videoTracks.first, let videoTrack {
+                let transform = try await source.load(.preferredTransform)
+                if transform.a.isFinite, transform.b.isFinite, transform.c.isFinite,
+                   transform.d.isFinite, transform.tx.isFinite, transform.ty.isFinite {
+                    videoTrack.preferredTransform = transform
+                }
+            }
+            // حدود كل مسار فعلياً؛ مدة الأصل قد تتجاوز نهاية أحد المسارين.
+            func trackBounds(_ track: AVAssetTrack?) async throws -> (start: Double, end: Double)? {
+                guard let track else { return nil }
+                let range = try await track.load(.timeRange)
+                let start = range.start.seconds
+                let duration = range.duration.seconds
+                guard start.isFinite, duration.isFinite, duration > 0 else { return nil }
+                return (max(start, 0), max(start + duration, 0))
+            }
+            let videoBounds = try await trackBounds(videoTracks.first)
+            let audioBounds = try await trackBounds(audioTracks.first)
+            // مسار موجود بحدود غير صالحة لا يُدرج منه شيء ولا يُترك فارغاً
+            // في التركيب؛ المقطع تالف فنتوقف برسالة بدل المخاطرة.
+            guard videoBounds != nil || audioBounds != nil,
+                  videoTracks.first == nil || videoBounds != nil,
+                  audioTracks.first == nil || audioBounds != nil else {
+                errorMessage = "المقطع لا يحتوي مساراً قابلاً للقص."
+                return nil
+            }
+
             var cursor = CMTime.zero
-            for range in usable {
-                if let source = videoTracks.first { try videoTrack?.insertTimeRange(range, of: source, at: cursor) }
-                if let source = audioTracks.first { try audioTrack?.insertTimeRange(range, of: source, at: cursor) }
-                cursor = CMTimeAdd(cursor, range.duration)
+            var insertedAny = false
+            for item in requested {
+                // المجال داخل حدود الفيديو إن وجد، وإلا داخل حدود الصوت.
+                let primary = videoBounds ?? audioBounds
+                guard let primary else { continue }
+                let start = max(item.start, primary.start)
+                let end = min(item.end, primary.end, assetDuration)
+                guard end > start + 0.05 else { continue }
+                let duration = end - start
+                var insertedRange = false
+                if let source = videoTracks.first, let videoTrack {
+                    try videoTrack.insertTimeRange(
+                        CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600),
+                                    duration: CMTime(seconds: duration, preferredTimescale: 600)),
+                        of: source, at: cursor)
+                    insertedRange = true
+                }
+                if let source = audioTracks.first, let audioTrack, let audioBounds {
+                    // الصوت يُثبَّت داخل حدوده هو، مع إزاحة تحفظ تزامنه مع الفيديو.
+                    let audioStart = max(start, audioBounds.start)
+                    let audioEnd = min(end, audioBounds.end)
+                    if audioEnd > audioStart + 0.01 {
+                        let audioCursor = CMTimeAdd(
+                            cursor,
+                            CMTime(seconds: audioStart - start, preferredTimescale: 600))
+                        try audioTrack.insertTimeRange(
+                            CMTimeRange(start: CMTime(seconds: audioStart, preferredTimescale: 600),
+                                        duration: CMTime(seconds: audioEnd - audioStart, preferredTimescale: 600)),
+                            of: source, at: audioCursor)
+                        insertedRange = true
+                    } else if videoTrack != nil {
+                        // صمت صريح حتى لا ينزاح صوت المجالات التالية.
+                        audioTrack.insertEmptyTimeRange(
+                            CMTimeRange(start: cursor,
+                                        duration: CMTime(seconds: duration, preferredTimescale: 600)))
+                        insertedRange = true
+                    }
+                }
+                guard insertedRange else { continue }
+                cursor = CMTimeAdd(cursor, CMTime(seconds: duration, preferredTimescale: 600))
+                insertedAny = true
+            }
+            guard insertedAny, cursor.seconds.isFinite, cursor.seconds > 0.05 else {
+                errorMessage = "المجال المحدد خارج مدة المقطع."
+                return nil
             }
             guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else { errorMessage = "تعذّر تجهيز التصدير."; return nil }
             let folder = url.deletingLastPathComponent()
-            let name = "\(url.deletingPathExtension().lastPathComponent)-\(suffix)-\(Int(Date().timeIntervalSince1970) % 100000)"
-            let output = folder.appendingPathComponent(name).appendingPathExtension("mp4")
-            try await session.export(to: output, as: .mp4)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let safeSuffix = suffix.isEmpty ? "cut" : suffix
+            let baseName = "\(url.deletingPathExtension().lastPathComponent)-\(safeSuffix)-\(Int(Date().timeIntervalSince1970) % 100000)"
+            var candidate = folder.appendingPathComponent(baseName).appendingPathExtension("mp4")
+            var counter = 2
+            // التصدير فوق ملف موجود يفشل؛ اسم فريد دائماً (قصّتان في نفس الثانية).
+            while FileManager.default.fileExists(atPath: candidate.path) {
+                candidate = folder.appendingPathComponent("\(baseName)-\(counter)").appendingPathExtension("mp4")
+                counter += 1
+            }
+            output = candidate
+            try await session.export(to: candidate, as: .mp4)
+            let size = (try? candidate.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            guard FileManager.default.fileExists(atPath: candidate.path), size > 0 else {
+                try? FileManager.default.removeItem(at: candidate)
+                errorMessage = "لم يُنشأ ملف المقطع الجديد."
+                return nil
+            }
             reload()
-            return output
+            return candidate
         } catch {
+            // لا نترك ملفاً جزئياً يظهر في القائمة كمقطع تالف.
+            if let output { try? FileManager.default.removeItem(at: output) }
             errorMessage = error.localizedDescription
             return nil
         }
@@ -514,7 +633,7 @@ struct RecordingPlayerView: View {
                 VideoPlayer(player: player)
                 if duration > 0 {
                     VStack(spacing: 6) {
-                        Slider(value: Binding(get: { current }, set: { current = $0 }), in: 0...max(duration, 0.1), onEditingChanged: { editing in
+                        Slider(value: Binding(get: { clampedTime(current) }, set: { current = clampedTime($0) }), in: 0...max(duration, 0.1), onEditingChanged: { editing in
                             isScrubbing = editing
                             if !editing { seek(to: current) }
                         })
@@ -530,27 +649,49 @@ struct RecordingPlayerView: View {
             }
             .padding(.bottom, 8)
             .navigationTitle(url.deletingPathExtension().lastPathComponent).navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("إغلاق") { dismiss() } } }
+            // الإغلاق في الأسفل فقط، لا زر في شريط علوي (قاعدة Omar).
+            .safeAreaInset(edge: .bottom) {
+                Button("إغلاق") { dismiss() }
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(.ultraThinMaterial)
+            }
         }
         .environment(\.layoutDirection, .rightToLeft)
         .onAppear {
             try? AVAudioSession.sharedInstance().setCategory(.ambient, mode: .default, options: [.mixWithOthers]) // يمتزج مع مكالمة Muse ولا يقطعها؛ بلا تفعيل جلسة
+            // onAppear قد يتكرر؛ مشغّل ثانٍ يترك مراقب وقت يتيماً يحدّث الحالة.
+            guard player == nil else { return }
             let p = AVPlayer(url: url); player = p
-            timeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.2, preferredTimescale: 600), queue: .main) { time in if !isScrubbing { current = time.seconds } }
+            timeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.2, preferredTimescale: 600), queue: .main) { time in
+                // زمن غير منتهٍ (مقطع تالف/غير محدد المدة) لا يصل الحالة أبداً:
+                // Slider وInt() ينهاران مع NaN.
+                guard !isScrubbing, time.seconds.isFinite else { return }
+                current = clampedTime(time.seconds)
+            }
             p.play()
         }
         .onDisappear {
             if let observer = timeObserver { player?.removeTimeObserver(observer); timeObserver = nil }
             player?.pause(); player = nil
         }
-        .task { if let value = try? await AVURLAsset(url: url).load(.duration).seconds, value.isFinite { duration = value } }
+        .task {
+            if let value = try? await AVURLAsset(url: url).load(.duration).seconds,
+               value.isFinite, value > 0 {
+                duration = value
+                current = clampedTime(current)
+                if let start = markStart { markStart = clampedTime(start) }
+                if let end = markEnd { markEnd = clampedTime(end) }
+            }
+        }
     }
     
     private var editControls: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                Button { markStart = current; player?.pause() } label: { Label(markStart.map { "البداية \(format($0))" } ?? "تحديد البداية", systemImage: "arrow.right.to.line") }
-                Button { markEnd = current; player?.pause() } label: { Label(markEnd.map { "النهاية \(format($0))" } ?? "تحديد النهاية", systemImage: "arrow.left.to.line") }
+                Button { markStart = clampedTime(current); player?.pause() } label: { Label(markStart.map { "البداية \(format($0))" } ?? "تحديد البداية", systemImage: "arrow.right.to.line") }
+                Button { markEnd = clampedTime(current); player?.pause() } label: { Label(markEnd.map { "النهاية \(format($0))" } ?? "تحديد النهاية", systemImage: "arrow.left.to.line") }
                 Button { markStart = nil; markEnd = nil } label: { Image(systemName: "xmark.circle") }
             }.buttonStyle(.bordered).font(.footnote)
             HStack(spacing: 8) {
@@ -562,15 +703,47 @@ struct RecordingPlayerView: View {
         }.disabled(busy).padding(.horizontal)
     }
     
-    private func range(_ a: Double, _ b: Double) -> CMTimeRange { CMTimeRange(start: CMTime(seconds: a, preferredTimescale: 600), end: CMTime(seconds: b, preferredTimescale: 600)) }
-    private func selection() -> (Double, Double) { let a = markStart ?? 0; let b = markEnd ?? duration; return (min(a, b), max(a, b)) }
-    private func seek(to seconds: Double) { player?.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) }
-    private func format(_ seconds: Double) -> String { let total = max(Int(seconds.rounded()), 0); return String(format: "%d:%02d", total / 60, total % 60) }
+    /// زمن آمن دائماً: منتهٍ، غير سالب، وداخل المدة إن عُرفت.
+    private func clampedTime(_ seconds: Double) -> Double {
+        guard seconds.isFinite else { return 0 }
+        let lower = max(seconds, 0)
+        return duration.isFinite && duration > 0 ? min(lower, duration) : lower
+    }
+    private func range(_ a: Double, _ b: Double) -> CMTimeRange {
+        let start = clampedTime(min(a, b))
+        let end = max(clampedTime(max(a, b)), start)
+        return CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600),
+                           end: CMTime(seconds: end, preferredTimescale: 600))
+    }
+    private func selection() -> (Double, Double) {
+        let a = clampedTime(markStart ?? 0)
+        let b = clampedTime(markEnd ?? duration)
+        return (min(a, b), max(a, b))
+    }
+    private func seek(to seconds: Double) {
+        guard seconds.isFinite else { return }
+        player?.seek(to: CMTime(seconds: clampedTime(seconds), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+    private func format(_ seconds: Double) -> String {
+        // Int(NaN/∞/قيمة ضخمة) ينهار فوراً؛ نثبّت قبل التحويل.
+        let safe = seconds.isFinite ? min(max(seconds, 0), 604_800) : 0
+        let total = Int(safe.rounded())
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
     
     private func run(_ message: String, _ job: @escaping (ScreenRecorder) async -> Bool) {
-        guard let recorder else { return }
+        guard let recorder, !busy else { return }
+        // بلا مدة معروفة بعد تكون حدود القص خاطئة؛ انتظر تحميلها بدل مجال فاسد.
+        guard duration.isFinite, duration > 0.1 else {
+            status = "جارٍ تحميل المقطع… جرّب بعد لحظة."
+            return
+        }
         busy = true; status = nil
-        Task { let ok = await job(recorder); busy = false; status = ok ? message : "لم يتم إنشاء مقطع جديد." }
+        Task { @MainActor in
+            let ok = await job(recorder)
+            busy = false
+            status = ok ? message : "لم يتم إنشاء مقطع جديد."
+        }
     }
     
     /// قص: يحتفظ بالجزء المحدد فقط في مقطع جديد.
@@ -581,8 +754,8 @@ struct RecordingPlayerView: View {
     
     /// تقطيع: يقسم المقطع عند موضع التشغيل الحالي إلى مقطعين.
     private func splitAtPlayhead() {
-        let t = current
-        guard t > 0.3, t < duration - 0.3 else { status = "ضع المؤشر داخل المقطع ثم اضغط تقطيع."; return }
+        let t = clampedTime(current)
+        guard duration.isFinite, duration > 0.6, t > 0.3, t < duration - 0.3 else { status = "ضع المؤشر داخل المقطع ثم اضغط تقطيع."; return }
         run("تم تقطيع المقطع إلى جزئين في قائمة التسجيلات.") { recorder in
             let first = await recorder.exportClip(from: url, ranges: [range(0, t)], suffix: "part1")
             let second = await recorder.exportClip(from: url, ranges: [range(t, duration)], suffix: "part2")
@@ -616,7 +789,7 @@ final class AudioAnchorRecorder: ObservableObject {
     private var pendingFileName: String?
 
     private var folderURL: URL {
-        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
         let folder = base.appendingPathComponent("CivilBoard/AudioAnchors", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         return folder
@@ -765,7 +938,8 @@ final class AudioAnchorRecorder: ObservableObject {
             playingFileName = fileName
             let duration = newPlayer.duration
             Task { @MainActor in
-                try? await Task.sleep(nanoseconds: UInt64(max(duration, 0.1) * 1_000_000_000))
+                let safeDuration = duration.isFinite ? min(max(duration, 0.1), 86_400) : 0.1
+                try? await Task.sleep(nanoseconds: UInt64(safeDuration * 1_000_000_000))
                 if playingFileName == fileName { playingFileName = nil; player = nil }
             }
         } catch {
