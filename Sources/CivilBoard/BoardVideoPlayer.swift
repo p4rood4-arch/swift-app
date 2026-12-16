@@ -324,7 +324,8 @@ final class BoardVideoPlaybackCenter: ObservableObject {
         statusObservations.removeValue(forKey: videoID)?.invalidate()
         if let player = players.removeValue(forKey: videoID) {
             player.pause()
-            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero,
+                        completionHandler: { _ in })
         }
         playerFileNames.removeValue(forKey: videoID)
         playerURLs.removeValue(forKey: videoID)
@@ -339,7 +340,8 @@ final class BoardVideoPlaybackCenter: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 // يبقى نشطاً قابلاً لإعادة التشغيل من الصفر.
-                self.players[videoID]?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+                self.players[videoID]?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero,
+                                            completionHandler: { _ in })
                 if self.activeVideoID == videoID {
                     self.isPlaying = false
                 }
@@ -366,7 +368,8 @@ final class BoardVideoPlaybackCenter: ObservableObject {
         let duration = item.duration
         guard duration.isNumeric, duration.seconds > 0 else { return }
         if player.currentTime().seconds >= duration.seconds - 0.1 {
-            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero,
+                        completionHandler: { _ in })
         }
     }
 
@@ -476,53 +479,82 @@ struct InteractiveBoardVideoView: View {
         }
     }
 
-    private var positionedContent: some View {
+    private var borderColor: Color {
+        if editable && selected { return PagesTheme.selection }
+        return Color.black.opacity(0.10)
+    }
+
+    private var borderWidth: CGFloat {
+        editable && selected ? 2.5 : 1
+    }
+
+    private var contentWidth: CGFloat { max(video.w, 1) }
+    private var contentHeight: CGFloat { max(video.h, 1) }
+
+    @ViewBuilder
+    private var videoSurface: some View {
+        if fileExists {
+            BoardVideoPlayerLayerView(player: center.player(for: video))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            placeholder
+        }
+    }
+
+    private var videoStack: some View {
         ZStack {
-            if fileExists {
-                BoardVideoPlayerLayerView(player: center.player(for: video))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                placeholder
-            }
+            videoSurface
             if fileExists && !isPlayingThis {
                 playIcon
             }
         }
-        .frame(width: max(video.w, 1), height: max(video.h, 1))
-        .background(Color.black)
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .stroke(editable && selected ? PagesTheme.selection : Color.black.opacity(0.10),
-                        lineWidth: editable && selected ? 2.5 : 1)
+    }
+
+    private var borderOverlay: some View {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .stroke(borderColor, lineWidth: borderWidth)
+    }
+
+    @ViewBuilder
+    private var controlsOverlay: some View {
+        if editable && selected {
+            selectionControls
         }
-        .overlay {
-            if editable && selected {
-                selectionControls
+    }
+
+    private var framedContent: some View {
+        videoStack
+            .frame(width: contentWidth, height: contentHeight)
+            .background(Color.black)
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay { borderOverlay }
+            .overlay { controlsOverlay }
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+    }
+
+    private var positionedContent: some View {
+        framedContent
+            // الإطار global يعكس الموضع المرئي فعلاً، بما فيه scaleEffect الصفحة
+            // والتمرير؛ به نعرف إن كان الفيديو على الشاشة أم خرج منها.
+            .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { frame in
+                updateVisibility(frame: frame)
             }
-        }
-        .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        // الإطار global يعكس الموضع المرئي فعلاً، بما فيه scaleEffect الصفحة
-        // والتمرير؛ به نعرف إن كان الفيديو على الشاشة أم خرج منها.
-        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { frame in
-            updateVisibility(frame: frame)
-        }
-        .position(x: video.x + video.w / 2, y: video.y + video.h / 2)
-        .onTapGesture { handleTap() }
-        .onAppear {
-            recheckFile()
-            if tracker.lastFrame != .zero {
-                updateVisibility(frame: tracker.lastFrame)
+            .position(x: video.x + video.w / 2, y: video.y + video.h / 2)
+            .onTapGesture { handleTap() }
+            .onAppear {
+                recheckFile()
+                if tracker.lastFrame != .zero {
+                    updateVisibility(frame: tracker.lastFrame)
+                }
             }
-        }
-        .onDisappear {
-            // اختفاء العرض يخفيه عن عدّاد الرؤية فقط؛ التشغيل لا يُمسّ إطلاقاً.
-            markInvisible()
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("فيديو داخل الصفحة")
-        .accessibilityHint(isPlayingThis ? "انقر للإيقاف المؤقت" : "انقر للتشغيل")
-        .accessibilityAddTraits(selected ? [.isSelected, .isButton] : [.isButton])
+            .onDisappear {
+                // اختفاء العرض يخفيه عن عدّاد الرؤية فقط؛ التشغيل لا يُمسّ إطلاقاً.
+                markInvisible()
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("فيديو داخل الصفحة")
+            .accessibilityHint(isPlayingThis ? "انقر للإيقاف المؤقت" : "انقر للتشغيل")
+            .accessibilityAddTraits(selected ? [.isSelected, .isButton] : [.isButton])
     }
 
     private var placeholder: some View {
@@ -562,17 +594,25 @@ struct InteractiveBoardVideoView: View {
         }
     }
 
-    private var editHandle: some View {
+    private func handleCircle(systemName: String,
+                              fontSize: CGFloat,
+                              weight: Font.Weight,
+                              tint: Color) -> some View {
         ZStack {
             Circle().fill(Color.white)
             Circle().stroke(PagesTheme.selection, lineWidth: 2)
-            Image(systemName: "scissors")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(PagesTheme.selection)
+            Image(systemName: systemName)
+                .font(.system(size: fontSize, weight: weight))
+                .foregroundStyle(tint)
         }
         .frame(width: handleSize, height: handleSize)
         .contentShape(Circle())
         .shadow(color: Color.black.opacity(0.18), radius: 3, y: 1)
+    }
+
+    private var editHandle: some View {
+        handleCircle(systemName: "scissors", fontSize: 10,
+                     weight: .semibold, tint: PagesTheme.selection)
         .highPriorityGesture(TapGesture().onEnded {
             tracker.suppressTapUntil = Date().addingTimeInterval(0.5)
             center.requestEdit(video: video)
@@ -583,16 +623,8 @@ struct InteractiveBoardVideoView: View {
     }
 
     private var floatingHandle: some View {
-        ZStack {
-            Circle().fill(Color.white)
-            Circle().stroke(PagesTheme.selection, lineWidth: 2)
-            Image(systemName: "rectangle.on.rectangle")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(PagesTheme.selection)
-        }
-        .frame(width: handleSize, height: handleSize)
-        .contentShape(Circle())
-        .shadow(color: Color.black.opacity(0.18), radius: 3, y: 1)
+        handleCircle(systemName: "rectangle.on.rectangle", fontSize: 10,
+                     weight: .semibold, tint: PagesTheme.selection)
         .highPriorityGesture(TapGesture().onEnded {
             tracker.suppressTapUntil = Date().addingTimeInterval(0.5)
             center.playFloating(video: video)
@@ -603,16 +635,8 @@ struct InteractiveBoardVideoView: View {
     }
 
     private var deleteHandle: some View {
-        ZStack {
-            Circle().fill(Color.white)
-            Circle().stroke(PagesTheme.selection, lineWidth: 2)
-            Image(systemName: "xmark")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(Color.red)
-        }
-        .frame(width: handleSize, height: handleSize)
-        .contentShape(Circle())
-        .shadow(color: Color.black.opacity(0.18), radius: 3, y: 1)
+        handleCircle(systemName: "xmark", fontSize: 11,
+                     weight: .bold, tint: Color.red)
         // أولوية عالية حتى لا تصل النقرة لمعالج تشغيل/إيقاف الفيديو نفسه.
         .highPriorityGesture(TapGesture().onEnded {
             tracker.suppressTapUntil = Date().addingTimeInterval(0.5)
@@ -628,16 +652,9 @@ struct InteractiveBoardVideoView: View {
     }
 
     private var resizeHandle: some View {
-        ZStack {
-            Circle().fill(Color.white)
-            Circle().stroke(PagesTheme.selection, lineWidth: 2)
-            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(PagesTheme.selection)
-        }
-        .frame(width: handleSize, height: handleSize)
-        .contentShape(Circle())
-        .shadow(color: Color.black.opacity(0.18), radius: 3, y: 1)
+        handleCircle(systemName: "arrow.up.left.and.arrow.down.right",
+                     fontSize: 10, weight: .semibold,
+                     tint: PagesTheme.selection)
         .highPriorityGesture(resizeGesture)
         .accessibilityLabel("تغيير حجم الفيديو")
     }
@@ -787,150 +804,195 @@ struct BoardVideoMiniPlayerView: View {
     }
 
     private func clampedCenter(in size: CGSize, width: CGFloat) -> CGPoint {
-        let height = cardHeight(width: width)
-        let fallback = CGPoint(x: size.width - width / 2 - 12,
-                               y: size.height - height / 2 - 76)
-        let base = center.floatingCenter ?? fallback
+        let height: CGFloat = cardHeight(width: width)
+        let fallback: CGPoint = fallbackCenter(in: size, width: width, height: height)
+        let base: CGPoint = center.floatingCenter ?? fallback
         let moved = CGPoint(x: base.x + dragTranslation.width,
                             y: base.y + dragTranslation.height)
-        return CGPoint(
-            x: min(max(moved.x, width / 2 + 8), max(size.width - width / 2 - 8, width / 2 + 8)),
-            y: min(max(moved.y, height / 2 + 8), max(size.height - height / 2 - 8, height / 2 + 8)))
+        return clampedPoint(moved, in: size, width: width, height: height)
+    }
+
+    private func clampedPoint(_ point: CGPoint, in size: CGSize,
+                              width: CGFloat, height: CGFloat) -> CGPoint {
+        let minX: CGFloat = width / 2 + 8
+        let maxX: CGFloat = max(size.width - width / 2 - 8, minX)
+        let minY: CGFloat = height / 2 + 8
+        let maxY: CGFloat = max(size.height - height / 2 - 8, minY)
+        return CGPoint(x: min(max(point.x, minX), maxX),
+                       y: min(max(point.y, minY), maxY))
+    }
+
+    private func fallbackCenter(in size: CGSize,
+                                width: CGFloat, height: CGFloat) -> CGPoint {
+        CGPoint(x: size.width - width / 2 - 12,
+                y: size.height - height / 2 - 76)
+    }
+
+    private func videoArea(player: AVPlayer, width: CGFloat) -> some View {
+        BoardVideoPlayerLayerView(player: player, videoGravity: .resizeAspect)
+            .frame(width: width, height: width * 9 / 16)
+            .background(Color.black)
+            .contentShape(Rectangle())
+            .onTapGesture { togglePlayback() }
+            .accessibilityLabel(center.activeTitle ?? "مشغّل الفيديو")
+            .accessibilityHint(center.isPlaying ? "انقر للإيقاف المؤقت" : "انقر للتشغيل")
+    }
+
+    private func cardDragGesture(in size: CGSize,
+                                 width: CGFloat,
+                                 height: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 8)
+            .updating($dragTranslation) { value, state, _ in
+                state = value.translation
+            }
+            .onEnded { value in
+                let base: CGPoint = center.floatingCenter
+                    ?? fallbackCenter(in: size, width: width, height: height)
+                let moved = CGPoint(x: base.x + value.translation.width,
+                                    y: base.y + value.translation.height)
+                center.floatingCenter = clampedPoint(moved, in: size,
+                                                     width: width, height: height)
+            }
     }
 
     private func card(player: AVPlayer, in size: CGSize) -> some View {
-        let width = cardWidth(in: size)
-        let height = cardHeight(width: width)
-        let position = clampedCenter(in: size, width: width)
+        let width: CGFloat = cardWidth(in: size)
+        let height: CGFloat = cardHeight(width: width)
+        let position: CGPoint = clampedCenter(in: size, width: width)
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         return VStack(spacing: 0) {
-            BoardVideoPlayerLayerView(player: player, videoGravity: .resizeAspect)
-                .frame(width: width, height: width * 9 / 16)
-                .background(Color.black)
-                .contentShape(Rectangle())
-                .onTapGesture { togglePlayback() }
-                .accessibilityLabel(center.activeTitle ?? "مشغّل الفيديو")
-                .accessibilityHint(center.isPlaying ? "انقر للإيقاف المؤقت" : "انقر للتشغيل")
-
+            videoArea(player: player, width: width)
             controlRow(player: player)
                 .frame(width: width, height: 58)
         }
         .frame(width: width, height: height)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(.regularMaterial, in: shape)
+        .clipShape(shape)
         .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.black.opacity(0.10), lineWidth: 1)
+            shape.stroke(Color.black.opacity(0.10), lineWidth: 1)
         }
         .overlay(alignment: .bottomTrailing) {
             resizeHandle(in: size)
         }
         .shadow(color: Color.black.opacity(0.22), radius: 14, y: 5)
         // سحب البطاقة كلها؛ الأزرار تعمل لأن السحب يحتاج ٨ نقاط حركة.
-        .gesture(
-            DragGesture(minimumDistance: 8)
-                .updating($dragTranslation) { value, state, _ in
-                    state = value.translation
-                }
-                .onEnded { value in
-                    let base = center.floatingCenter
-                        ?? CGPoint(x: size.width - width / 2 - 12,
-                                   y: size.height - height / 2 - 76)
-                    center.floatingCenter = CGPoint(
-                        x: min(max(base.x + value.translation.width, width / 2 + 8),
-                               max(size.width - width / 2 - 8, width / 2 + 8)),
-                        y: min(max(base.y + value.translation.height, height / 2 + 8),
-                               max(size.height - height / 2 - 8, height / 2 + 8)))
-                }
-        )
+        .gesture(cardDragGesture(in: size, width: width, height: height))
         .position(position)
         .environment(\.layoutDirection, .rightToLeft)
     }
 
     /// كل أزرار النافذة في شريطها السفلي فقط: تشغيل/إيقاف، شريط تقدّم،
     /// تصغير/تكبير، تحرير، إغلاق (بيده فقط).
+    private func circleButton(systemName: String,
+                              fontSize: CGFloat,
+                              foreground: Color,
+                              background: Color,
+                              label: String,
+                              weight: Font.Weight = .semibold,
+                              action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: fontSize, weight: weight))
+                .foregroundStyle(foreground)
+                .frame(width: 40, height: 40)
+                .background(background, in: Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
+    private var playPauseButton: some View {
+        circleButton(systemName: center.isPlaying ? "pause.fill" : "play.fill",
+                     fontSize: 15,
+                     foreground: Color.white,
+                     background: PagesTheme.accent,
+                     label: center.isPlaying ? "إيقاف مؤقت" : "تشغيل") {
+            togglePlayback()
+        }
+    }
+
+    private var isLargeWindow: Bool { center.floatingWidth > 300 }
+
+    private var sizeButton: some View {
+        circleButton(systemName: isLargeWindow
+                        ? "arrow.down.right.and.arrow.up.left"
+                        : "arrow.up.left.and.arrow.down.right",
+                     fontSize: 13,
+                     foreground: Color.primary,
+                     background: Color(uiColor: .tertiarySystemFill),
+                     label: isLargeWindow ? "تصغير النافذة" : "تكبير النافذة") {
+            toggleSize()
+        }
+    }
+
+    @ViewBuilder
+    private var editButton: some View {
+        if let url = center.activeURL {
+            circleButton(systemName: "scissors",
+                         fontSize: 13,
+                         foreground: Color.primary,
+                         background: Color(uiColor: .tertiarySystemFill),
+                         label: "تحرير الفيديو") {
+                center.requestEdit(url: url, title: center.activeTitle ?? "فيديو")
+            }
+        }
+    }
+
+    private var closeButton: some View {
+        circleButton(systemName: "xmark",
+                     fontSize: 13,
+                     foreground: Color.primary,
+                     background: Color(uiColor: .tertiarySystemFill),
+                     label: "إيقاف الفيديو وإغلاق النافذة العائمة",
+                     weight: .bold) {
+            center.stopActive()
+        }
+    }
+
     private func controlRow(player: AVPlayer) -> some View {
         HStack(spacing: 8) {
-            Button {
-                togglePlayback()
-            } label: {
-                Image(systemName: center.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Color.white)
-                    .frame(width: 40, height: 40)
-                    .background(PagesTheme.accent, in: Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(center.isPlaying ? "إيقاف مؤقت" : "تشغيل")
-
+            playPauseButton
             progressSlider(player: player)
-
-            Button {
-                toggleSize()
-            } label: {
-                Image(systemName: center.floatingWidth > 300
-                      ? "arrow.down.right.and.arrow.up.left"
-                      : "arrow.up.left.and.arrow.down.right")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 40, height: 40)
-                    .background(Color(uiColor: .tertiarySystemFill), in: Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(center.floatingWidth > 300 ? "تصغير النافذة" : "تكبير النافذة")
-
-            if let url = center.activeURL {
-                Button {
-                    center.requestEdit(url: url, title: center.activeTitle ?? "فيديو")
-                } label: {
-                    Image(systemName: "scissors")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 40, height: 40)
-                        .background(Color(uiColor: .tertiarySystemFill), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("تحرير الفيديو")
-            }
-
-            Button {
-                center.stopActive()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 40, height: 40)
-                    .background(Color(uiColor: .tertiarySystemFill), in: Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("إيقاف الفيديو وإغلاق النافذة العائمة")
+            sizeButton
+            editButton
+            closeButton
         }
         .padding(.horizontal, 10)
     }
 
+    private func scrubSlider(player: AVPlayer,
+                             current: Double,
+                             duration: Double) -> some View {
+        let value = Binding<Double>(
+            get: { min(max(current, 0), duration) },
+            set: { scrubSeconds = $0 })
+        return Slider(value: value, in: 0...duration) { editing in
+            if !editing, let target = scrubSeconds {
+                player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                            toleranceBefore: .zero, toleranceAfter: .zero,
+                            completionHandler: { _ in })
+                scrubSeconds = nil
+            }
+        }
+        .tint(PagesTheme.accent)
+        .accessibilityLabel("موضع التشغيل")
+    }
+
+    private var playingLabel: some View {
+        Text(center.isPlaying ? "يعمل الآن" : "متوقف مؤقتاً")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private func progressSlider(player: AVPlayer) -> some View {
         TimelineView(.periodic(from: .now, by: 0.5)) { _ in
-            let duration = player.currentItem?.duration.seconds ?? 0
-            let current = scrubSeconds ?? player.currentTime().seconds
+            let duration: Double = player.currentItem?.duration.seconds ?? 0
+            let current: Double = scrubSeconds ?? player.currentTime().seconds
             if duration.isFinite && duration > 0 {
-                Slider(
-                    value: Binding(
-                        get: { min(max(current, 0), duration) },
-                        set: { scrubSeconds = $0 }),
-                    in: 0...duration,
-                    onEditingChanged: { editing in
-                        if !editing, let target = scrubSeconds {
-                            player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
-                                        toleranceBefore: .zero, toleranceAfter: .zero)
-                            scrubSeconds = nil
-                        }
-                    })
-                .tint(PagesTheme.accent)
-                .accessibilityLabel("موضع التشغيل")
+                scrubSlider(player: player, current: current, duration: duration)
             } else {
-                Text(center.isPlaying ? "يعمل الآن" : "متوقف مؤقتاً")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                playingLabel
             }
         }
     }

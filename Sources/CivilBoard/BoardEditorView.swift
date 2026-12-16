@@ -320,15 +320,15 @@ struct BoardEditorView: View {
                     showInsertMenu = false
                     showYouTube = true
                 },
-                onGallery: { presentSheet { commitPageText(); showGalleryImporter = true } },
-                onFile: { presentSheet { commitPageText(); showFileImporter = true } },
-                onDrawing: { presentSheet { commitPageText(); showDrawingInsert = true } },
                 onVideoEditor: { presentSheet {
                     commitPageText()
                     videoEditorInitialURL = nil
                     videoEditorInitialTitle = "فيديو"
                     showVideoEditor = true
                 } },
+                onGallery: { presentSheet { commitPageText(); showGalleryImporter = true } },
+                onFile: { presentSheet { commitPageText(); showFileImporter = true } },
+                onDrawing: { presentSheet { commitPageText(); showDrawingInsert = true } },
                 onClose: { showInsertMenu = false }
             )
         }

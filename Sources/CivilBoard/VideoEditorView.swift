@@ -348,7 +348,8 @@ final class VideoEditorModel: ObservableObject {
         playhead = target
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
                     toleranceBefore: CMTime(seconds: 0.05, preferredTimescale: 600),
-                    toleranceAfter: CMTime(seconds: 0.05, preferredTimescale: 600))
+                    toleranceAfter: CMTime(seconds: 0.05, preferredTimescale: 600),
+                    completionHandler: { _ in })
     }
 
     /// سحب مؤشر التشغيل على المسطرة.
@@ -381,7 +382,7 @@ final class VideoEditorModel: ObservableObject {
 
     private func rebuildPreview() async {
         guard !clips.isEmpty else {
-            player.replaceCurrentItem(nil)
+            player.replaceCurrentItem(with: nil)
             playhead = 0
             isPlaying = false
             return
@@ -394,10 +395,11 @@ final class VideoEditorModel: ObservableObject {
             item.videoComposition = built.videoComposition
             let wasPlaying = isPlaying
             let target = min(playhead, totalDuration)
-            player.replaceCurrentItem(item)
+            player.replaceCurrentItem(with: item)
             playhead = target
             player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
-                        toleranceBefore: .zero, toleranceAfter: .zero)
+                        toleranceBefore: .zero, toleranceAfter: .zero,
+                        completionHandler: { _ in })
             if wasPlaying {
                 player.play()
             }
@@ -630,7 +632,7 @@ final class VideoEditorModel: ObservableObject {
                 if spins > 2000 || writer.status == .failed {
                     throw writer.error ?? VideoEditorError.imageClipFailed
                 }
-                Thread.sleep(forTimeInterval: 0.005)
+                try await Task.sleep(nanoseconds: 5_000_000)
             }
             let time = CMTime(seconds: Double(frame) / 10, preferredTimescale: 600)
             if !adaptor.append(pixelBuffer, withPresentationTime: time) {
@@ -727,7 +729,7 @@ final class VideoEditorModel: ObservableObject {
                 self.statusMessage = "اكتمل التصدير: \(output.lastPathComponent) في ملفات التطبيق."
             } catch {
                 self.exportProgress = nil
-                let cancelled = self.exportSession?.status == .cancelled
+                let cancelled = (error as? AVError)?.code == .exportCancelled
                 self.exportSession = nil
                 if cancelled {
                     self.statusMessage = "أُلغي التصدير."
