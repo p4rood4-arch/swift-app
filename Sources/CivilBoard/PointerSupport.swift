@@ -1,3 +1,5 @@
+// Pointer support: pencil, laser and selection pointer models for the CivilBoard editor.
+// CI retry after macOS runner acquisition failure.
 import SwiftUI
 import UIKit
 
