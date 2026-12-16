@@ -1,3 +1,4 @@
+// Board support: shape detection and canvas helpers shared by the CivilBoard editor.
 import SwiftUI
 import UIKit
 import PencilKit
