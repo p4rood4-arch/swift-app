@@ -23,10 +23,17 @@ extension EditorSession {
 
         let body = texts[bodyIndex]
         let font: UIFont = body.font
-        let spacing: CGFloat = page.lineSpacing
-        let lineHeight: CGFloat = max(font.pointSize * spacing, 1)
-        let lastRow: Int = max(Int(writable.height / lineHeight) - 1, 0)
-        let row: Int = min(max(Int(floor(point.y / lineHeight)), 0), lastRow)
+        // تباعد/نقطة غير منتهية كانت تنهار في Int(...) هنا؛ التحويل
+        // يبقى صامتاً بلا أي تنبيه كما طلب عمر.
+        let spacing: CGFloat = BoardSafe.spacing(page.lineSpacing)
+        let lineHeight: CGFloat = max(BoardSafe.fontSize(font.pointSize) * spacing, 1)
+        let rawLastRow = writable.height / lineHeight
+        let lastRow: Int = rawLastRow.isFinite
+            ? min(max(Int(min(rawLastRow, 100_000)) - 1, 0), 100_000) : 0
+        let safePointY = BoardSafe.coord(point.y, fallback: 0)
+        let rawRow = floor(safePointY / lineHeight)
+        let row: Int = rawRow.isFinite
+            ? min(max(Int(min(max(rawRow, 0), CGFloat(lastRow))), 0), lastRow) : 0
 
         var current: String = body.text
         var padded: String = current
@@ -40,14 +47,16 @@ extension EditorSession {
         storage.addLayoutManager(layout)
         layout.ensureLayout(for: container)
 
-        let usedRows: Int = max(Int((layout.usedRect(for: container).height / lineHeight).rounded()), 1)
+        let rawUsedRows = (layout.usedRect(for: container).height / lineHeight).rounded()
+        let usedRows: Int = rawUsedRows.isFinite
+            ? min(max(Int(min(rawUsedRows, 100_000)), 1), 100_000) : 1
         var index: Int
         if row >= usedRows {
             current.append(String(repeating: "\n", count: row - usedRows + 1))
             index = (current as NSString).length
         } else {
             var fraction: CGFloat = 0
-            let probe = CGPoint(x: min(max(point.x, 0), writable.width), y: (CGFloat(row) + 0.5) * lineHeight)
+            let probe = CGPoint(x: min(max(BoardSafe.coord(point.x, fallback: 0), 0), writable.width), y: (CGFloat(row) + 0.5) * lineHeight)
             index = layout.characterIndex(for: probe, in: container, fractionOfDistanceBetweenInsertionPoints: &fraction)
             let source = current as NSString
             index = min(max(index, 0), source.length)
@@ -67,7 +76,8 @@ extension EditorSession {
         let height = styled.boundingRect(with: CGSize(width: writable.width, height: CGFloat.greatestFiniteMagnitude), options: .usesLineFragmentOrigin, context: nil).height
         // سماح بسطر واحد فوق الحد: الكتابة على آخر سطر قد تتجاوز
         // القياس بتقريب بسيط، ورفضها هنا يضيّع النص بعد حذف حبره.
-        guard height <= writable.height.rounded(.up) + lineHeight else { return }
+        guard height.isFinite,
+              height <= writable.height.rounded(.up) + lineHeight else { return }
 
         texts[bodyIndex].text = result
         documents[di].pages[pageIndex].extras.texts = texts

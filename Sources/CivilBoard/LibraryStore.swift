@@ -142,7 +142,8 @@ final class LibraryStore: ObservableObject {
             item.parentID == parentID && !item.isDeleted
         }
         let maxIndex = siblings.map { $0.sortIndex }.max() ?? -1
-        return maxIndex + 1
+        // sortIndex قريب من Int.max (ملف تالف) كان يفيض في +1.
+        return min(max(maxIndex, -1), 1_000_000_000) + 1
     }
 
     // MARK: - Smart Naming (Sequential Numbers)

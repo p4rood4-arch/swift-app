@@ -84,7 +84,7 @@ final class WordPointerState: ObservableObject {
         lastPoint = nil
         glideFrom = nil
         task = Task { @MainActor in
-            if startDelay > 0 { try? await Task.sleep(nanoseconds: UInt64(startDelay * 1e9)) }
+            if startDelay > 0 { try? await Task.sleep(nanoseconds: boardSafeSleepNanoseconds(startDelay)) }
             for (segmentIndex, segment) in segments.enumerated() {
                 if Task.isCancelled { return }
                 // النافذة تبتعد عن سطر كل مقطع لا الأول فقط: تتابع ينزل
@@ -125,7 +125,7 @@ final class WordPointerState: ObservableObject {
                             .timeIntervalSinceNow
                         if wait > 0 {
                             try? await Task.sleep(
-                                nanoseconds: UInt64(wait * 1e9))
+                                nanoseconds: boardSafeSleepNanoseconds(wait))
                         }
                     }
                     // وقفة قصيرة على آخر كلمة قبل الانتقال/الاختفاء
@@ -144,7 +144,7 @@ final class WordPointerState: ObservableObject {
                     if let last = rects.last {
                         lastPoint = CGPoint(x: rtl ? last.minX : last.maxX, y: last.midY)
                     }
-                    try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
+                    try? await Task.sleep(nanoseconds: boardSafeSleepNanoseconds(seconds))
                 }
             }
             if !Task.isCancelled { reset() }

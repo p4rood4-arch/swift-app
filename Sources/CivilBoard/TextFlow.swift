@@ -11,6 +11,7 @@ enum TextFlow {
     /// عقد الدمج: BoardText.font في BoardModels يجب أن يستخدم هذه الدالة
     /// عند غياب fontName بدل أسماء TimesNewRomanPS*، مع تمرير isBold/isItalic.
     static func appleFont(size: CGFloat, bold: Bool = false, italic: Bool = false) -> UIFont {
+        let size = BoardSafe.fontSize(size)
         let base = UIFont.systemFont(ofSize: size, weight: bold ? .bold : .regular)
         guard italic, let descriptor = base.fontDescriptor.withSymbolicTraits(
             bold ? [.traitBold, .traitItalic] : [.traitItalic]) else { return base }
@@ -25,8 +26,10 @@ enum TextFlow {
 
     /// الإزاحة الكاملة للأسفل: وزن الـ descender + الإنزال الإضافي. تُستخدم في الرسم وفي حقل الكتابة ليتطابقا.
     static func baselineShift(font: UIFont, spacing: CGFloat) -> CGFloat {
-        let scaled: UIFont = font.withSize(font.pointSize * spacing / 1.5)
-        let lineHeight: CGFloat = font.pointSize * spacing
+        let spacing = BoardSafe.spacing(spacing)
+        let pointSize = BoardSafe.fontSize(font.pointSize)
+        let scaled: UIFont = font.withSize(BoardSafe.fontSize(pointSize * spacing / 1.5))
+        let lineHeight: CGFloat = pointSize * spacing
         return -scaled.descender + scaled.pointSize * baselineDropRatio - lineHeight * baselineRaiseRatio
     }
 
@@ -66,7 +69,8 @@ enum TextFlow {
     }
 
     static func latex(in source: NSString, range: NSRange) -> String {
-        guard range.length >= 2 else { return "" }
+        guard range.location >= 0, range.length >= 2,
+              range.location + range.length <= source.length else { return "" }
         let inner: NSRange = NSRange(location: range.location + 1, length: range.length - 2)
         return source.substring(with: inner).replacingOccurrences(of: "\u{00A0}", with: " ")
     }
@@ -110,12 +114,15 @@ enum TextFlow {
         } else {
             rightToLeft = letter.map { (0x0590...0x08FF).contains($0.value) } ?? arabic
         }
+        // تباعد/حجم NaN كان ينتج paragraphStyle وخطاً غير صالحين.
+        let spacing = BoardSafe.spacing(spacing)
+        let pointSize = BoardSafe.fontSize(font.pointSize)
         let style = NSMutableParagraphStyle()
         style.baseWritingDirection = rightToLeft ? .rightToLeft : .leftToRight
         style.alignment = alignment ?? (rightToLeft ? .right : .left)
-        style.minimumLineHeight = font.pointSize * spacing
-        style.maximumLineHeight = font.pointSize * spacing
-        let scaledFont: UIFont = font.withSize(font.pointSize * spacing / 1.5)
+        style.minimumLineHeight = pointSize * spacing
+        style.maximumLineHeight = pointSize * spacing
+        let scaledFont: UIFont = font.withSize(BoardSafe.fontSize(pointSize * spacing / 1.5))
         return [.font: scaledFont, .foregroundColor: color, .paragraphStyle: style]
     }
 
@@ -125,10 +132,16 @@ enum TextFlow {
         var location = 0
         while location < source.length {
             let range = source.paragraphRange(for: NSRange(location: location, length: 0))
+            // حارس تقدم: مجال فارغ كان يدور للأبد.
+            guard range.length > 0, NSMaxRange(range) > location else { break }
             result.setAttributes(attributes(source.substring(with: range), font: font, spacing: spacing, color: color, arabic: arabic, alignment: alignment), range: range)
             location = NSMaxRange(range)
         }
-        applyEquations(to: result, source: source, font: font.withSize(font.pointSize * spacing / 1.5), color: color)
+        let safeSpacing = BoardSafe.spacing(spacing)
+        applyEquations(to: result, source: source,
+                       font: font.withSize(BoardSafe.fontSize(
+                           BoardSafe.fontSize(font.pointSize) * safeSpacing / 1.5)),
+                       color: color)
         return result
     }
 
@@ -165,7 +178,8 @@ enum TextFlow {
     /// بمعامل التباعد كما في attributes.
     static func eraserPlaceholder(width: CGFloat, font: UIFont, arabic: Bool) -> String {
         let mark = arabic ? "\u{061C}" : "\u{200E}"
-        guard width > 0.5 else { return mark }
+        guard width.isFinite, width > 0.5 else { return mark }
+        let width = min(width, 100_000)
         // (حرف مساحة، عرضه المقاس بالخط نفسه) من الأوسع إلى الأضيق.
         let candidates: [(String, CGFloat)] = ["\u{2003}", "\u{2007}", "\u{2002}", "\u{00A0}", "\u{202F}", "\u{2009}", "\u{200A}"]
             .map { space in

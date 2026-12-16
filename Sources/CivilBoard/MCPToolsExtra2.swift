@@ -45,15 +45,24 @@ extension MCPTools {
             let i = try tableIndex()
             let t = page.extras.tables[i]
             let rows = t.cells.map { $0.joined(separator: " | ") }.joined(separator: "\n")
-            return "جدول \(i): \(t.rowCount)×\(t.columnCount) نمط \(t.style) خط \(Int(t.fontSize)) تباعد \(t.lineSpacing) عند (\(Int(t.x)),\(Int(t.y))) حجم \(Int(t.w))×\(Int(t.h))\n\(rows)"
+            return "جدول \(i): \(t.rowCount)×\(t.columnCount) نمط \(t.style) خط \(BoardSafe.int(t.fontSize)) تباعد \(t.lineSpacing) عند (\(BoardSafe.int(t.x)),\(BoardSafe.int(t.y))) حجم \(BoardSafe.int(t.w))×\(BoardSafe.int(t.h))\n\(rows)"
         case "set_table_cell":
             let row = intArg(args, "row") ?? -1
             let col = intArg(args, "col") ?? intArg(args, "column") ?? -1
             let text = stringArg(args, "text") ?? ""
+            // كراش مؤكد بالتحليل: row=-1 (غياب الوسيط) كان يصل إلى
+            // t.cells[-1] قبل فحص row >= 0 فينهار فوراً، وrow/col
+            // ضخمة كانت تضيف ملايين الصفوف/الخلايا في الحلقات.
+            guard (0..<BoardTableObject.maxRows).contains(row),
+                  (0..<BoardTableObject.maxColumns).contains(col) else {
+                throw MCPToolError(message: "row وcol يجب أن يكونا بين 0 و\(BoardTableObject.maxRows - 1).")
+            }
             return try editTable { t in
-                while t.cells.count <= row { t.cells.append(Array(repeating: "", count: t.columnCount)) }
+                while t.cells.count <= row {
+                    t.cells.append(Array(repeating: "", count: t.columnCount))
+                }
                 while t.cells[row].count <= col { t.cells[row].append("") }
-                if row >= 0, col >= 0 { t.cells[row][col] = text }
+                t.cells[row][col] = text
             }
         case "add_table_row":
             return try editTable { t in

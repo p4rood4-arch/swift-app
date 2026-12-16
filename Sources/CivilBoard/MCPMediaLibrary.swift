@@ -83,6 +83,11 @@ enum MediaLibrary {
 
     /// يكتب عينات PCM أحادية كملف WAV 16-bit.
     static func writeWAV(samples: [Float], sampleRate: Double, to url: URL) throws {
+        // معدل/عينات غير منتهية كانت تنهار في Int/UInt32/Int16.
+        guard sampleRate.isFinite, sampleRate >= 8000, sampleRate <= 192_000,
+              samples.count <= 100_000_000 else {
+            throw MCPToolError(message: "بيانات صوت غير صالحة لكتابة WAV.")
+        }
         var data = Data()
         let channels = 1
         let bitsPerSample = 16
@@ -111,7 +116,7 @@ enum MediaLibrary {
         appendString("data")
         appendUInt32(UInt32(dataSize))
         for sample in samples {
-            let clamped = min(max(sample, -1), 1)
+            let clamped: Float = sample.isFinite ? min(max(sample, -1), 1) : 0
             appendUInt16(UInt16(bitPattern: Int16(clamped * 32767)))
         }
         try data.write(to: url)
@@ -167,20 +172,67 @@ extension MCPTools {
         for clip in clips {
             let asset = AVURLAsset(url: clip.url)
             let duration = try await asset.load(.duration)
-            let start = CMTime(seconds: max(clip.start, 0), preferredTimescale: 600)
-            let endSeconds = clip.end ?? duration.seconds
-            let end = CMTime(seconds: min(endSeconds, duration.seconds), preferredTimescale: 600)
-            guard CMTimeCompare(end, start) > 0 else { continue }
-            let range = CMTimeRange(start: start, end: end)
-            if let source = try await asset.loadTracks(withMediaType: .video).first {
+            // نفس حاجز كراش القص الأصلي: مجالات غير منتهية أو خارج
+            // حدود المسار الفعلية في insertTimeRange ترمي استثناء
+            // Objective-C ينهار به التطبيق (لا خطأ Swift قابل للمسك).
+            guard duration.isNumeric, duration.seconds.isFinite,
+                  duration.seconds > 0, clip.start.isFinite else { continue }
+            let assetDuration = duration.seconds
+            let startSeconds = min(max(clip.start, 0), assetDuration)
+            let rawEnd = clip.end ?? assetDuration
+            guard rawEnd.isFinite else { continue }
+            let endSeconds = min(max(rawEnd, startSeconds), assetDuration)
+            guard endSeconds - startSeconds > 0.01 else { continue }
+
+            func trackBounds(_ track: AVAssetTrack?) async throws -> (start: Double, end: Double)? {
+                guard let track else { return nil }
+                let range = try await track.load(.timeRange)
+                let start = range.start.seconds
+                let end = range.end.seconds
+                guard start.isFinite, end.isFinite, end > start else { return nil }
+                return (max(start, 0), min(end, assetDuration))
+            }
+
+            let videoSource = try await asset.loadTracks(withMediaType: .video).first
+            let audioSource = try await asset.loadTracks(withMediaType: .audio).first
+            let videoBounds = try await trackBounds(videoSource)
+            let audioBounds = try await trackBounds(audioSource)
+            // المجال المشترك داخل حدود المسارين معاً حتى لا يتجاوز
+            // الصوت الأقصر من الفيديو (سبب الكراش الأصلي).
+            var clipStart = startSeconds
+            var clipEnd = endSeconds
+            if let videoBounds {
+                clipStart = max(clipStart, videoBounds.start)
+                clipEnd = min(clipEnd, videoBounds.end)
+            }
+            if let audioBounds {
+                clipStart = max(clipStart, audioBounds.start)
+                clipEnd = min(clipEnd, audioBounds.end)
+            }
+            guard clipEnd - clipStart > 0.01,
+                  (videoSource != nil && videoBounds != nil)
+                    || (audioSource != nil && audioBounds != nil) else { continue }
+            let range = CMTimeRange(
+                start: CMTime(seconds: clipStart, preferredTimescale: 600),
+                end: CMTime(seconds: clipEnd, preferredTimescale: 600))
+            var insertedClip = false
+            if let videoSource, videoBounds != nil, let videoTrack {
                 if !insertedAny {
-                    videoTrack?.preferredTransform = try await source.load(.preferredTransform)
+                    let transform = try await videoSource.load(.preferredTransform)
+                    if transform.a.isFinite, transform.b.isFinite,
+                       transform.c.isFinite, transform.d.isFinite,
+                       transform.tx.isFinite, transform.ty.isFinite {
+                        videoTrack.preferredTransform = transform
+                    }
                 }
-                try videoTrack?.insertTimeRange(range, of: source, at: cursor)
+                try videoTrack.insertTimeRange(range, of: videoSource, at: cursor)
+                insertedClip = true
             }
-            if let source = try await asset.loadTracks(withMediaType: .audio).first {
-                try audioTrack?.insertTimeRange(range, of: source, at: cursor)
+            if let audioSource, audioBounds != nil, let audioTrack {
+                try audioTrack.insertTimeRange(range, of: audioSource, at: cursor)
+                insertedClip = true
             }
+            guard insertedClip else { continue }
             cursor = CMTimeAdd(cursor, range.duration)
             insertedAny = true
         }

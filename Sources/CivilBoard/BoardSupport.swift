@@ -1070,7 +1070,10 @@ struct ImageCropView: View {
         self.initialCropRect = initialCropRect
         self.onCancel = onCancel
         self.onConfirm = onConfirm
-        let initial = initialCropRect ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        // قصّ محفوظ NaN/خارج ٠...١ كان يطعم السلايدرات قيماً ومجالات
+        // غير صالحة تنهار في UIKit.
+        let initial = BoardImage.sanitizedCrop(
+            initialCropRect ?? CGRect(x: 0, y: 0, width: 1, height: 1))
         _left = State(initialValue: initial.minX)
         _right = State(initialValue: initial.maxX)
         _top = State(initialValue: initial.minY)
@@ -1078,7 +1081,9 @@ struct ImageCropView: View {
     }
 
     private var cropRect: CGRect {
-        CGRect(x: left, y: top, width: max(right - left, 0.05), height: max(bottom - top, 0.05))
+        BoardImage.sanitizedCrop(CGRect(
+            x: left, y: top,
+            width: max(right - left, 0.05), height: max(bottom - top, 0.05)))
     }
 
     var body: some View {
@@ -1145,7 +1150,14 @@ struct ImageCropView: View {
     }
 
     private func fittedRect(for imageSize: CGSize, in bounds: CGSize) -> CGRect {
-        guard imageSize.width > 0, imageSize.height > 0 else { return CGRect(origin: .zero, size: bounds) }
+        guard imageSize.width.isFinite, imageSize.height.isFinite,
+              bounds.width.isFinite, bounds.height.isFinite,
+              imageSize.width > 0, imageSize.height > 0,
+              bounds.width > 0, bounds.height > 0 else {
+            return CGRect(origin: .zero, size: CGSize(
+                width: BoardSafe.extent(bounds.width, fallback: 1),
+                height: BoardSafe.extent(bounds.height, fallback: 1)))
+        }
         let scale = min(bounds.width / imageSize.width, bounds.height / imageSize.height)
         let w = imageSize.width * scale
         let h = imageSize.height * scale

@@ -4,18 +4,25 @@ import AVFoundation
 import Photos
 import CoreImage
 
-// MARK: - محرر فيديو مثل CapCut
+// MARK: - محرر فيديو مثل VN/CapCut
 // النافذة العائمة تبقى مشغَّلة أثناء التمرير في الصفحات، ولا تتوقف
 // إلا إذا أوقفها المستخدم بنفسه.
 //
-// واجهة داكنة مثل CapCut: معاينة كبيرة تملأ العرض، وخط زمني سفلي
-// بمصغرات متصلة ومؤشر أبيض ثابت في المنتصف يُسحب الخط تحته، وكل
-// الأدوات في الأسفل فقط (لا أي زر علوي). القص بمقابض بيضاء على المقطع
-// المحدد، تقسيم عند المؤشر، حذف، نسخ، إعادة ترتيب، إضافة فيديو/صورة
-// من الصور أو الملفات (المنتقيات الموجودة في MediaSupport كما هي)،
-// والصورة مقطع بمدة قابلة للضبط. التصدير AVMutableComposition إلى
-// MP4 واحد في Documents/CivilBoard/Videos، ثم مشاركة/حفظ في الصور/
-// إدراج في الصفحة الحالية/تشغيل في النافذة العائمة.
+// واجهة داكنة مثل VN: معاينة كبيرة تملأ العرض، شريط نقل أسفلها
+// (الزمن يساراً، بداية/تشغيل/نهاية بالمنتصف، تراجع/إعادة يميناً)،
+// وخط زمني سفلي بمسارات (موسيقى/ترجمة/ملصق «انقر للإضافة») ومسار
+// فيديو رئيسي بمصغرات متصلة وشارة مدة، ومسطرة ثوانٍ أسفل الخط تُنقر
+// للقفز لأي ثانية. المؤشر الأبيض ثابت في المنتصف ويمتد عبر المسارات،
+// والخط نفسه ينزلق تحته بإيماءة مخصصة (لا ScrollView): سحب من أي
+// مكان بقصور طبيعي والتصاق خفيف بحدود المقاطع، وقرص للتكبير حول
+// المؤشر، والمعاينة تتبع الإطار عند المؤشر لحظياً. كل الأدوات في
+// الأسفل فقط (لا أي زر علوي). القص بمقابض بيضاء على المقطع المحدد،
+// تقسيم عند المؤشر، حذف، نسخ، إعادة ترتيب بالضغط المطوّل، إضافة
+// فيديو/صورة من الصور أو الملفات (المنتقيات الموجودة في MediaSupport
+// كما هي)، والصورة مقطع بمدة قابلة للضبط. التصدير
+// AVMutableComposition إلى MP4 واحد في Documents/CivilBoard/Videos،
+// ثم مشاركة/حفظ في الصور/إدراج في الصفحة الحالية/تشغيل في النافذة
+// العائمة.
 
 // MARK: نموذج المقطع
 
@@ -78,14 +85,33 @@ final class VideoEditorModel: ObservableObject {
     @Published var statusMessage: String?
     @Published var errorMessage: String?
     @Published private(set) var exportedURL: URL?
+    /// تراجع/إعادة لتعديلات الخط الزمني (مثل VN).
+    @Published private(set) var canUndo = false
+    @Published private(set) var canRedo = false
+    /// يزيد عند كل قفز صريح (أزرار النقل/نقر المسطرة/اختيار مقطع/
+    /// تراجع) حتى تلغي الواجهة أي قصور جارٍ وتحرّك الخط للهدف.
+    @Published private(set) var seekEpoch = 0
 
     let player = AVPlayer()
 
     private var timeObserver: Any?
-    private var isScrubbing = false
+    /// المستخدم يسحب الخط الزمني الآن (أو القصور ما يزال يحرّكه).
+    private(set) var isScrubbing = false
     /// كان التشغيل يعمل قبل بدء سحب الخط الزمني فيُستأنف بعده.
     private var scrubWasPlaying = false
-    private var lastScrubSeekAt: Date = .distantPast
+    /// بحث معاينة أثناء السحب جارٍ الآن؛ لا نراكم بحوثاً فوقه بل
+    /// نحفظ أحدث هدف ونرسله عند اكتمال الجاري (coalescing) حتى
+    /// تتبع المعاينة الإصبع دون اختناق أو قفزات قديمة.
+    private var scrubSeekInFlight = false
+    private var pendingScrubTarget: Double?
+    /// لقطات التراجع/الإعادة: المقاطع والتحديد وموضع المؤشر.
+    private struct HistoryEntry {
+        var clips: [VideoEditorClip]
+        var selectedID: UUID?
+        var playhead: Double
+    }
+    private var undoStack: [HistoryEntry] = []
+    private var redoStack: [HistoryEntry] = []
     private var rebuildTask: Task<Void, Never>?
     private var exportSession: AVAssetExportSession?
     /// يُضبط عند طلب إلغاء التصدير لتمييز الإلغاء عن الفشل.
@@ -142,6 +168,60 @@ final class VideoEditorModel: ObservableObject {
         return cursor
     }
 
+    // MARK: التراجع/الإعادة
+
+    /// لقطة قبل أي تعديل على المقاطع. تُستدعى قبل التعديل نفسه؛
+    /// سحب مقبض القص يستدعي beginTrimEdit مرة عند بدئه لأن تعديلاته
+    /// الوسيطة لا تبني معاينة.
+    private func pushHistory() {
+        undoStack.append(HistoryEntry(clips: clips, selectedID: selectedID,
+                                      playhead: playhead))
+        if undoStack.count > 60 {
+            undoStack.removeFirst(undoStack.count - 60)
+        }
+        redoStack.removeAll()
+        refreshHistoryFlags()
+    }
+
+    private func refreshHistoryFlags() {
+        canUndo = !undoStack.isEmpty
+        canRedo = !redoStack.isEmpty
+    }
+
+    /// بداية سحب مقبض قص: لقطة واحدة لما قبل القص كله.
+    func beginTrimEdit() {
+        pushHistory()
+    }
+
+    func undo() {
+        guard let entry = undoStack.popLast() else { return }
+        redoStack.append(HistoryEntry(clips: clips, selectedID: selectedID,
+                                      playhead: playhead))
+        applyHistory(entry, message: "تم التراجع.")
+    }
+
+    func redo() {
+        guard let entry = redoStack.popLast() else { return }
+        undoStack.append(HistoryEntry(clips: clips, selectedID: selectedID,
+                                      playhead: playhead))
+        applyHistory(entry, message: "تمت الإعادة.")
+    }
+
+    private func applyHistory(_ entry: HistoryEntry, message: String) {
+        if isScrubbing { cancelScrub() }
+        clips = entry.clips
+        selectedID = entry.selectedID.flatMap { id in
+            clips.contains { $0.id == id } ? id : clips.first?.id
+        } ?? clips.first?.id
+        playhead = entry.playhead.isFinite
+            ? min(max(entry.playhead, 0), max(totalDuration, 0)) : 0
+        seekEpoch += 1
+        refreshHistoryFlags()
+        invalidateExport()
+        statusMessage = message
+        scheduleRebuild()
+    }
+
     // MARK: إضافة مقاطع
 
     func addVideo(url: URL, title: String) async {
@@ -157,6 +237,7 @@ final class VideoEditorModel: ObservableObject {
                 return
             }
             let thumbnail = await Self.thumbnail(for: asset, at: min(1, duration / 2))
+            pushHistory()
             let clip = VideoEditorClip(
                 title: title, sourceURL: url, image: nil,
                 sourceDuration: duration, trimStart: 0, trimEnd: duration,
@@ -195,6 +276,7 @@ final class VideoEditorModel: ObservableObject {
     }
 
     func addImage(_ image: UIImage) {
+        pushHistory()
         let normalized = Self.normalized(image, maxDimension: 1920)
         let clip = VideoEditorClip(
             title: "صورة", sourceURL: nil, image: normalized,
@@ -278,6 +360,7 @@ final class VideoEditorModel: ObservableObject {
     }
 
     func setImageDuration(id: UUID, seconds: Double) {
+        pushHistory()
         updateTrim(id: id, start: 0, end: seconds, rebuild: false)
         invalidateExport()
         scheduleRebuild()
@@ -294,6 +377,7 @@ final class VideoEditorModel: ObservableObject {
             let offset = playhead - cursor
             if offset > Self.minimumClipDuration,
                offset < clip.duration - Self.minimumClipDuration {
+                pushHistory()
                 var left = clip
                 left.trimEnd = clip.trimStart + offset
                 var right = clip
@@ -314,6 +398,7 @@ final class VideoEditorModel: ObservableObject {
 
     func deleteSelected() {
         guard let index = clips.firstIndex(where: { $0.id == selectedID }) else { return }
+        pushHistory()
         clips.remove(at: index)
         selectedID = clips.indices.contains(index)
             ? clips[index].id
@@ -325,6 +410,7 @@ final class VideoEditorModel: ObservableObject {
 
     func copySelected() {
         guard let index = clips.firstIndex(where: { $0.id == selectedID }) else { return }
+        pushHistory()
         var copy = clips[index]
         copy.id = UUID()
         clips.insert(copy, at: index + 1)
@@ -338,6 +424,7 @@ final class VideoEditorModel: ObservableObject {
         guard let index = clips.firstIndex(where: { $0.id == selectedID }) else { return }
         let target = index + delta
         guard clips.indices.contains(target) else { return }
+        pushHistory()
         clips.swapAt(index, target)
         invalidateExport()
         scheduleRebuild()
@@ -348,6 +435,7 @@ final class VideoEditorModel: ObservableObject {
         guard let index = clips.firstIndex(where: { $0.id == id }) else { return }
         let clamped = min(max(target, 0), clips.count - 1)
         guard clamped != index else { return }
+        pushHistory()
         let clip = clips.remove(at: index)
         clips.insert(clip, at: clamped)
         selectedID = id
@@ -365,6 +453,7 @@ final class VideoEditorModel: ObservableObject {
             errorMessage = "ضع مؤشر التشغيل داخل المقطع المحدد ثم اضغط القص."
             return
         }
+        pushHistory()
         if clip.isImage {
             // الصورة لا مصدر لها يُقص منه؛ القص يغيّر مدتها فقط.
             updateTrim(id: clip.id, start: 0,
@@ -392,7 +481,15 @@ final class VideoEditorModel: ObservableObject {
 
     func togglePlay() {
         guard !clips.isEmpty else { return }
+        if isScrubbing {
+            // ضغط تشغيل أثناء سحب/قصور الخط: أنهِ السحب ببحث دقيق
+            // ثم شغّل من الموضع الذي وصل إليه الخط.
+            scrubWasPlaying = true
+            endScrub()
+            return
+        }
         if isPlaying {
+            syncPlayheadFromPlayer()
             player.pause()
             isPlaying = false
             return
@@ -409,53 +506,107 @@ final class VideoEditorModel: ObservableObject {
     }
 
     func pausePreview() {
+        syncPlayheadFromPlayer()
         player.pause()
         isPlaying = false
     }
 
+    /// تثبيت موضع المؤشر على زمن المشغّل الفعلي عند الإيقاف، حتى لا
+    /// يقفز الخط بمقدار فترة مراقب الوقت عند توقف الحركة.
+    private func syncPlayheadFromPlayer() {
+        let seconds = player.currentTime().seconds
+        guard seconds.isFinite else { return }
+        playhead = min(max(seconds, 0), max(totalDuration, 0))
+    }
+
+    /// قفز صريح لثانية محددة (بداية/نهاية/نقر مسطرة/اختيار مقطع):
+    /// يلغي أي سحب جارٍ ويحرّك الخط للهدف بحركة ناعمة في الواجهة.
     func seek(to seconds: Double) {
         guard seconds.isFinite else { return }
+        if isScrubbing { cancelScrub() }
+        seekEpoch += 1
         let total = totalDuration.isFinite ? max(totalDuration, 0) : 0
         let target = min(max(seconds, 0), total)
         playhead = target
+        player.currentItem?.cancelPendingSeeks()
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
-                    toleranceBefore: CMTime(seconds: 0.05, preferredTimescale: 600),
-                    toleranceAfter: CMTime(seconds: 0.05, preferredTimescale: 600),
+                    toleranceBefore: CMTime(seconds: 0.03, preferredTimescale: 600),
+                    toleranceAfter: CMTime(seconds: 0.03, preferredTimescale: 600),
                     completionHandler: { _ in })
     }
 
-    /// سحب الخط الزمني تحت مؤشر ثابت في المنتصف: المعاينة تتبع
-    /// السحب مباشرة (seek مخنوق زمنياً حتى لا يختنق المشغّل)،
-    /// والتشغيل يتوقف أثناء السحب ويُستأنف بعده إن كان يعمل.
-    func scrub(to seconds: Double) {
-        guard seconds.isFinite else { return }
-        if !isScrubbing {
-            scrubWasPlaying = isPlaying
-            if isPlaying {
-                player.pause()
-                isPlaying = false
-            }
-        }
+    /// بدء سحب الخط الزمني تحت مؤشر ثابت في المنتصف: التشغيل يتوقف
+    /// أثناء السحب ويُستأنف بعده إن كان يعمل.
+    func beginScrub() {
+        guard !isScrubbing else { return }
         isScrubbing = true
-        playhead = min(max(seconds, 0), totalDuration.isFinite ? max(totalDuration, 0) : 0)
-        let now = Date()
-        if now.timeIntervalSince(lastScrubSeekAt) > 0.07 {
-            lastScrubSeekAt = now
-            player.seek(to: CMTime(seconds: playhead, preferredTimescale: 600),
-                        toleranceBefore: CMTime(seconds: 0.1, preferredTimescale: 600),
-                        toleranceAfter: CMTime(seconds: 0.1, preferredTimescale: 600),
-                        completionHandler: { _ in })
+        scrubWasPlaying = isPlaying
+        if isPlaying {
+            syncPlayheadFromPlayer()
+            player.pause()
+            isPlaying = false
         }
     }
 
+    /// أثناء السحب/القصور: المعاينة تعرض الإطار عند المؤشر لحظياً
+    /// ببحث متسامح ومدمج (لا إعادة بناء تركيب ولا تراكم بحوث).
+    func scrub(to seconds: Double) {
+        guard seconds.isFinite else { return }
+        if !isScrubbing { beginScrub() }
+        playhead = min(max(seconds, 0), totalDuration.isFinite ? max(totalDuration, 0) : 0)
+        requestScrubSeek(to: playhead)
+    }
+
+    private func requestScrubSeek(to target: Double) {
+        if scrubSeekInFlight {
+            pendingScrubTarget = target
+            return
+        }
+        scrubSeekInFlight = true
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                    toleranceBefore: CMTime(seconds: 0.12, preferredTimescale: 600),
+                    toleranceAfter: CMTime(seconds: 0.12, preferredTimescale: 600)) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.scrubSeekInFlight = false
+                if self.isScrubbing, let pending = self.pendingScrubTarget {
+                    self.pendingScrubTarget = nil
+                    if abs(pending - target) > 0.001 {
+                        self.requestScrubSeek(to: pending)
+                    }
+                } else {
+                    self.pendingScrubTarget = nil
+                }
+            }
+        }
+    }
+
+    /// إفلات الخط وتوقف قصوره: بحث دقيق للإطار عند المؤشر، ثم
+    /// استئناف التشغيل إن كان يعمل قبل السحب.
     func endScrub() {
         guard isScrubbing else { return }
         isScrubbing = false
-        seek(to: playhead)
-        if scrubWasPlaying, playhead < totalDuration - 0.05 {
-            player.play()
-            isPlaying = true
+        pendingScrubTarget = nil
+        let resume = scrubWasPlaying
+        scrubWasPlaying = false
+        let target = playhead
+        player.currentItem?.cancelPendingSeeks()
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                    toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, resume, !self.isScrubbing,
+                      self.playhead < self.totalDuration - 0.05 else { return }
+                BoardVideoPlaybackCenter.shared.pause()
+                self.player.play()
+                self.isPlaying = true
+            }
         }
+    }
+
+    /// إلغاء سحب دون استئناف (قفز صريح/تراجع أثناء القصور).
+    func cancelScrub() {
+        isScrubbing = false
+        pendingScrubTarget = nil
         scrubWasPlaying = false
     }
 
@@ -1005,9 +1156,9 @@ final class VideoEditorModel: ObservableObject {
     }
 }
 
-// MARK: - واجهة المحرر (تصميم CapCut الداكن)
+// MARK: - واجهة المحرر (تصميم VN الداكن)
 
-/// ورقة محرر فيديو بمظهر CapCut: خلفية سوداء، معاينة كبيرة تملأ
+/// ورقة محرر فيديو بمظهر VN: خلفية سوداء، معاينة كبيرة تملأ
 /// العرض في الأعلى (بلا أي زر علوي)، شريط نقل قرب الخط الزمني،
 /// خط زمني داكن بمصغرات متصلة ومؤشر تشغيل أبيض ثابت في المنتصف
 /// يُسحب الخط نفسه تحته، تحديد بإطار أبيض سميك ومقابض قص بيضاء،
@@ -1028,31 +1179,16 @@ struct VideoEditorView: View {
     @State private var showPhotoPicker = false
     @State private var showFilePicker = false
     @State private var pixelsPerSecond: CGFloat = 30
-    @State private var trimDragOrigin: (id: UUID, start: Double, end: Double)?
     @State private var didLoadInitial = false
-    /// موضع تمرير الخط الزمني؛ إزاحته الأفقية هي موضع المؤشر نفسه
-    /// لأن محتوى المقاطع يبدأ بعد نصف عرض الشاشة.
-    @State private var scrollPosition = ScrollPosition()
-    /// المستخدم يسحب الخط الزمني بيده الآن (لا تمرير برمجي).
-    @State private var isTimelineScrubbing = false
-    @State private var draggingClipID: UUID?
-    @State private var dragTranslationX: CGFloat = 0
-    @State private var dropTargetIndex: Int?
-    @State private var zoomStartPPS: CGFloat?
     @State private var showImageDuration = false
     @State private var imageDurationDraft: Double = 3
 
     // ألوان CapCut الداكنة.
     private let editorBackground = Color(red: 0.04, green: 0.04, blue: 0.045)
     private let panelBackground = Color(red: 0.09, green: 0.09, blue: 0.10)
-    private let timelineBackground = Color(red: 0.07, green: 0.07, blue: 0.075)
     private let toolbarBackground = Color(red: 0.10, green: 0.10, blue: 0.11)
     private let capCutYellow = Color(red: 1.0, green: 0.84, blue: 0.04)
     private let hairline = Color.white.opacity(0.09)
-
-    private let clipSpacing: CGFloat = 2
-    private let addButtonWidth: CGFloat = 46
-    private let rulerHeight: CGFloat = 24
 
     var body: some View {
         GeometryReader { geometry in
@@ -1063,8 +1199,13 @@ struct VideoEditorView: View {
                 if !compact {
                     contextRow
                 }
-                timeline(width: geometry.size.width,
-                         clipHeight: compact ? 46 : 58)
+                VideoEditorTimeline(model: model,
+                                    pixelsPerSecond: $pixelsPerSecond,
+                                    width: geometry.size.width,
+                                    clipHeight: compact ? 50 : 56,
+                                    showTracks: !compact) {
+                    showAddMenu = true
+                }
                 if showImageDuration, let clip = model.selectedClip, clip.isImage {
                     imageDurationPanel(clip: clip)
                 }
@@ -1094,12 +1235,6 @@ struct VideoEditorView: View {
             model.pausePreview()
             model.cleanupTempFiles()
         }
-        .onChange(of: model.playhead) { _, _ in
-            // أثناء التشغيل/التنقل البرمجي يتحرك الخط تحت المؤشر الثابت.
-            if !isTimelineScrubbing, draggingClipID == nil {
-                syncScrollToPlayhead(animated: !model.isPlaying)
-            }
-        }
         .onChange(of: model.clips.count) { oldCount, newCount in
             // مقطع جديد/منسوخ/مقسوم: انتقل بالمؤشر إلى بدايته.
             if newCount > oldCount, let selected = model.selectedClip {
@@ -1112,9 +1247,6 @@ struct VideoEditorView: View {
             } else {
                 showImageDuration = false
             }
-        }
-        .onChange(of: pixelsPerSecond) { _, _ in
-            DispatchQueue.main.async { syncScrollToPlayhead() }
         }
         .confirmationDialog("إضافة مقطع", isPresented: $showAddMenu,
                             titleVisibility: .visible) {
@@ -1204,18 +1336,12 @@ struct VideoEditorView: View {
             Text("\(Self.formatTime(model.playhead)) / \(Self.formatTime(model.totalDuration))")
                 .font(.system(size: narrow ? 11 : 13, weight: .medium).monospacedDigit())
                 .foregroundStyle(Color.white.opacity(0.9))
-                .environment(\.layoutDirection, .leftToRight)
                 .frame(width: narrow ? 100 : 132, alignment: .leading)
             Spacer(minLength: 0)
             VideoEditorTransportButton(systemImage: "backward.end.fill",
                                        label: "إلى البداية",
                                        enabled: !model.clips.isEmpty) {
                 model.seek(to: 0)
-            }
-            VideoEditorTransportButton(systemImage: "gobackward.5",
-                                       label: "تراجع ٥ ثوانٍ",
-                                       enabled: !model.clips.isEmpty) {
-                model.skip(by: -5)
             }
             Button {
                 model.togglePlay()
@@ -1230,30 +1356,25 @@ struct VideoEditorView: View {
             .disabled(model.clips.isEmpty)
             .opacity(model.clips.isEmpty ? 0.35 : 1)
             .accessibilityLabel(model.isPlaying ? "إيقاف مؤقت" : "تشغيل المعاينة")
-            VideoEditorTransportButton(systemImage: "goforward.5",
-                                       label: "تقدم ٥ ثوانٍ",
-                                       enabled: !model.clips.isEmpty) {
-                model.skip(by: 5)
-            }
             VideoEditorTransportButton(systemImage: "forward.end.fill",
                                        label: "إلى النهاية",
                                        enabled: !model.clips.isEmpty) {
                 model.seek(to: model.totalDuration)
             }
             Spacer(minLength: 0)
-            if !narrow {
-                VideoEditorTransportButton(systemImage: "minus.magnifyingglass",
-                                           label: "تصغير الخط الزمني",
-                                           enabled: pixelsPerSecond > 6) {
-                    pixelsPerSecond = max(pixelsPerSecond / 1.4, 6)
-                }
-                VideoEditorTransportButton(systemImage: "plus.magnifyingglass",
-                                           label: "تكبير الخط الزمني",
-                                           enabled: pixelsPerSecond < 90) {
-                    pixelsPerSecond = min(pixelsPerSecond * 1.4, 90)
-                }
+            VideoEditorTransportButton(systemImage: "arrow.uturn.backward",
+                                       label: "تراجع",
+                                       enabled: model.canUndo) {
+                model.undo()
+            }
+            VideoEditorTransportButton(systemImage: "arrow.uturn.forward",
+                                       label: "إعادة",
+                                       enabled: model.canRedo) {
+                model.redo()
             }
         }
+        // شريط نقل VN يساراً لليمين: الزمن يساراً والتراجع/الإعادة يميناً.
+        .environment(\.layoutDirection, .leftToRight)
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background(panelBackground)
@@ -1262,21 +1383,15 @@ struct VideoEditorView: View {
         }
     }
 
-    // MARK: شريط سياق المقطع المحدد (أصفر مثل CapCut)
+    // MARK: سطر معلومات المقطع المحدد
 
     private var contextRow: some View {
         HStack(spacing: 10) {
             selectedClipInfoText
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if model.selectedClip != nil {
-                quickActionsBar
-            }
-            Color.clear
-                .frame(maxWidth: .infinity)
-                .frame(height: 1)
         }
         .padding(.horizontal, 12)
-        .frame(height: 40)
+        .frame(height: 30)
         .background(editorBackground)
     }
 
@@ -1294,552 +1409,11 @@ struct VideoEditorView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(Color.white.opacity(0.4))
         } else {
-            Text("اختر مقطعاً، واسحب الخط الزمني للتنقل، واضغط مطولاً على مقطع لترتيبه")
+            Text("اسحب الشريط السفلي لأي ثانية، وانقر مسطرة الثواني للقفز، واضغط مطولاً على مقطع لترتيبه")
                 .font(.system(size: 11))
                 .foregroundStyle(Color.white.opacity(0.4))
                 .lineLimit(1)
         }
-    }
-
-    /// شريط الإجراءات السريعة الأصفر فوق المقطع المحدد كما في الفيديو.
-    private var quickActionsBar: some View {
-        HStack(spacing: 0) {
-            VideoEditorQuickButton(systemImage: "scissors", label: "تقسيم عند المؤشر") {
-                model.splitAtPlayhead()
-            }
-            VideoEditorQuickButton(systemImage: "arrow.right.to.line",
-                                   label: "قص البداية عند المؤشر") {
-                model.trimSelectedToPlayhead(keepAfter: true)
-            }
-            VideoEditorQuickButton(systemImage: "arrow.left.to.line",
-                                   label: "قص النهاية عند المؤشر") {
-                model.trimSelectedToPlayhead(keepAfter: false)
-            }
-            VideoEditorQuickButton(systemImage: "doc.on.doc", label: "نسخ المقطع") {
-                model.copySelected()
-            }
-            VideoEditorQuickButton(systemImage: "trash", label: "حذف المقطع") {
-                model.deleteSelected()
-            }
-        }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 2)
-        .background(capCutYellow, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-    }
-
-    // MARK: هندسة الخط الزمني
-
-    /// عرض كل مقطع بالنقاط حسب مدته ومقياس الخط الزمني.
-    private func clipWidth(_ clip: VideoEditorClip) -> CGFloat {
-        let pps = pixelsPerSecond.isFinite ? min(max(pixelsPerSecond, 1), 200) : 30
-        let width = CGFloat(clip.duration) * pps
-        return width.isFinite ? max(width, 44) : 44
-    }
-
-    private var timelineContentWidth: CGFloat {
-        guard !model.clips.isEmpty else { return 200 }
-        return model.clips.reduce(0) { $0 + clipWidth($1) }
-            + CGFloat(model.clips.count - 1) * clipSpacing
-    }
-
-    /// مواضع المقاطع داخل محتوى الخط (0 = بداية أول مقطع).
-    private var clipFrames: [(id: UUID, x: CGFloat, width: CGFloat)] {
-        var frames: [(id: UUID, x: CGFloat, width: CGFloat)] = []
-        var x: CGFloat = 0
-        for clip in model.clips {
-            let width = clipWidth(clip)
-            frames.append((id: clip.id, x: x, width: width))
-            x += width + clipSpacing
-        }
-        return frames
-    }
-
-    /// موضع مؤشر التشغيل بالنقاط من بداية أول مقطع.
-    private var playheadX: CGFloat {
-        xPosition(forTime: model.playhead)
-    }
-
-    private func xPosition(forTime seconds: Double) -> CGFloat {
-        guard seconds.isFinite else { return 0 }
-        var x: CGFloat = 0
-        var cursor: Double = 0
-        for clip in model.clips {
-            let width = clipWidth(clip)
-            if seconds <= cursor + clip.duration {
-                let fraction = clip.duration > 0
-                    ? (seconds - cursor) / clip.duration : 0
-                return x + width * CGFloat(min(max(fraction, 0), 1))
-            }
-            x += width + clipSpacing
-            cursor += clip.duration
-        }
-        return model.clips.isEmpty ? 0 : timelineContentWidth
-    }
-
-    /// تحويل موضع أفقي (إزاحة تمرير الخط) إلى زمن على الخط الزمني.
-    private func time(atX x: CGFloat) -> Double {
-        guard x.isFinite else { return 0 }
-        var cursorX: CGFloat = 0
-        var cursor: Double = 0
-        for clip in model.clips {
-            let width = clipWidth(clip)
-            if x <= cursorX + width {
-                let fraction = width > 0 ? Double((x - cursorX) / width) : 0
-                return cursor + min(max(fraction, 0), 1) * clip.duration
-            }
-            cursorX += width + clipSpacing
-            cursor += clip.duration
-        }
-        return model.totalDuration
-    }
-
-    private func syncScrollToPlayhead(animated: Bool = false) {
-        if animated {
-            withAnimation(.easeOut(duration: 0.25)) {
-                scrollPosition.scrollTo(x: playheadX)
-            }
-        } else {
-            scrollPosition.scrollTo(x: playheadX)
-        }
-    }
-
-    // MARK: الخط الزمني
-
-    private func timeline(width: CGFloat, clipHeight: CGFloat) -> some View {
-        ZStack {
-            ScrollView(.horizontal, showsIndicators: false) {
-                timelineContent(width: width, clipHeight: clipHeight)
-            }
-            .scrollPosition($scrollPosition)
-            .scrollDisabled(draggingClipID != nil)
-            .onScrollPhaseChange { _, newPhase, _ in
-                let userDriven = newPhase == .tracking
-                    || newPhase == .interacting
-                    || newPhase == .decelerating
-                if userDriven {
-                    isTimelineScrubbing = true
-                } else if newPhase == .idle, isTimelineScrubbing {
-                    isTimelineScrubbing = false
-                    model.endScrub()
-                    syncScrollToPlayhead()
-                }
-            }
-            .onScrollGeometryChange(for: CGFloat.self) { geometry in
-                geometry.contentOffset.x
-            } action: { _, newOffset in
-                guard isTimelineScrubbing, draggingClipID == nil,
-                      !model.clips.isEmpty else { return }
-                model.scrub(to: time(atX: newOffset))
-            }
-            centerPlayhead(clipHeight: clipHeight)
-        }
-        // الخط الزمني يسير يساراً لليمين مثل CapCut حتى مع واجهة عربية.
-        .environment(\.layoutDirection, .leftToRight)
-        .frame(height: rulerHeight + clipHeight + 14)
-        .background(timelineBackground)
-        .overlay(alignment: .top) {
-            Rectangle().fill(hairline).frame(height: 0.5)
-        }
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(hairline).frame(height: 0.5)
-        }
-        .simultaneousGesture(timelineZoomGesture)
-        .accessibilityLabel("الخط الزمني، اسحبه للتنقل تحت المؤشر الأبيض")
-    }
-
-    /// مؤشر التشغيل الأبيض الثابت في منتصف الشاشة.
-    private func centerPlayhead(clipHeight: CGFloat) -> some View {
-        ZStack(alignment: .top) {
-            Rectangle()
-                .fill(Color.white)
-                .frame(width: 2, height: rulerHeight + clipHeight + 14)
-                .shadow(color: Color.black.opacity(0.6), radius: 2)
-            Circle()
-                .fill(Color.white)
-                .frame(width: 11, height: 11)
-                .overlay {
-                    Circle().stroke(Color.black.opacity(0.35), lineWidth: 1)
-                }
-                .offset(y: 2)
-        }
-        .frame(maxWidth: .infinity, alignment: .center)
-        .allowsHitTesting(false)
-    }
-
-    private var timelineZoomGesture: some Gesture {
-        MagnifyGesture()
-            .onChanged { value in
-                if zoomStartPPS == nil {
-                    zoomStartPPS = pixelsPerSecond
-                }
-                guard let start = zoomStartPPS, start.isFinite,
-                      value.magnification.isFinite else { return }
-                pixelsPerSecond = min(max(start * value.magnification, 6), 90)
-            }
-            .onEnded { _ in
-                zoomStartPPS = nil
-                DispatchQueue.main.async { syncScrollToPlayhead() }
-            }
-    }
-
-    private func timelineContent(width: CGFloat, clipHeight: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            ruler
-            clipsRow(clipHeight: clipHeight)
-        }
-        .padding(.leading, width / 2)
-        .padding(.trailing, width / 2)
-        .padding(.vertical, 6)
-    }
-
-    // MARK: مسطرة الزمن
-
-    /// خطوة علامات المسطرة بالثواني بحيث لا تتزاحم عند أي تكبير.
-    private var rulerStep: Int {
-        for step in [1, 2, 5, 10, 15, 30, 60, 120, 300]
-        where CGFloat(step) * pixelsPerSecond >= 30 {
-            return step
-        }
-        return 300
-    }
-
-    private var rulerLabelStep: Int {
-        for multiplier in [1, 2, 3, 5, 10, 20]
-        where CGFloat(rulerStep * multiplier) * pixelsPerSecond >= 64 {
-            return rulerStep * multiplier
-        }
-        return rulerStep * 20
-    }
-
-    private var rulerMarks: [Int] {
-        guard model.totalDuration.isFinite, model.totalDuration > 0 else { return [0] }
-        let total = Int(min(model.totalDuration, 86_400).rounded(.up))
-        guard total > 0 else { return [0] }
-        // مقطع طويل جداً لا يولّد آلاف العلامات في الواجهة.
-        var step = max(rulerStep, 1)
-        while total / step > 600 { step *= 2 }
-        return Array(stride(from: 0, through: total, by: step))
-    }
-
-    private var ruler: some View {
-        ZStack(alignment: .topLeading) {
-            Color.clear
-            ForEach(rulerMarks, id: \.self) { second in
-                rulerMark(second: second)
-            }
-        }
-        .frame(width: timelineContentWidth, height: rulerHeight,
-               alignment: .topLeading)
-    }
-
-    private func rulerMark(second: Int) -> some View {
-        let isLabel = second % rulerLabelStep == 0
-        return VStack(spacing: 1) {
-            if isLabel {
-                Text(Self.formatRulerTime(second))
-                    .font(.system(size: 9).monospacedDigit())
-                    .foregroundStyle(Color.white.opacity(0.55))
-                    .fixedSize()
-            } else {
-                Color.clear.frame(height: 11)
-            }
-            Rectangle()
-                .fill(Color.white.opacity(isLabel ? 0.55 : 0.3))
-                .frame(width: 1, height: isLabel ? 7 : 5)
-        }
-        .frame(width: 44, alignment: .center)
-        .offset(x: xPosition(forTime: Double(second)) - 22)
-    }
-
-    // MARK: صف المقاطع
-
-    private func clipsRow(clipHeight: CGFloat) -> some View {
-        ZStack(alignment: .topLeading) {
-            HStack(spacing: clipSpacing) {
-                if model.clips.isEmpty {
-                    emptyTimelineStrip(clipHeight: clipHeight)
-                } else {
-                    ForEach(model.clips) { clip in
-                        clipView(clip, height: clipHeight)
-                    }
-                }
-                addClipButton(clipHeight: clipHeight)
-                    .padding(.leading, 6)
-            }
-            if let dropTargetIndex, draggingClipID != nil {
-                Rectangle()
-                    .fill(capCutYellow)
-                    .frame(width: 3, height: clipHeight + 6)
-                    .offset(x: dropBoundaryX(index: dropTargetIndex) - 1.5, y: -3)
-                    .allowsHitTesting(false)
-            }
-        }
-        .frame(height: clipHeight)
-    }
-
-    private func emptyTimelineStrip(clipHeight: CGFloat) -> some View {
-        RoundedRectangle(cornerRadius: 6, style: .continuous)
-            .strokeBorder(Color.white.opacity(0.25),
-                          style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
-            .background(Color.white.opacity(0.04),
-                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .frame(width: 200, height: clipHeight)
-    }
-
-    /// زر + الواضح في نهاية الخط الزمني كما في CapCut.
-    private func addClipButton(clipHeight: CGFloat) -> some View {
-        Button {
-            showAddMenu = true
-        } label: {
-            VStack(spacing: 2) {
-                Image(systemName: "plus")
-                    .font(.system(size: 20, weight: .semibold))
-                Text("إضافة")
-                    .font(.system(size: 9, weight: .medium))
-            }
-            .foregroundStyle(Color.white)
-            .frame(width: addButtonWidth, height: clipHeight)
-            .background(Color.white.opacity(0.13),
-                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(Color.white.opacity(0.35), lineWidth: 1)
-            }
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("إضافة فيديو أو صورة")
-    }
-
-    /// موضع خط الإفلات عند ترتيب المقاطع بالسحب.
-    private func dropBoundaryX(index: Int) -> CGFloat {
-        let frames = clipFrames
-        if index <= 0 { return 0 }
-        if index >= frames.count { return timelineContentWidth }
-        return frames[index].x - clipSpacing / 2
-    }
-
-    // MARK: المقطع الواحد
-
-    private func clipView(_ clip: VideoEditorClip, height: CGFloat) -> some View {
-        let width = clipWidth(clip)
-        let selected = model.selectedID == clip.id
-        let isDragging = draggingClipID == clip.id
-        return ZStack(alignment: .bottomLeading) {
-            filmstrip(clip: clip, width: width, height: height)
-            clipDurationChip(clip: clip)
-                .padding(4)
-        }
-        .frame(width: width, height: height)
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .stroke(selected || isDragging ? Color.white : Color.black.opacity(0.4),
-                        lineWidth: selected || isDragging ? 3 : 1)
-        }
-        .overlay(alignment: .leading) {
-            if selected {
-                trimHandle(clip: clip, isStart: true, height: height)
-            }
-        }
-        .overlay(alignment: .trailing) {
-            if selected {
-                trimHandle(clip: clip, isStart: false, height: height)
-            }
-        }
-        .scaleEffect(isDragging ? 1.06 : 1)
-        .shadow(color: Color.black.opacity(isDragging ? 0.55 : 0),
-                radius: isDragging ? 8 : 0, y: isDragging ? 4 : 0)
-        .offset(x: isDragging ? dragTranslationX : 0)
-        .zIndex(isDragging ? 2 : 0)
-        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .onTapGesture { model.select(clip) }
-        .simultaneousGesture(reorderGesture(clip: clip))
-        .accessibilityLabel("مقطع \(clip.title)، مدته \(Self.formatTime(clip.duration))")
-        .accessibilityAddTraits(selected ? [.isSelected, .isButton] : [.isButton])
-    }
-
-    /// شريط مصغرات متصلة على طول المقطع مثل CapCut.
-    private func filmstrip(clip: VideoEditorClip, width: CGFloat,
-                           height: CGFloat) -> some View {
-        let baseTileWidth = max(height * 0.92, 1)
-        // مقطع طويل/مكبّر لا يولّد آلاف البلاطات؛ البلاطة تتسع بدلاً من ذلك.
-        let tileWidth = width.isFinite
-            ? max(baseTileWidth, width / 120) : baseTileWidth
-        let rawCount = width.isFinite ? (width / tileWidth).rounded(.up) : 1
-        let tileCount = min(max(1, Int(min(max(rawCount, 1), 120))), 120)
-        return HStack(spacing: 0) {
-            ForEach(0..<tileCount, id: \.self) { index in
-                filmstripTile(clip: clip,
-                              fraction: (Double(index) + 0.5) / Double(tileCount),
-                              width: tileWidth, height: height)
-            }
-        }
-        .frame(width: width, height: height, alignment: .leading)
-        .clipped()
-        .background(Color.white.opacity(0.08))
-    }
-
-    @ViewBuilder
-    private func filmstripTile(clip: VideoEditorClip, fraction: Double,
-                               width: CGFloat, height: CGFloat) -> some View {
-        if let image = tileImage(clip: clip, fraction: fraction) {
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFill()
-                .frame(width: width, height: height)
-                .clipped()
-        } else {
-            ZStack {
-                Color.white.opacity(0.10)
-                Image(systemName: clip.isImage ? "photo" : "film")
-                    .font(.system(size: 14))
-                    .foregroundStyle(Color.white.opacity(0.5))
-            }
-            .frame(width: width, height: height)
-        }
-    }
-
-    /// إطار المصغرة المناسب لموضع البلاطة داخل المجال المقصوص.
-    private func tileImage(clip: VideoEditorClip, fraction: Double) -> UIImage? {
-        if clip.isImage {
-            return clip.thumbnail
-        }
-        if !clip.thumbnails.isEmpty, clip.sourceDuration.isFinite,
-           clip.sourceDuration > 0, fraction.isFinite {
-            let sourceTime = clip.trimStart + min(max(fraction, 0), 1) * clip.duration
-            guard sourceTime.isFinite else { return clip.thumbnail }
-            let ratio = min(max(sourceTime / clip.sourceDuration, 0), 1)
-            let index = Int(ratio * Double(clip.thumbnails.count))
-            return clip.thumbnails[min(max(index, 0), clip.thumbnails.count - 1)]
-        }
-        return clip.thumbnail
-    }
-
-    private func clipDurationChip(clip: VideoEditorClip) -> some View {
-        HStack(spacing: 3) {
-            if clip.isImage {
-                Image(systemName: "photo")
-                    .font(.system(size: 8, weight: .semibold))
-            }
-            Text(Self.formatTime(clip.duration))
-                .font(.system(size: 9, weight: .semibold).monospacedDigit())
-        }
-        .foregroundStyle(Color.white)
-        .padding(.horizontal, 5)
-        .padding(.vertical, 2)
-        .background(Color.black.opacity(0.55), in: Capsule())
-        .environment(\.layoutDirection, .leftToRight)
-    }
-
-    /// مقبض قص أبيض على حافة المقطع المحدد؛ السحب يقص من تلك الجهة.
-    private func trimHandle(clip: VideoEditorClip, isStart: Bool,
-                            height: CGFloat) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .fill(Color.white)
-            Image(systemName: isStart ? "chevron.left" : "chevron.right")
-                .font(.system(size: 11, weight: .heavy))
-                .foregroundStyle(Color.black)
-        }
-        .frame(width: 18, height: height)
-        .contentShape(Rectangle())
-        .highPriorityGesture(
-            DragGesture(minimumDistance: 1)
-                .onChanged { value in
-                    if trimDragOrigin?.id != clip.id {
-                        trimDragOrigin = (clip.id, clip.trimStart, clip.trimEnd)
-                    }
-                    guard let origin = trimDragOrigin else { return }
-                    let pointsPerSecond = max(
-                        clipWidth(clip) / CGFloat(max(clip.duration, 0.1)), 1)
-                    guard value.translation.width.isFinite,
-                          pointsPerSecond.isFinite, pointsPerSecond > 0 else { return }
-                    let delta = Double(value.translation.width / pointsPerSecond)
-                    guard delta.isFinite else { return }
-                    if clip.isImage {
-                        // الصورة: المقبضان يغيّران المدة.
-                        model.updateTrim(id: clip.id, start: 0,
-                                         end: isStart ? origin.end - delta
-                                                      : origin.end + delta,
-                                         rebuild: false)
-                    } else if isStart {
-                        model.updateTrim(id: clip.id,
-                                         start: origin.start + delta,
-                                         end: origin.end, rebuild: false)
-                    } else {
-                        model.updateTrim(id: clip.id,
-                                         start: origin.start,
-                                         end: origin.end + delta, rebuild: false)
-                    }
-                }
-                .onEnded { _ in
-                    trimDragOrigin = nil
-                    if let updated = model.clips.first(where: { $0.id == clip.id }) {
-                        model.updateTrim(id: clip.id, start: updated.trimStart,
-                                         end: updated.trimEnd, rebuild: true)
-                        model.seek(to: model.startTime(ofClipID: clip.id)
-                                   + (isStart ? 0 : max(updated.duration - 0.1, 0)))
-                    }
-                }
-        )
-        .accessibilityLabel(isStart ? "مقبض قص بداية المقطع" : "مقبض قص نهاية المقطع")
-    }
-
-    /// ضغط مطوّل ثم سحب لترتيب المقطع على الخط الزمني.
-    private func reorderGesture(clip: VideoEditorClip) -> some Gesture {
-        LongPressGesture(minimumDuration: 0.35)
-            .sequenced(before: DragGesture(minimumDistance: 0))
-            .onChanged { value in
-                switch value {
-                case .first(true):
-                    beginReorder(clip: clip)
-                case .second(true, let drag):
-                    beginReorder(clip: clip)
-                    if let drag, drag.translation.width.isFinite {
-                        dragTranslationX = drag.translation.width
-                        dropTargetIndex = reorderTargetIndex(
-                            clip: clip, translationX: drag.translation.width)
-                    }
-                default:
-                    break
-                }
-            }
-            .onEnded { _ in
-                guard draggingClipID == clip.id else { return }
-                if let dropTargetIndex {
-                    withAnimation(.easeInOut(duration: 0.22)) {
-                        model.moveClip(id: clip.id, toIndex: dropTargetIndex)
-                    }
-                }
-                draggingClipID = nil
-                dragTranslationX = 0
-                dropTargetIndex = nil
-                DispatchQueue.main.async { syncScrollToPlayhead() }
-            }
-    }
-
-    private func beginReorder(clip: VideoEditorClip) {
-        guard draggingClipID != clip.id else { return }
-        draggingClipID = clip.id
-        dragTranslationX = 0
-        dropTargetIndex = model.clips.firstIndex(where: { $0.id == clip.id })
-        model.selectedID = clip.id
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-    }
-
-    /// الموضع النهائي للمقطع المسحوب حسب مركزِه أثناء السحب.
-    private func reorderTargetIndex(clip: VideoEditorClip,
-                                    translationX: CGFloat) -> Int {
-        let frames = clipFrames
-        guard let own = frames.first(where: { $0.id == clip.id }) else { return 0 }
-        let draggedCenter = own.x + own.width / 2 + translationX
-        var target = 0
-        for frame in frames where frame.id != clip.id {
-            if frame.x + frame.width / 2 < draggedCenter {
-                target += 1
-            }
-        }
-        return target
     }
 
     // MARK: مدة الصورة
@@ -2089,6 +1663,980 @@ struct VideoEditorView: View {
         let rest = clamped - Double(minutes * 60)
         return String(format: "%d:%04.1f", minutes, rest)
     }
+}
+
+// MARK: - الخط الزمني (VN): مؤشر ثابت والخط ينزلق تحته
+
+/// الخط الزمني السفلي مثل VN، بإيماءة مخصصة لا ScrollView:
+/// المؤشر الأبيض ثابت في منتصف الشاشة ويمتد عبر المسارات، والمحتوى
+/// (مقاطع بمصغرات + مسطرة ثوانٍ أسفلها) ينزلق تحته بإزاحة محسوبة من
+/// زمن العرض. السحب من أي مكان على الشريط يحرّك الخط ١:١ مع الإصبع
+/// ثم يكمل بقصور طبيعي (تباطؤ أسي مثل UIScrollView) ويلتصق بخفة
+/// بحدود المقاطع، والقرص يغيّر مقياس الزمن حول المؤشر، والنقر على
+/// مسطرة الثواني يقفز لتلك الثانية، وأثناء التشغيل يتحرك الخط تحت
+/// المؤشر بإطار-بإطار من زمن المشغّل نفسه. مسارات الموسيقى/الترجمة/
+/// الملصق صفوف «انقر للإضافة» ثابتة كما في VN (غير مفعّلة بعد).
+private struct VideoEditorTimeline: View {
+    @ObservedObject var model: VideoEditorModel
+    @Binding var pixelsPerSecond: CGFloat
+    let width: CGFloat
+    let clipHeight: CGFloat
+    let showTracks: Bool
+    let onAdd: () -> Void
+
+    /// زمن المؤشر المعروض بصرياً؛ إزاحة المحتوى مشتقة منه، فأي تغيير
+    /// في مقياس الزمن أو عرض المقاطع يُبقي المؤشر في المنتصف تماماً.
+    @State private var displayTime: Double = 0
+    /// تجاوز بصري مرن عند حدّي البداية/النهاية (rubber-band) بالنقاط.
+    @State private var overscroll: CGFloat = 0
+    /// إزاحة المحتوى (نقاط من بداية أول مقطع) عند بدء السحب الحالي.
+    @State private var dragStartShift: CGFloat?
+    @State private var dragSamples: [(date: Date, translation: CGFloat)] = []
+    @State private var inertiaTask: Task<Void, Never>?
+    @State private var inertiaGeneration = 0
+    @State private var isInertia = false
+    @State private var snappedBoundary: CGFloat?
+    @State private var trimDragOrigin: (id: UUID, start: Double, end: Double)?
+    @State private var trimActive = false
+    @State private var draggingClipID: UUID?
+    @State private var dragTranslationX: CGFloat = 0
+    @State private var dropTargetIndex: Int?
+    @State private var zoomStartPPS: CGFloat?
+    @State private var isZooming = false
+
+    private let timelineBackground = Color(red: 0.07, green: 0.07, blue: 0.075)
+    private let capCutYellow = Color(red: 1.0, green: 0.84, blue: 0.04)
+    private let hairline = Color.white.opacity(0.09)
+    private let clipSpacing: CGFloat = 2
+    private let addButtonWidth: CGFloat = 46
+    private let rulerHeight: CGFloat = 24
+    private let trackRowHeight: CGFloat = 24
+    /// مسافة الالتصاق بحدود المقاطع بالنقاط.
+    private let snapThreshold: CGFloat = 9
+
+    private var totalHeight: CGFloat {
+        let tracks = showTracks ? trackRowHeight * 3 + 8 + 5 : 0
+        return tracks + clipHeight + 2 + rulerHeight + 12
+    }
+
+    var body: some View {
+        ZStack {
+            VStack(spacing: 5) {
+                if showTracks {
+                    trackRows
+                }
+                movingContent
+            }
+            .padding(.vertical, 6)
+            centerPlayhead
+        }
+        .frame(height: totalHeight)
+        .background(timelineBackground)
+        .overlay(alignment: .top) {
+            Rectangle().fill(hairline).frame(height: 0.5)
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(hairline).frame(height: 0.5)
+        }
+        .clipped()
+        // الخط الزمني يسير يساراً لليمين مثل VN حتى مع واجهة عربية.
+        .environment(\.layoutDirection, .leftToRight)
+        .coordinateSpace(name: "videoTimelineViewport")
+        .contentShape(Rectangle())
+        .gesture(timelineDragGesture)
+        .simultaneousGesture(timelineZoomGesture)
+        .onAppear { displayTime = clampedTime(model.playhead) }
+        .onChange(of: model.seekEpoch) { _, _ in
+            // قفز صريح: ألغِ القصور/السحب وحرّك الخط للهدف بنعومة.
+            cancelInertia()
+            dragStartShift = nil
+            withAnimation(.easeOut(duration: 0.22)) {
+                displayTime = clampedTime(model.playhead)
+                overscroll = 0
+            }
+        }
+        .onChange(of: model.playhead) { _, newValue in
+            // تغيّر خارجي (حذف/تراجع بلا قفز صريح) والمستخدم لا يسحب.
+            guard !model.isScrubbing, !isInertia, !model.isPlaying,
+                  dragStartShift == nil else { return }
+            withAnimation(.easeOut(duration: 0.22)) {
+                displayTime = clampedTime(newValue)
+                overscroll = 0
+            }
+        }
+        .onChange(of: model.isPlaying) { _, playing in
+            if !playing, !model.isScrubbing, !isInertia {
+                displayTime = clampedTime(model.playhead)
+                overscroll = 0
+            }
+        }
+        .onChange(of: model.totalDuration) { _, total in
+            if displayTime > total {
+                displayTime = max(total, 0)
+            }
+        }
+        .task(id: model.isPlaying) {
+            // أثناء التشغيل: الخط يتحرك تحت المؤشر الثابت بإطار-بإطار
+            // من زمن المشغّل الفعلي، لا بخطوات مراقب الوقت (٢٠/ث).
+            guard model.isPlaying else { return }
+            while !Task.isCancelled {
+                let seconds = model.player.currentTime().seconds
+                if seconds.isFinite {
+                    displayTime = clampedTime(seconds)
+                    if overscroll != 0 { overscroll = 0 }
+                }
+                try? await Task.sleep(nanoseconds: 16_000_000)
+            }
+        }
+        .onDisappear {
+            cancelInertia()
+            if model.isScrubbing { model.endScrub() }
+        }
+        .accessibilityLabel("الخط الزمني، اسحبه للتنقل تحت المؤشر الأبيض")
+        .accessibilityAdjustableAction { direction in
+            model.skip(by: direction == .increment ? 1 : -1)
+        }
+    }
+
+    private func clampedTime(_ seconds: Double) -> Double {
+        guard seconds.isFinite else { return 0 }
+        return min(max(seconds, 0), max(model.totalDuration, 0))
+    }
+
+    // MARK: المحتوى المتحرك والمؤشر الثابت
+
+    /// إزاحة المحتوى الحالية بالنقاط: موضع زمن العرض + التجاوز المرن.
+    private var currentShift: CGFloat {
+        xPosition(forTime: displayTime) + overscroll
+    }
+
+    private var movingContent: some View {
+        ZStack(alignment: .topLeading) {
+            VStack(alignment: .leading, spacing: 2) {
+                clipsRow
+                ruler
+            }
+            .offset(x: width / 2 - currentShift)
+        }
+        .frame(width: width, height: clipHeight + 2 + rulerHeight,
+               alignment: .topLeading)
+    }
+
+    /// مؤشر التشغيل الأبيض الثابت في المنتصف، يمتد عبر المسارات كلها.
+    private var centerPlayhead: some View {
+        ZStack(alignment: .top) {
+            Rectangle()
+                .fill(Color.white)
+                .frame(width: 2, height: totalHeight)
+                .shadow(color: Color.black.opacity(0.6), radius: 2)
+            Circle()
+                .fill(Color.white)
+                .frame(width: 11, height: 11)
+                .overlay {
+                    Circle().stroke(Color.black.opacity(0.35), lineWidth: 1)
+                }
+                .offset(y: 2)
+        }
+        .frame(maxWidth: .infinity, alignment: .center)
+        .allowsHitTesting(false)
+    }
+
+    // MARK: مسارات VN (موسيقى/ترجمة/ملصق)
+
+    private var trackRows: some View {
+        VStack(spacing: 4) {
+            trackRow(title: "موسيقى", systemImage: "music.note",
+                     message: "مسار الموسيقى غير مفعّل بعد؛ أضف مقاطع الفيديو والصورة من زر +.")
+            trackRow(title: "ترجمة", systemImage: "captions.bubble",
+                     message: "مسار الترجمة غير مفعّل بعد.")
+            trackRow(title: "ملصق", systemImage: "face.smiling",
+                     message: "مسار الملصقات غير مفعّل بعد.")
+        }
+        .padding(.horizontal, 10)
+    }
+
+    private func trackRow(title: String, systemImage: String,
+                          message: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "plus")
+                .font(.system(size: 10, weight: .bold))
+            Image(systemName: systemImage)
+                .font(.system(size: 11, weight: .medium))
+            Text("\(title) · انقر للإضافة")
+                .font(.system(size: 11, weight: .medium))
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(Color.white.opacity(0.65))
+        .padding(.horizontal, 10)
+        .frame(height: trackRowHeight)
+        .background(Color.white.opacity(0.05),
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.14),
+                              style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            stopMotionForTap()
+            model.errorMessage = nil
+            model.statusMessage = message
+        }
+        .accessibilityLabel("مسار \(title)، انقر للإضافة")
+        .accessibilityAddTraits(.isButton)
+    }
+
+    /// نقرة على عنصر ثابت أثناء قصور الخط توقف الحركة أولاً.
+    private func stopMotionForTap() {
+        cancelInertia()
+        if model.isScrubbing { model.endScrub() }
+    }
+
+    // MARK: هندسة الخط الزمني
+
+    /// عرض كل مقطع بالنقاط حسب مدته ومقياس الخط الزمني.
+    private func clipWidth(_ clip: VideoEditorClip) -> CGFloat {
+        let pps = pixelsPerSecond.isFinite ? min(max(pixelsPerSecond, 1), 240) : 30
+        let width = CGFloat(clip.duration) * pps
+        return width.isFinite ? max(width, 44) : 44
+    }
+
+    private var timelineContentWidth: CGFloat {
+        guard !model.clips.isEmpty else { return 200 }
+        return model.clips.reduce(0) { $0 + clipWidth($1) }
+            + CGFloat(model.clips.count - 1) * clipSpacing
+    }
+
+    /// مواضع المقاطع داخل محتوى الخط (0 = بداية أول مقطع).
+    private var clipFrames: [(id: UUID, x: CGFloat, width: CGFloat)] {
+        var frames: [(id: UUID, x: CGFloat, width: CGFloat)] = []
+        var x: CGFloat = 0
+        for clip in model.clips {
+            let width = clipWidth(clip)
+            frames.append((id: clip.id, x: x, width: width))
+            x += width + clipSpacing
+        }
+        return frames
+    }
+
+    /// حدود المقاطع بالنقاط (بداية كل مقطع ونهاية الخط) للالتصاق.
+    private var boundaryShifts: [CGFloat] {
+        clipFrames.map { $0.x } + [timelineContentWidth]
+    }
+
+    private func nearestBoundary(to shift: CGFloat) -> CGFloat? {
+        boundaryShifts.min { abs($0 - shift) < abs($1 - shift) }
+    }
+
+    /// موضع زمن ما بالنقاط من بداية أول مقطع.
+    private func xPosition(forTime seconds: Double) -> CGFloat {
+        guard seconds.isFinite else { return 0 }
+        var x: CGFloat = 0
+        var cursor: Double = 0
+        for clip in model.clips {
+            let width = clipWidth(clip)
+            if seconds <= cursor + clip.duration {
+                let fraction = clip.duration > 0
+                    ? (seconds - cursor) / clip.duration : 0
+                return x + width * CGFloat(min(max(fraction, 0), 1))
+            }
+            x += width + clipSpacing
+            cursor += clip.duration
+        }
+        return model.clips.isEmpty ? 0 : timelineContentWidth
+    }
+
+    /// تحويل إزاحة أفقية بالنقاط إلى زمن على الخط الزمني.
+    private func time(atX x: CGFloat) -> Double {
+        guard x.isFinite else { return 0 }
+        var cursorX: CGFloat = 0
+        var cursor: Double = 0
+        for clip in model.clips {
+            let width = clipWidth(clip)
+            if x <= cursorX + width {
+                let fraction = width > 0 ? Double((x - cursorX) / width) : 0
+                return cursor + min(max(fraction, 0), 1) * clip.duration
+            }
+            cursorX += width + clipSpacing
+            cursor += clip.duration
+        }
+        return model.totalDuration
+    }
+
+    // MARK: السحب والقصور والالتصاق
+
+    /// سحب من أي مكان على الشريط: الخط يتبع الإصبع ١:١ بالنقاط.
+    /// مقابض القص ونقر المقطع/المسطرة إيماءات أبناء تتقدم على هذه،
+    /// والترتيب بالضغط المطوّل والقرص يُحرسان بالأعلام أدناه.
+    private var timelineDragGesture: some Gesture {
+        DragGesture(minimumDistance: 4,
+                    coordinateSpace: .named("videoTimelineViewport"))
+            .onChanged { value in
+                guard draggingClipID == nil, !trimActive, !isZooming,
+                      !model.clips.isEmpty else { return }
+                if dragStartShift == nil { beginDrag() }
+                updateDrag(translation: value.translation.width)
+            }
+            .onEnded { value in
+                guard dragStartShift != nil else { return }
+                endDrag(translation: value.translation.width)
+            }
+    }
+
+    private func beginDrag() {
+        cancelInertia()
+        dragStartShift = currentShift
+        dragSamples = []
+        snappedBoundary = nil
+        model.beginScrub()
+    }
+
+    private func updateDrag(translation: CGFloat) {
+        guard let start = dragStartShift, translation.isFinite else { return }
+        dragSamples.append((date: Date(), translation: translation))
+        if dragSamples.count > 24 {
+            dragSamples.removeFirst(dragSamples.count - 24)
+        }
+        applyShift(start - translation, snap: true)
+        model.scrub(to: displayTime)
+    }
+
+    private func endDrag(translation: CGFloat) {
+        guard let start = dragStartShift else { return }
+        dragStartShift = nil
+        let rawShift = start - translation
+        let shiftVelocity = -fingerVelocity()
+        dragSamples = []
+        snappedBoundary = nil
+        if abs(shiftVelocity) > 60, !model.clips.isEmpty {
+            startInertia(fromRawShift: rawShift, velocity: shiftVelocity)
+        } else {
+            settle()
+        }
+    }
+
+    /// سرعة الإصبع الأفقية (نقاط/ثانية) من عينات آخر ~٠٫١٢ ثانية.
+    private func fingerVelocity() -> CGFloat {
+        guard let last = dragSamples.last else { return 0 }
+        let cutoff = last.date.addingTimeInterval(-0.12)
+        guard let first = dragSamples.first(where: { $0.date >= cutoff }),
+              last.date.timeIntervalSince(first.date) > 0.02 else { return 0 }
+        let velocity = (last.translation - first.translation)
+            / CGFloat(last.date.timeIntervalSince(first.date))
+        return velocity.isFinite ? min(max(velocity, -4000), 4000) : 0
+    }
+
+    /// تطبيق إزاحة خام (غير مقيدة) على العرض: التصاق خفيف بحدود
+    /// المقاطع داخل المجال، وتجاوز مرن خارجه.
+    private func applyShift(_ rawShift: CGFloat, snap: Bool) {
+        guard rawShift.isFinite else { return }
+        var shift = rawShift
+        let contentWidth = timelineContentWidth
+        if snap, shift >= 0, shift <= contentWidth,
+           let boundary = nearestBoundary(to: shift),
+           abs(boundary - shift) <= snapThreshold {
+            if snappedBoundary != boundary {
+                snappedBoundary = boundary
+                UISelectionFeedbackGenerator().selectionChanged()
+            }
+            // مغناطيس خفيف: الخط يقاوم قرب الحد ولا يلتصق بجمود.
+            shift = boundary + (shift - boundary) * 0.25
+        } else if snap {
+            snappedBoundary = nil
+        }
+        if shift < 0 {
+            displayTime = 0
+            overscroll = shift * 0.35
+        } else if shift > contentWidth {
+            displayTime = model.totalDuration
+            overscroll = (shift - contentWidth) * 0.35
+        } else {
+            displayTime = time(atX: shift)
+            overscroll = 0
+        }
+    }
+
+    /// قصور طبيعي بعد إفلات سريع: تباطؤ أسي بمعدل UIScrollView
+    /// العادي (0.998/مللي ثانية)، والمعاينة تتبع أثناء الانزلاق.
+    private func startInertia(fromRawShift rawShift: CGFloat,
+                              velocity: CGFloat) {
+        cancelInertia()
+        inertiaGeneration += 1
+        let generation = inertiaGeneration
+        isInertia = true
+        inertiaTask = Task {
+            var raw = rawShift
+            var velocity = velocity
+            var lastTick = Date()
+            while !Task.isCancelled, generation == inertiaGeneration {
+                try? await Task.sleep(nanoseconds: 16_000_000)
+                guard !Task.isCancelled, generation == inertiaGeneration
+                else { return }
+                let now = Date()
+                let dt = min(max(now.timeIntervalSince(lastTick), 0.001), 0.05)
+                lastTick = now
+                raw += velocity * CGFloat(dt)
+                velocity *= CGFloat(pow(0.998, dt * 1000))
+                let contentWidth = timelineContentWidth
+                if raw < 0 || raw > contentWidth {
+                    // خارج الحد: تباطؤ أقوى حتى يقف التجاوز المرن.
+                    velocity *= CGFloat(pow(0.90, dt * 60))
+                }
+                applyShift(raw, snap: false)
+                model.scrub(to: displayTime)
+                if abs(velocity) < 14 {
+                    break
+                }
+            }
+            guard !Task.isCancelled, generation == inertiaGeneration else {
+                return
+            }
+            isInertia = false
+            inertiaTask = nil
+            settle()
+        }
+    }
+
+    private func cancelInertia() {
+        inertiaGeneration += 1
+        inertiaTask?.cancel()
+        inertiaTask = nil
+        isInertia = false
+    }
+
+    /// استقرار الخط: ارتداد من التجاوز المرن أو التصاق تام بأقرب حد
+    /// مقطع، ثم بحث دقيق واستئناف التشغيل إن كان يعمل (endScrub).
+    private func settle() {
+        if overscroll != 0 {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                overscroll = 0
+            }
+            model.scrub(to: displayTime)
+            model.endScrub()
+            return
+        }
+        let shift = xPosition(forTime: displayTime)
+        if let boundary = nearestBoundary(to: shift),
+           abs(boundary - shift) <= snapThreshold + 3 {
+            let target = time(atX: boundary)
+            if abs(target - displayTime) > 0.001 {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    displayTime = target
+                }
+                model.scrub(to: target)
+            }
+        }
+        model.endScrub()
+    }
+
+    // MARK: القرص للتكبير حول المؤشر
+
+    private var timelineZoomGesture: some Gesture {
+        MagnifyGesture()
+            .onChanged { value in
+                guard !trimActive, draggingClipID == nil else { return }
+                if zoomStartPPS == nil {
+                    zoomStartPPS = pixelsPerSecond
+                    isZooming = true
+                    cancelInertia()
+                    if dragStartShift != nil {
+                        dragStartShift = nil
+                        dragSamples = []
+                        model.endScrub()
+                    }
+                }
+                guard let start = zoomStartPPS, start.isFinite,
+                      value.magnification.isFinite else { return }
+                // زمن العرض ثابت والإزاحة مشتقة منه، فالتكبير يحدث
+                // حول المؤشر الثابت في المنتصف تلقائياً.
+                pixelsPerSecond = min(max(start * value.magnification, 5), 120)
+            }
+            .onEnded { _ in
+                zoomStartPPS = nil
+                isZooming = false
+            }
+    }
+
+    // MARK: مسطرة الثواني أسفل الخط (نقرها يقفز لتلك الثانية)
+
+    private var rulerStep: Int {
+        for step in [1, 2, 5, 10, 15, 30, 60, 120, 300]
+        where CGFloat(step) * pixelsPerSecond >= 30 {
+            return step
+        }
+        return 300
+    }
+
+    private var rulerLabelStep: Int {
+        for multiplier in [1, 2, 3, 5, 10, 20]
+        where CGFloat(rulerStep * multiplier) * pixelsPerSecond >= 64 {
+            return rulerStep * multiplier
+        }
+        return rulerStep * 20
+    }
+
+    private var rulerMarks: [Int] {
+        guard model.totalDuration.isFinite, model.totalDuration > 0 else { return [0] }
+        let total = Int(min(model.totalDuration, 86_400).rounded(.up))
+        guard total > 0 else { return [0] }
+        // مقطع طويل جداً لا يولّد آلاف العلامات في الواجهة.
+        var step = max(rulerStep, 1)
+        while total / step > 600 { step *= 2 }
+        return Array(stride(from: 0, through: total, by: step))
+    }
+
+    private var ruler: some View {
+        let marks = rulerMarks
+        return VideoEditorRuler(
+            seconds: marks,
+            positions: marks.map { xPosition(forTime: Double($0)) },
+            labelStep: rulerLabelStep,
+            width: timelineContentWidth,
+            height: rulerHeight)
+            .contentShape(Rectangle())
+            .gesture(rulerGesture)
+            .accessibilityLabel("مسطرة الثواني، انقرها للقفز لتلك الثانية")
+    }
+
+    /// نقرة على المسطرة تقفز للثانية تحت الإصبع، وسحبها يحرّك الخط
+    /// مثل السحب من أي مكان آخر على الشريط.
+    private var rulerGesture: some Gesture {
+        DragGesture(minimumDistance: 0,
+                    coordinateSpace: .named("videoTimelineViewport"))
+            .onChanged { value in
+                guard abs(value.translation.width) > 6,
+                      draggingClipID == nil, !trimActive, !isZooming,
+                      !model.clips.isEmpty else { return }
+                if dragStartShift == nil { beginDrag() }
+                updateDrag(translation: value.translation.width)
+            }
+            .onEnded { value in
+                if dragStartShift != nil {
+                    endDrag(translation: value.translation.width)
+                } else if abs(value.translation.width) <= 6,
+                          abs(value.translation.height) <= 10,
+                          !isZooming, !trimActive, draggingClipID == nil,
+                          !model.clips.isEmpty {
+                    let tappedShift = xPosition(forTime: displayTime)
+                        + (value.startLocation.x - width / 2)
+                    let clamped = min(max(tappedShift, 0), timelineContentWidth)
+                    model.seek(to: time(atX: clamped))
+                }
+            }
+    }
+
+    // MARK: صف المقاطع
+
+    private var clipsRow: some View {
+        ZStack(alignment: .topLeading) {
+            HStack(spacing: clipSpacing) {
+                if model.clips.isEmpty {
+                    emptyTimelineStrip
+                } else {
+                    ForEach(model.clips) { clip in
+                        clipView(clip)
+                    }
+                }
+                addClipButton
+                    .padding(.leading, 6)
+            }
+            if let dropTargetIndex, draggingClipID != nil {
+                Rectangle()
+                    .fill(capCutYellow)
+                    .frame(width: 3, height: clipHeight + 6)
+                    .offset(x: dropBoundaryX(index: dropTargetIndex) - 1.5, y: -3)
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(height: clipHeight)
+    }
+
+    private var emptyTimelineStrip: some View {
+        RoundedRectangle(cornerRadius: 6, style: .continuous)
+            .strokeBorder(Color.white.opacity(0.25),
+                          style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+            .background(Color.white.opacity(0.04),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .frame(width: 200, height: clipHeight)
+    }
+
+    /// زر + الواضح في نهاية الخط الزمني كما في VN. نقرة لا Button
+    /// حتى يبدأ سحب الخط أيضاً من فوقه.
+    private var addClipButton: some View {
+        VStack(spacing: 2) {
+            Image(systemName: "plus")
+                .font(.system(size: 20, weight: .semibold))
+            Text("إضافة")
+                .font(.system(size: 9, weight: .medium))
+        }
+        .foregroundStyle(Color.white)
+        .frame(width: addButtonWidth, height: clipHeight)
+        .background(Color.white.opacity(0.13),
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(Color.white.opacity(0.35), lineWidth: 1)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            stopMotionForTap()
+            onAdd()
+        }
+        .accessibilityLabel("إضافة فيديو أو صورة")
+        .accessibilityAddTraits(.isButton)
+    }
+
+    /// موضع خط الإفلات عند ترتيب المقاطع بالسحب.
+    private func dropBoundaryX(index: Int) -> CGFloat {
+        let frames = clipFrames
+        if index <= 0 { return 0 }
+        if index >= frames.count { return timelineContentWidth }
+        return frames[index].x - clipSpacing / 2
+    }
+
+    // MARK: المقطع الواحد
+
+    private func clipView(_ clip: VideoEditorClip) -> some View {
+        let width = clipWidth(clip)
+        let selected = model.selectedID == clip.id
+        let isDragging = draggingClipID == clip.id
+        return VideoEditorClipStrip(clip: clip, width: width,
+                                    height: clipHeight,
+                                    selected: selected,
+                                    isDragging: isDragging)
+            .overlay(alignment: .leading) {
+                if selected {
+                    trimHandle(clip: clip, isStart: true)
+                }
+            }
+            .overlay(alignment: .trailing) {
+                if selected {
+                    trimHandle(clip: clip, isStart: false)
+                }
+            }
+            .scaleEffect(isDragging ? 1.06 : 1)
+            .shadow(color: Color.black.opacity(isDragging ? 0.55 : 0),
+                    radius: isDragging ? 8 : 0, y: isDragging ? 4 : 0)
+            .offset(x: isDragging ? dragTranslationX : 0)
+            .zIndex(isDragging ? 2 : 0)
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .onTapGesture {
+                stopMotionForTap()
+                model.select(clip)
+            }
+            .simultaneousGesture(reorderGesture(clip: clip))
+            .accessibilityLabel("مقطع \(clip.title)، مدته \(Self.formatTime(clip.duration))")
+            .accessibilityAddTraits(selected ? [.isSelected, .isButton] : [.isButton])
+    }
+
+    /// مقبض قص أبيض على حافة المقطع المحدد؛ السحب يقص من تلك الجهة.
+    /// منطقة لمس أوسع من الشكل المرئي، وإيماءته تتقدم على سحب الخط.
+    private func trimHandle(clip: VideoEditorClip, isStart: Bool) -> some View {
+        ZStack(alignment: isStart ? .leading : .trailing) {
+            Color.clear
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(Color.white)
+                .frame(width: 18, height: clipHeight)
+                .overlay {
+                    Image(systemName: isStart ? "chevron.left" : "chevron.right")
+                        .font(.system(size: 11, weight: .heavy))
+                        .foregroundStyle(Color.black)
+                }
+        }
+        .frame(width: 28, height: clipHeight)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 1)
+                .onChanged { value in
+                    guard !isZooming, draggingClipID == nil else { return }
+                    if trimDragOrigin?.id != clip.id {
+                        trimDragOrigin = (clip.id, clip.trimStart, clip.trimEnd)
+                        trimActive = true
+                        cancelInertia()
+                        dragStartShift = nil
+                        dragSamples = []
+                        if model.isScrubbing { model.endScrub() }
+                        model.beginTrimEdit()
+                    }
+                    guard let origin = trimDragOrigin else { return }
+                    let pointsPerSecond = max(
+                        clipWidth(clip) / CGFloat(max(clip.duration, 0.1)), 1)
+                    guard value.translation.width.isFinite,
+                          pointsPerSecond.isFinite, pointsPerSecond > 0 else { return }
+                    let delta = Double(value.translation.width / pointsPerSecond)
+                    guard delta.isFinite else { return }
+                    if clip.isImage {
+                        // الصورة: المقبضان يغيّران المدة.
+                        model.updateTrim(id: clip.id, start: 0,
+                                         end: isStart ? origin.end - delta
+                                                      : origin.end + delta,
+                                         rebuild: false)
+                    } else if isStart {
+                        model.updateTrim(id: clip.id,
+                                         start: origin.start + delta,
+                                         end: origin.end, rebuild: false)
+                    } else {
+                        model.updateTrim(id: clip.id,
+                                         start: origin.start,
+                                         end: origin.end + delta, rebuild: false)
+                    }
+                }
+                .onEnded { _ in
+                    trimDragOrigin = nil
+                    trimActive = false
+                    if let updated = model.clips.first(where: { $0.id == clip.id }) {
+                        model.updateTrim(id: clip.id, start: updated.trimStart,
+                                         end: updated.trimEnd, rebuild: true)
+                        model.seek(to: model.startTime(ofClipID: clip.id)
+                                   + (isStart ? 0 : max(updated.duration - 0.1, 0)))
+                    }
+                }
+        )
+        .accessibilityLabel(isStart ? "مقبض قص بداية المقطع" : "مقبض قص نهاية المقطع")
+    }
+
+    /// ضغط مطوّل ثم سحب لترتيب المقطع على الخط الزمني.
+    private func reorderGesture(clip: VideoEditorClip) -> some Gesture {
+        LongPressGesture(minimumDuration: 0.35)
+            .sequenced(before: DragGesture(minimumDistance: 0))
+            .onChanged { value in
+                switch value {
+                case .first(true):
+                    beginReorder(clip: clip)
+                case .second(true, let drag):
+                    beginReorder(clip: clip)
+                    if let drag, drag.translation.width.isFinite {
+                        dragTranslationX = drag.translation.width
+                        dropTargetIndex = reorderTargetIndex(
+                            clip: clip, translationX: drag.translation.width)
+                    }
+                default:
+                    break
+                }
+            }
+            .onEnded { _ in
+                guard draggingClipID == clip.id else { return }
+                if let dropTargetIndex {
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        model.moveClip(id: clip.id, toIndex: dropTargetIndex)
+                    }
+                }
+                draggingClipID = nil
+                dragTranslationX = 0
+                dropTargetIndex = nil
+            }
+    }
+
+    private func beginReorder(clip: VideoEditorClip) {
+        guard draggingClipID != clip.id, !trimActive, !isZooming else { return }
+        cancelInertia()
+        if model.isScrubbing { model.endScrub() }
+        draggingClipID = clip.id
+        dragTranslationX = 0
+        dropTargetIndex = model.clips.firstIndex(where: { $0.id == clip.id })
+        model.selectedID = clip.id
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    /// الموضع النهائي للمقطع المسحوب حسب مركزِه أثناء السحب.
+    private func reorderTargetIndex(clip: VideoEditorClip,
+                                    translationX: CGFloat) -> Int {
+        let frames = clipFrames
+        guard let own = frames.first(where: { $0.id == clip.id }) else { return 0 }
+        let draggedCenter = own.x + own.width / 2 + translationX
+        var target = 0
+        for frame in frames where frame.id != clip.id {
+            if frame.x + frame.width / 2 < draggedCenter {
+                target += 1
+            }
+        }
+        return target
+    }
+
+    private static func formatTime(_ seconds: Double) -> String {
+        let clamped = seconds.isFinite ? min(max(seconds, 0), 604_800) : 0
+        let minutes = Int(clamped) / 60
+        let rest = clamped - Double(minutes * 60)
+        return String(format: "%d:%04.1f", minutes, rest)
+    }
+}
+
+/// شريط مصغرات مقطع واحد وشارة مدته. Equatable حتى لا يعاد بناؤه مع
+/// كل إطار حركة للخط (سحب/قصور/تشغيل) ما لم يتغير المقطع نفسه.
+private struct VideoEditorClipStrip: View, Equatable {
+    let clipID: UUID
+    let title: String
+    let isImage: Bool
+    let duration: Double
+    let trimStart: Double
+    let sourceDuration: Double
+    let thumbnail: UIImage?
+    let thumbnails: [UIImage]
+    let width: CGFloat
+    let height: CGFloat
+    let selected: Bool
+    let isDragging: Bool
+
+    init(clip: VideoEditorClip, width: CGFloat, height: CGFloat,
+         selected: Bool, isDragging: Bool) {
+        clipID = clip.id
+        title = clip.title
+        isImage = clip.isImage
+        duration = clip.duration
+        trimStart = clip.trimStart
+        sourceDuration = clip.sourceDuration
+        thumbnail = clip.thumbnail
+        thumbnails = clip.thumbnails
+        self.width = width
+        self.height = height
+        self.selected = selected
+        self.isDragging = isDragging
+    }
+
+    static func == (lhs: VideoEditorClipStrip,
+                    rhs: VideoEditorClipStrip) -> Bool {
+        lhs.clipID == rhs.clipID && lhs.title == rhs.title
+            && lhs.isImage == rhs.isImage && lhs.duration == rhs.duration
+            && lhs.trimStart == rhs.trimStart
+            && lhs.sourceDuration == rhs.sourceDuration
+            && lhs.thumbnail === rhs.thumbnail
+            && lhs.thumbnails.count == rhs.thumbnails.count
+            && zip(lhs.thumbnails, rhs.thumbnails).allSatisfy { $0 === $1 }
+            && lhs.width == rhs.width && lhs.height == rhs.height
+            && lhs.selected == rhs.selected && lhs.isDragging == rhs.isDragging
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottomLeading) {
+            filmstrip
+            durationChip
+                .padding(4)
+        }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(selected || isDragging ? Color.white : Color.black.opacity(0.4),
+                        lineWidth: selected || isDragging ? 3 : 1)
+        }
+    }
+
+    /// شريط مصغرات متصلة على طول المقطع مثل VN.
+    private var filmstrip: some View {
+        let baseTileWidth = max(height * 0.92, 1)
+        // مقطع طويل/مكبّر لا يولّد آلاف البلاطات؛ البلاطة تتسع بدلاً من ذلك.
+        let tileWidth = width.isFinite
+            ? max(baseTileWidth, width / 120) : baseTileWidth
+        let rawCount = width.isFinite ? (width / tileWidth).rounded(.up) : 1
+        let tileCount = min(max(1, Int(min(max(rawCount, 1), 120))), 120)
+        return HStack(spacing: 0) {
+            ForEach(0..<tileCount, id: \.self) { index in
+                tile(fraction: (Double(index) + 0.5) / Double(tileCount),
+                     tileWidth: tileWidth)
+            }
+        }
+        .frame(width: width, height: height, alignment: .leading)
+        .clipped()
+        .background(Color.white.opacity(0.08))
+    }
+
+    @ViewBuilder
+    private func tile(fraction: Double, tileWidth: CGFloat) -> some View {
+        if let image = tileImage(fraction: fraction) {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: tileWidth, height: height)
+                .clipped()
+        } else {
+            ZStack {
+                Color.white.opacity(0.10)
+                Image(systemName: isImage ? "photo" : "film")
+                    .font(.system(size: 14))
+                    .foregroundStyle(Color.white.opacity(0.5))
+            }
+            .frame(width: tileWidth, height: height)
+        }
+    }
+
+    /// إطار المصغرة المناسب لموضع البلاطة داخل المجال المقصوص.
+    private func tileImage(fraction: Double) -> UIImage? {
+        if isImage {
+            return thumbnail
+        }
+        if !thumbnails.isEmpty, sourceDuration.isFinite,
+           sourceDuration > 0, fraction.isFinite {
+            let sourceTime = trimStart + min(max(fraction, 0), 1) * duration
+            guard sourceTime.isFinite else { return thumbnail }
+            let ratio = min(max(sourceTime / sourceDuration, 0), 1)
+            let index = Int(ratio * Double(thumbnails.count))
+            return thumbnails[min(max(index, 0), thumbnails.count - 1)]
+        }
+        return thumbnail
+    }
+
+    private var durationChip: some View {
+        HStack(spacing: 3) {
+            if isImage {
+                Image(systemName: "photo")
+                    .font(.system(size: 8, weight: .semibold))
+            }
+            Text(Self.formatTime(duration))
+                .font(.system(size: 9, weight: .semibold).monospacedDigit())
+        }
+        .foregroundStyle(Color.white)
+        .padding(.horizontal, 5)
+        .padding(.vertical, 2)
+        .background(Color.black.opacity(0.55), in: Capsule())
+        .environment(\.layoutDirection, .leftToRight)
+    }
+
+    private static func formatTime(_ seconds: Double) -> String {
+        let clamped = seconds.isFinite ? min(max(seconds, 0), 604_800) : 0
+        let minutes = Int(clamped) / 60
+        let rest = clamped - Double(minutes * 60)
+        return String(format: "%d:%04.1f", minutes, rest)
+    }
+}
+
+/// مسطرة ثوانٍ أسفل الخط الزمني. Equatable حتى لا يعاد رسم علاماتها
+/// مع كل إطار حركة للخط.
+private struct VideoEditorRuler: View, Equatable {
+    let seconds: [Int]
+    let positions: [CGFloat]
+    let labelStep: Int
+    let width: CGFloat
+    let height: CGFloat
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Color.clear
+            ForEach(Array(seconds.enumerated()), id: \.offset) { index, second in
+                mark(second: second,
+                     x: positions.indices.contains(index) ? positions[index] : 0)
+            }
+        }
+        .frame(width: width, height: height, alignment: .topLeading)
+    }
+
+    private func mark(second: Int, x: CGFloat) -> some View {
+        let isLabel = labelStep > 0 && second % labelStep == 0
+        return VStack(spacing: 1) {
+            Rectangle()
+                .fill(Color.white.opacity(isLabel ? 0.55 : 0.3))
+                .frame(width: 1, height: isLabel ? 7 : 5)
+            if isLabel {
+                Text(Self.formatRulerTime(second))
+                    .font(.system(size: 9).monospacedDigit())
+                    .foregroundStyle(Color.white.opacity(0.55))
+                    .fixedSize()
+            } else {
+                Color.clear.frame(height: 11)
+            }
+        }
+        .frame(width: 44, alignment: .center)
+        .offset(x: x - 22)
+    }
 
     private static func formatRulerTime(_ seconds: Int) -> String {
         String(format: "%d:%02d", seconds / 60, seconds % 60)
@@ -2141,25 +2689,6 @@ private struct VideoEditorTransportButton: View {
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
-        .accessibilityLabel(label)
-    }
-}
-
-/// زر أيقوني أسود داخل الشريط الأصفر السريع.
-private struct VideoEditorQuickButton: View {
-    let systemImage: String
-    let label: String
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(Color.black)
-                .frame(width: 40, height: 32)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
         .accessibilityLabel(label)
     }
 }

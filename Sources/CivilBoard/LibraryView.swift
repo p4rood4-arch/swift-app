@@ -437,9 +437,16 @@ struct LibraryView: View {
     }
     
     private func thumbnailImage(for item: LibraryItem) -> UIImage? {
+        // مصغّرة مخزّنة بمفتاح محتوى الصفحة الأولى: كانت تُرسم
+        // ١٢٠٠×١٦٠٠ وتفك الخلفية والحبر عند كل بناء خلية في body.
         if item.kind == .document, let docID = item.documentID, let doc = session.document(docID), let firstPage = doc.pages.first {
-            let thumbFormat = UIGraphicsImageRendererFormat(); thumbFormat.scale = 4; thumbFormat.opaque = true; let renderer = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 400), format: thumbFormat)
-            return renderer.image { ctx in
+            let key = "lib-thumb-\(item.id.uuidString)-\(firstPage.drawingData.cheapKey)"
+                + "-\(firstPage.background.imageData?.cheapKey ?? "plain")"
+                + "-\(Int(firstPage.pageSize.width))x\(Int(firstPage.pageSize.height))"
+                + "-\(firstPage.showsWritingGuides)"
+            if let cached = RenderCache.shared.peek(key) { return cached }
+            let thumbFormat = UIGraphicsImageRendererFormat(); thumbFormat.scale = 2; thumbFormat.opaque = true; let renderer = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 400), format: thumbFormat)
+            let image = renderer.image { ctx in
                 UIColor.white.setFill(); ctx.fill(CGRect(x: 0, y: 0, width: 300, height: 400))
                 let scale = min(300.0 / firstPage.pageSize.width, 400.0 / firstPage.pageSize.height)
                 let w = firstPage.pageSize.width * scale; let h = firstPage.pageSize.height * scale
@@ -454,20 +461,32 @@ struct LibraryView: View {
                     }
                     path.lineWidth = 1; path.stroke()
                 }
-                firstPage.drawing.image(from: firstPage.pageSize.rect, scale: 3).draw(in: CGRect(x: x, y: y, width: w, height: h))
+                firstPage.drawing.image(from: firstPage.pageSize.rect, scale: 1).draw(in: CGRect(x: x, y: y, width: w, height: h))
             }
+            RenderCache.shared.store(image, key: key)
+            return image
         }
-        if item.isPDF, let url = library.fileURL(for: item), let pdfDoc = PDFDocument(url: url), let firstPage = pdfDoc.page(at: 0) {
-            let thumbFormat = UIGraphicsImageRendererFormat(); thumbFormat.scale = 4; thumbFormat.opaque = true; let renderer = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 400), format: thumbFormat)
-            return renderer.image { ctx in
+        if item.isPDF, let url = library.fileURL(for: item) {
+            let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            let key = "lib-pdf-thumb-\(item.id.uuidString)-\(fileSize)-\(item.modifiedAt.timeIntervalSince1970)"
+            if let cached = RenderCache.shared.peek(key) { return cached }
+            guard let pdfDoc = PDFDocument(url: url), let firstPage = pdfDoc.page(at: 0) else { return nil }
+            let bounds = firstPage.bounds(for: .mediaBox)
+            guard bounds.width.isFinite, bounds.height.isFinite,
+                  bounds.width > 0, bounds.height > 0,
+                  bounds.minX.isFinite, bounds.minY.isFinite else { return nil }
+            let thumbFormat = UIGraphicsImageRendererFormat(); thumbFormat.scale = 2; thumbFormat.opaque = true; let renderer = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 400), format: thumbFormat)
+            let image = renderer.image { ctx in
                 UIColor.white.setFill(); ctx.fill(CGRect(x: 0, y: 0, width: 300, height: 400))
-                let bounds = firstPage.bounds(for: .mediaBox)
                 let scale = min(300.0 / bounds.width, 400.0 / bounds.height)
                 let w = bounds.width * scale; let h = bounds.height * scale
                 let x = (300 - w) / 2; let y = (400 - h) / 2
                 ctx.cgContext.saveGState(); ctx.cgContext.translateBy(x: x, y: y + h); ctx.cgContext.scaleBy(x: scale, y: -scale)
+                ctx.cgContext.translateBy(x: -bounds.minX, y: -bounds.minY)
                 firstPage.draw(with: .mediaBox, to: ctx.cgContext); ctx.cgContext.restoreGState()
             }
+            RenderCache.shared.store(image, key: key)
+            return image
         }
         return nil
     }

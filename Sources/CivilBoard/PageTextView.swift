@@ -98,7 +98,9 @@ class CustomTextView: UITextView {
     }
 
     private var arabic: Bool { UserDefaults.standard.object(forKey: "CivilBoard.KeyboardArabic") as? Bool ?? true }
-    private var lineHeight: CGFloat { baseFont.pointSize * spacing }
+    private var lineHeight: CGFloat {
+        max(BoardSafe.fontSize(baseFont.pointSize) * BoardSafe.spacing(spacing), 1)
+    }
 
     private func measure(_ value: String) -> CGFloat {
         var padded: String = value
@@ -380,8 +382,13 @@ class CustomTextView: UITextView {
         let value: String = text ?? ""
         if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
         let height: CGFloat = lineHeight
-        let usedRows: Int = max(Int((measure(value) / height).rounded()), 1)
-        return Int(point.y / height) >= usedRows
+        let rawUsed = (measure(value) / height).rounded()
+        let usedRows: Int = rawUsed.isFinite
+            ? min(max(Int(min(rawUsed, 100_000)), 1), 100_000) : 1
+        guard point.y.isFinite else { return true }
+        let rawRow = point.y / height
+        let row = rawRow.isFinite ? Int(min(max(rawRow, -100_000), 100_000)) : usedRows
+        return row >= usedRows
     }
 
     private func wordRange(around index: Int) -> NSRange {
@@ -409,12 +416,17 @@ class CustomTextView: UITextView {
     func placeCaret(at point: CGPoint, createsLines: Bool = true) {
         interruptDictation()
         let height: CGFloat = lineHeight
-        let pageRows: CGFloat = bounds.height / height
-        let tappedRow: CGFloat = point.y / height
+        // نقطة/حدود NaN أو ضخمة كانت تنهار في Int(...) هنا.
+        let safeBoundsHeight = BoardSafe.extent(bounds.height, fallback: height)
+        let pageRows: CGFloat = safeBoundsHeight / height
+        let tappedRow: CGFloat = BoardSafe.coord(point.y, fallback: 0) / height
         let usedRows: CGFloat = measure(text) / height
-        let last: Int = max(Int(pageRows).advanced(by: -1), 0)
-        let target: Int = min(max(Int(tappedRow), 0), last)
-        let used: Int = max(Int(usedRows.rounded()), 1)
+        func safeInt(_ value: CGFloat, fallback: Int) -> Int {
+            value.isFinite ? Int(min(max(value, -100_000), 100_000)) : fallback
+        }
+        let last: Int = max(safeInt(pageRows, fallback: 1) - 1, 0)
+        let target: Int = min(max(safeInt(tappedRow, fallback: 0), 0), last)
+        let used: Int = max(safeInt(usedRows.rounded(), fallback: 1), 1)
         if target >= used && !createsLines {
             selectedRange = NSRange(location: (text as NSString).length, length: 0)
         } else if target >= used {

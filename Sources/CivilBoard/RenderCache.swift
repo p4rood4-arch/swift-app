@@ -36,7 +36,10 @@ final class RenderCache: @unchecked Sendable {
     }
 
     func store(_ image: UIImage, key: String) {
-        let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+        // حجم NaN/ضخم كان ينهار/يفيض في Int(...)؛ التكلفة مثبّتة.
+        let pixels = Double(image.size.width) * Double(image.size.height)
+            * Double(image.scale) * Double(image.scale) * 4
+        let cost = pixels.isFinite ? Int(min(max(pixels, 0), 512 * 1024 * 1024)) : 0
         cache.setObject(image, forKey: key as NSString, cost: cost)
     }
 

@@ -164,6 +164,17 @@ struct PageListView: View {
         }
     }
 
+    /// مصغّرة حبر مخزّنة بمفتاح محتوى الرسم: كانت تُرسم scale 3
+    /// (~١٧٨٥×٢٥٢٦) عند كل إعادة بناء خلية على الخيط الرئيسي.
+    /// العرض ١٤٠×١٨٠ فقط، فscale 1 أوضح من الشاشة أصلاً.
+    private func drawingThumbnail(for page: BoardPageData) -> UIImage {
+        let key = "page-thumb-\(page.id.uuidString)-\(page.drawingData.cheapKey)"
+            + "-\(Int(page.pageSize.width))x\(Int(page.pageSize.height))"
+        return RenderCache.shared.image(key) {
+            page.drawing.image(from: page.pageSize.rect, scale: 1)
+        } ?? UIImage()
+    }
+
     private func pageCell(page: BoardPageData, index: Int, isDeleted: Bool) -> some View {
         VStack(spacing: 8) {
             ZStack {
@@ -171,7 +182,7 @@ struct PageListView: View {
                 if let bg = page.background.image {
                     Image(uiImage: bg).resizable().scaledToFill()
                 }
-                Image(uiImage: page.drawing.image(from: page.pageSize.rect, scale: 3))
+                Image(uiImage: drawingThumbnail(for: page))
                     .resizable()
                     .interpolation(.high)
                     .scaledToFit()

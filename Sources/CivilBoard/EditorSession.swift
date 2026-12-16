@@ -6,6 +6,33 @@ import UniformTypeIdentifiers
 
 // MARK: - Editor session
 
+/// مهمة خلفية UIKit تُنهى مرة واحدة فقط مهما تزامن انتهاء المهلة
+/// مع اكتمال العمل.
+private final class BackgroundTaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var identifier: UIBackgroundTaskIdentifier = .invalid
+
+    func begin(name: String) {
+        let id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            self?.end()
+        }
+        lock.lock()
+        identifier = id
+        lock.unlock()
+    }
+
+    func end() {
+        lock.lock()
+        let id = identifier
+        identifier = .invalid
+        lock.unlock()
+        guard id != .invalid else { return }
+        DispatchQueue.main.async {
+            UIApplication.shared.endBackgroundTask(id)
+        }
+    }
+}
+
 @MainActor
 final class EditorSession: ObservableObject {
     
@@ -181,25 +208,45 @@ final class EditorSession: ObservableObject {
         updateUndoFlags()
     }
     
+    /// طابور حفظ متسلسل واحد: اللقطات تُكتب بترتيب طلبها فلا تكتب
+    /// نسخة قديمة فوق أحدث، والترميز/النسخ/الكتابة خارج الخيط
+    /// الرئيسي (كانت تجمّد الواجهة وتستدعي watchdog مع مكتبة كبيرة
+    /// فيها خلفيات PDF/صور base64 داخل JSON).
+    private static let saveQueue = DispatchQueue(label: "CivilBoard.documents-save", qos: .utility)
+
     func save() {
         // حماية من المسح: تحميل فاشل + لا مستندات = لا نكتب فوق
         // ملف عمر الأصلي أبداً.
         if loadFailedWithExistingFile && documents.isEmpty { return }
-        do {
-            try ensureFolders()
-            // نسخة احتياطية من آخر ملف سليم قبل أي كتابة فوقه.
-            if FileManager.default.fileExists(atPath: documentsFileURL.path) {
-                try? FileManager.default.removeItem(at: documentsBackupURL)
-                try? FileManager.default.copyItem(at: documentsFileURL, to: documentsBackupURL)
+        let snapshot = documents
+        let folderURL = documentsFolderURL
+        let fileURL = documentsFileURL
+        let backupURL = documentsBackupURL
+        let exportURL = exportFolderURL
+        if !snapshot.isEmpty { loadFailedWithExistingFile = false }
+        // مهمة خلفية حتى يكتمل الحفظ لو خرج عمر من التطبيق فوراً.
+        // الصندوق المقفل يمنع إنهاء المهمة مرتين (انتهاء مهلة النظام
+        // واكتمال الكتابة معاً) وسباق الوصول من خيطين.
+        let backgroundTask = BackgroundTaskBox()
+        backgroundTask.begin(name: "CivilBoardSave")
+        Self.saveQueue.async {
+            defer { backgroundTask.end() }
+            do {
+                try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: exportURL, withIntermediateDirectories: true)
+                // نسخة احتياطية من آخر ملف سليم قبل أي كتابة فوقه.
+                if FileManager.default.fileExists(atPath: fileURL.path) {
+                    try? FileManager.default.removeItem(at: backupURL)
+                    try? FileManager.default.copyItem(at: fileURL, to: backupURL)
+                }
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                let data = try encoder.encode(snapshot)
+                try data.write(to: fileURL, options: [.atomic])
+            } catch {
+                print("CivilBoard save failed:", error.localizedDescription)
             }
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(documents)
-            try data.write(to: documentsFileURL, options: [.atomic])
-            if !documents.isEmpty { loadFailedWithExistingFile = false }
-        } catch {
-            print("CivilBoard save failed:", error.localizedDescription)
         }
     }
 
@@ -210,12 +257,41 @@ final class EditorSession: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + saveDelay, execute: work)
     }
     
+    /// تقدير بايتات لقطة (رسم + بيانات صور قبل/بعد). Data مشتركة
+    /// النسخ عند التطابق، فهذا تقدير أعلى آمن لا قياس دقيق.
+    private func snapshotBytes(_ snapshot: ImageEditSnapshot) -> Int {
+        var total = snapshot.beforeDrawingData.count + snapshot.afterDrawingData.count
+        total += snapshot.before.images.reduce(0) { $0 + $1.pngData.count }
+        total += snapshot.after.images.reduce(0) { $0 + $1.pngData.count }
+        return total
+    }
+
+    /// سقف ذاكرة للتراجع/الإعادة: ١٠٠ لقطة بصور كبيرة كانت تحتفظ
+    /// بمئات الميغابايت حتى قتل النظام. يُبقى الأحدث دائماً.
+    private func trimUndoStacks() {
+        let byteLimit = 64 * 1024 * 1024
+        if imageUndoStack.count > maximumUndoDepth {
+            imageUndoStack.removeFirst(imageUndoStack.count - maximumUndoDepth)
+        }
+        while imageUndoStack.count > 1,
+              imageUndoStack.reduce(0, { $0 + snapshotBytes($1) }) > byteLimit {
+            imageUndoStack.removeFirst()
+        }
+        if imageRedoStack.count > maximumUndoDepth {
+            imageRedoStack.removeFirst(imageRedoStack.count - maximumUndoDepth)
+        }
+        while imageRedoStack.count > 1,
+              imageRedoStack.reduce(0, { $0 + snapshotBytes($1) }) > byteLimit {
+            imageRedoStack.removeFirst()
+        }
+    }
+
     private func pushUndoSnapshot(_ snapshot: ImageEditSnapshot) {
         guard snapshot.before != snapshot.after ||
               snapshot.beforeDrawingData != snapshot.afterDrawingData else { return }
         imageUndoStack.append(snapshot)
-        if imageUndoStack.count > maximumUndoDepth { imageUndoStack.removeFirst(imageUndoStack.count - maximumUndoDepth) }
         imageRedoStack.removeAll()
+        trimUndoStacks()
         updateUndoFlags()
     }
     
@@ -238,6 +314,7 @@ final class EditorSession: ObservableObject {
         documents[di].pages[entry.pageIndex].drawingData = entry.beforeDrawingData
         documents[di].modifiedAt = Date()
         imageRedoStack.append(entry)
+        trimUndoStacks()
         updateUndoFlags()
         scheduleSave()
         return true
@@ -257,6 +334,7 @@ final class EditorSession: ObservableObject {
         documents[di].pages[entry.pageIndex].drawingData = entry.afterDrawingData
         documents[di].modifiedAt = Date()
         imageUndoStack.append(entry)
+        trimUndoStacks()
         updateUndoFlags()
         scheduleSave()
         return true
@@ -274,17 +352,16 @@ final class EditorSession: ObservableObject {
         let beforeExtras = documents[di].pages[pageIndex].extras
         let beforeDrawing = documents[di].pages[pageIndex].drawingData
         mutate(&documents[di].pages[pageIndex])
-        // الجدول لا يخرج عن الهوامش أبداً مهما كان مصدر التعديل (سحب/تكبير/MCP/محرر).
+        // جدول Pages: دائماً من الهامش إلى الهامش بعرض كامل ثابت
+        // مهما كان مصدر التعديل (سحب/أعمدة/MCP/محرر/تحديد شامل)،
+        // فلا يصغر أبداً عند تقليل الأعمدة، والجداول القديمة الأضيق
+        // تُمدّ للعرض الكامل عند أول تعديل دون فقدان أي محتوى.
         let writable = PageMetrics.writableRect(for: documents[di].pages[pageIndex].pageSize,
                                                 margins: documents[di].pages[pageIndex].margins)
         for ti in documents[di].pages[pageIndex].extras.tables.indices {
             var t = documents[di].pages[pageIndex].extras.tables[ti]
             t.normalizeCells(); t.normalizeFractions()
-            let w = min(max(t.w, 80), writable.width)
-            let h = min(max(t.h, 50), writable.height)
-            let x = min(max(t.x, writable.minX), max(writable.maxX - w, writable.minX))
-            let y = min(max(t.y, writable.minY), max(writable.maxY - h, writable.minY))
-            t.setRect(CGRect(x: x, y: y, width: w, height: h))
+            t.stretchToMargins(writable)
             // نقل خارجي للجدول (تحديد شامل مثلاً) يحدّث إزاحة مرساته
             // حتى لا يقفز عند تعديل النص التالي؛ التعديلات التي لا
             // تحرّكه لا تمسّ مرساته.
@@ -363,6 +440,7 @@ final class EditorSession: ObservableObject {
     
     func deleteDocument(id: UUID) {
         guard documents.count > 1, let index = documentIndex(id) else { return }
+        stopPlayers(in: documents[index])
         documents.remove(at: index)
         clearLastTool(for: id)
         clearUndoHistory(forDocument: id)
@@ -371,8 +449,19 @@ final class EditorSession: ObservableObject {
         scheduleSave()
     }
     
+    /// إيقاف مشغّلات فيديوهات مستند/صفحة محذوفة حتى لا تبقى تعمل
+    /// أو محتفظاً بها في مركز التشغيل بعد زوال محتواها.
+    private func stopPlayers(in document: BoardDocument) {
+        for page in document.pages + document.trashedPages.map(\.page) {
+            for video in page.extras.videos {
+                BoardVideoPlaybackCenter.shared.stop(videoID: video.id)
+            }
+        }
+    }
+
     func removeDocumentFromSession(id: UUID) {
         guard let index = documentIndex(id) else { return }
+        stopPlayers(in: documents[index])
         documents.remove(at: index)
         clearLastTool(for: id)
         clearUndoHistory(forDocument: id)
@@ -396,7 +485,9 @@ final class EditorSession: ObservableObject {
     @discardableResult
     func addPage(to documentID: UUID, after index: Int? = nil, page: BoardPageData = BoardPageData()) -> Int {
         guard let documentIndex = documentIndex(documentID) else { return 0 }
-        let insertIndex = index != nil ? min(max(index! + 1, 0), documents[documentIndex].pages.count) : documents[documentIndex].pages.count
+        let insertIndex = index.map {
+            min(max(min(max($0, -1), 100_000) + 1, 0), documents[documentIndex].pages.count)
+        } ?? documents[documentIndex].pages.count
         documents[documentIndex].pages.insert(page, at: insertIndex)
         documents[documentIndex].renumberPages()
         documents[documentIndex].modifiedAt = Date()
@@ -413,7 +504,7 @@ final class EditorSession: ObservableObject {
               documents[di].pages.indices.contains(index),
               let data = image.boardJPEGData() else { return nil }
         let current = documents[di].pages[index]
-        var page = BoardPageData(pageSize: normalizedPageSize(from: image.size),
+        var page = BoardPageData(pageSize: Self.normalizedPageSize(from: image.size),
                                  background: .importedImage(data: data, sourceName: "صورة كاميرا"),
                                  showsWritingGuides: false,
                                  margins: current.margins,
@@ -436,6 +527,9 @@ final class EditorSession: ObservableObject {
             return min(max(index, 0), max(count - 1, 0))
         }
         let removed = documents[documentIndex].pages.remove(at: index)
+        for video in removed.extras.videos {
+            BoardVideoPlaybackCenter.shared.stop(videoID: video.id)
+        }
         documents[documentIndex].trashedPages.removeAll { $0.page.id == removed.id }
         documents[documentIndex].trashedPages.insert(
             TrashedPage(page: removed, originalIndex: index), at: 0)
@@ -730,11 +824,11 @@ final class EditorSession: ObservableObject {
                 pendingGestureSnapshot = (documentID, pageIndex, documents[di].pages[pageIndex].extras, documents[di].pages[pageIndex].drawingData)
             }
         }
-        let s = rect.standardized
+        let s = BoardSafe.rect(rect)
         documents[di].pages[pageIndex].extras.images[ii].x = s.minX
         documents[di].pages[pageIndex].extras.images[ii].y = s.minY
-        documents[di].pages[pageIndex].extras.images[ii].w = max(s.width, 1)
-        documents[di].pages[pageIndex].extras.images[ii].h = max(s.height, 1)
+        documents[di].pages[pageIndex].extras.images[ii].w = s.width
+        documents[di].pages[pageIndex].extras.images[ii].h = s.height
         documents[di].modifiedAt = Date()
         if committing {
             if let snapshot = pendingGestureSnapshot, snapshot.documentID == documentID, snapshot.pageIndex == pageIndex {
@@ -795,12 +889,14 @@ final class EditorSession: ObservableObject {
         }
     }
 
-    /// حذف مرجع الفيديو من الصفحة فقط؛ حذف الملف وإيقاف التشغيل
-    /// مسؤولية الواجهة.
+    /// حذف مرجع الفيديو من الصفحة وإيقاف مشغّله في المركز (حذف
+    /// الملف نفسه مسؤولية الواجهة). بعض مسارات الحذف لم تكن توقفه
+    /// فيبقى يعمل/محتفظاً به بعد زواله من الصفحة.
     func deleteVideo(id: UUID, documentID: UUID, pageIndex: Int) {
         performPageEdit(documentID: documentID, pageIndex: pageIndex, actionName: "حذف فيديو") { page in
             page.extras.videos.removeAll { $0.id == id }
         }
+        BoardVideoPlaybackCenter.shared.stop(videoID: id)
     }
 
     func updateImageRotation(_ id: UUID, rotation: Double, documentID: UUID, pageIndex: Int, committing: Bool = true) {
@@ -810,7 +906,8 @@ final class EditorSession: ObservableObject {
                 pendingGestureSnapshot = (documentID, pageIndex, documents[di].pages[pageIndex].extras, documents[di].pages[pageIndex].drawingData)
             }
         }
-        documents[di].pages[pageIndex].extras.images[ii].rotation = rotation
+        documents[di].pages[pageIndex].extras.images[ii].rotation =
+            rotation.isFinite ? min(max(rotation, -3600), 3600) : 0
         documents[di].modifiedAt = Date()
         if committing {
             if let snapshot = pendingGestureSnapshot, snapshot.documentID == documentID, snapshot.pageIndex == pageIndex {
@@ -859,9 +956,9 @@ final class EditorSession: ObservableObject {
         return copy.id
     }
     
-    private func normalizedPageSize(from size: CGSize) -> BoardPageSize {
-        let width = max(size.width, 1)
-        let height = max(size.height, 1)
+    private nonisolated static func normalizedPageSize(from size: CGSize) -> BoardPageSize {
+        let width = BoardSafe.extent(size.width, fallback: 595.28)
+        let height = BoardSafe.extent(size.height, fallback: 841.89)
         let longest = max(width, height)
         let maximumViewSide: CGFloat = 1500
         let scale = min(maximumViewSide / longest, 1)
@@ -872,7 +969,7 @@ final class EditorSession: ObservableObject {
     func importImagesAsNewDocument(images: [UIImage], name: String) -> UUID? {
         let pages = images.compactMap { image -> BoardPageData? in
             guard let data = image.boardPNGData() else { return nil }
-            return BoardPageData(pageSize: normalizedPageSize(from: image.size), background: .importedImage(data: data, sourceName: name), showsWritingGuides: false)
+            return BoardPageData(pageSize: Self.normalizedPageSize(from: image.size), background: .importedImage(data: data, sourceName: name), showsWritingGuides: false)
         }
         guard !pages.isEmpty else { return nil }
         return createDocument(name: name, pages: pages)
@@ -887,49 +984,80 @@ final class EditorSession: ObservableObject {
     }
     
     private func pagesFromPDF(url: URL, sourceName: String?) async -> [BoardPageData] {
+        // العمل كله في الخلفية: كان الرسم وPNG لكل صفحة على الخيط
+        // الرئيسي (EditorSession @MainActor) فيجمّد الواجهة ويستدعي
+        // watchdog/jetsam مع PDF متعدد الصفحات. PDFDocument يُنشأ
+        // داخل المهمة الخلفية نفسها فلا يعبر خيوطاً.
+        await Task.detached(priority: .userInitiated) {
+            Self.pagesFromPDFSync(url: url, sourceName: sourceName)
+        }.value
+    }
+
+    private nonisolated static func pagesFromPDFSync(url: URL, sourceName: String?) -> [BoardPageData] {
         let shouldStopAccessing = url.startAccessingSecurityScopedResource()
         defer { if shouldStopAccessing { url.stopAccessingSecurityScopedResource() } }
-        
+
         guard let pdfDocument = PDFDocument(url: url), pdfDocument.pageCount > 0 else { return [] }
-        
+
+        // سقف دفاعي لعدد الصفحات: ملف بآلاف الصفحات كان يبني آلاف
+        // الخلفيات في الذاكرة دفعة واحدة.
+        let pageLimit = min(pdfDocument.pageCount, 500)
         var result: [BoardPageData] = []
-        for pageIndex in 0..<pdfDocument.pageCount {
-            guard let pdfPage = pdfDocument.page(at: pageIndex) else { continue }
-            let pdfBounds = pdfPage.bounds(for: .mediaBox)
-            let logicalSize = normalizedPageSize(from: pdfBounds.size)
-            let renderScale: CGFloat = 8.0
-            let targetSize = CGSize(width: logicalSize.width * renderScale, height: logicalSize.height * renderScale)
-            let image = renderPDFPage(pdfPage, targetSize: targetSize)
-            
-            guard let data = image.pngData() else { continue }
-            // حفظ أصل PDF المتجهي لصفحة واحدة: الرسم لاحقاً بأي دقة بلا بكسلات.
-            let single = PDFDocument()
-            single.insert(pdfPage, at: 0)
-            result.append(BoardPageData(pageSize: logicalSize, background: .importedPDFPage(data: data, sourceName: sourceName, pdfData: single.dataRepresentation()), showsWritingGuides: false))
+        result.reserveCapacity(pageLimit)
+        for pageIndex in 0..<pageLimit {
+            let imported: BoardPageData? = autoreleasepool {
+                guard let pdfPage = pdfDocument.page(at: pageIndex) else { return nil }
+                let pdfBounds = pdfPage.bounds(for: .mediaBox)
+                guard pdfBounds.width.isFinite, pdfBounds.height.isFinite,
+                      pdfBounds.width > 0, pdfBounds.height > 0 else { return nil }
+                let logicalSize = normalizedPageSize(from: pdfBounds.size)
+                // أطول ضلع مرسوم ≤ ٣٠٠٠px (كان scale ثابت ٨ ينتج
+                // ~٨٤٨٠×١٢٠٠٠ لصفحة A4 ≈ ١٠٢MP لكل صفحة). الأصل
+                // المتجهي محفوظ أدناه فلا تضيع دقة التكبير.
+                let longest = max(logicalSize.width, logicalSize.height)
+                let renderScale = min(8, 3000 / max(longest, 1))
+                let targetSize = CGSize(width: max((logicalSize.width * renderScale).rounded(), 1),
+                                        height: max((logicalSize.height * renderScale).rounded(), 1))
+                let image = renderPDFPage(pdfPage, targetSize: targetSize)
+
+                guard let data = image.pngData() else { return nil }
+                // حفظ أصل PDF المتجهي لصفحة واحدة: الرسم لاحقاً بأي دقة بلا بكسلات.
+                let single = PDFDocument()
+                single.insert(pdfPage, at: 0)
+                return BoardPageData(pageSize: logicalSize, background: .importedPDFPage(data: data, sourceName: sourceName, pdfData: single.dataRepresentation()), showsWritingGuides: false)
+            }
+            if let imported { result.append(imported) }
         }
         return result
     }
-    
-    private func renderPDFPage(_ page: PDFPage, targetSize: CGSize) -> UIImage {
+
+    private nonisolated static func renderPDFPage(_ page: PDFPage, targetSize: CGSize) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
         
-        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+        let safeTarget = CGSize(width: BoardSafe.extent(targetSize.width, fallback: 595),
+                                height: BoardSafe.extent(targetSize.height, fallback: 842))
+        let renderer = UIGraphicsImageRenderer(size: safeTarget, format: format)
         return renderer.image { context in
             let cgContext = context.cgContext
             cgContext.setFillColor(UIColor.white.cgColor)
-            cgContext.fill(CGRect(origin: .zero, size: targetSize))
-            
+            cgContext.fill(CGRect(origin: .zero, size: safeTarget))
+
             cgContext.saveGState()
             let pdfBounds = page.bounds(for: .mediaBox)
-            let scaleX = targetSize.width / pdfBounds.width
-            let scaleY = targetSize.height / pdfBounds.height
+            guard pdfBounds.width.isFinite, pdfBounds.height.isFinite,
+                  pdfBounds.width > 0, pdfBounds.height > 0 else {
+                cgContext.restoreGState()
+                return
+            }
+            let scaleX = safeTarget.width / pdfBounds.width
+            let scaleY = safeTarget.height / pdfBounds.height
             let scale = min(scaleX, scaleY)
-            let xOffset = (targetSize.width - pdfBounds.width * scale) / 2
-            let yOffset = (targetSize.height - pdfBounds.height * scale) / 2
-            
-            cgContext.translateBy(x: xOffset, y: targetSize.height - yOffset)
+            let xOffset = (safeTarget.width - pdfBounds.width * scale) / 2
+            let yOffset = (safeTarget.height - pdfBounds.height * scale) / 2
+
+            cgContext.translateBy(x: xOffset, y: safeTarget.height - yOffset)
             cgContext.scaleBy(x: scale, y: -scale)
             cgContext.translateBy(x: -pdfBounds.minX, y: -pdfBounds.minY)
             
@@ -985,7 +1113,8 @@ final class EditorSession: ObservableObject {
         guard !region.isNull, region.width >= 2, region.height >= 2 else { return nil }
         
         let longest = max(region.width, region.height)
-        let scale = min(max(12288 / longest, 1), 10)
+        // أطول ضلع ناتج ≤ ٦٠٠٠px (كان ١٢٢٨٨ ينتج ~٥٠MP لمنطقة A4).
+        let scale = min(max(6000 / longest, 0.5), 10)
         
         let format = UIGraphicsImageRendererFormat()
         format.scale = scale
@@ -1005,18 +1134,27 @@ final class EditorSession: ObservableObject {
     func renderPageImage(documentID: UUID, pageIndex: Int, scale: CGFloat = 3) -> UIImage? {
         guard let document = document(documentID), document.pages.indices.contains(pageIndex) else { return nil }
         let page = document.pages[pageIndex]
+        // scale غير منتهٍ/ضخم أو صفحة ضخمة: سقف أطول ضلع ناتج ٦٠٠٠px.
+        let longest = max(page.pageSize.width, page.pageSize.height)
+        let safeScale = min(BoardSafe.finite(scale, fallback: 3, min: 0.1, max: 10),
+                            6000 / max(longest, 1))
         let format = UIGraphicsImageRendererFormat()
-        format.scale = scale
+        format.scale = max(safeScale, 0.1)
         format.opaque = true
         format.preferredRange = .standard
         let renderer = UIGraphicsImageRenderer(size: page.pageSize.rect.size, format: format)
         return renderer.image { ctx in
-            drawPage(page, in: ctx.cgContext, inkScale: scale, pageIndex: pageIndex, pageNumbering: document.pageNumbering)
+            drawPage(page, in: ctx.cgContext, inkScale: max(safeScale, 0.1), pageIndex: pageIndex, pageNumbering: document.pageNumbering)
         }
     }
 
     private func inkScale(for pageSize: BoardPageSize) -> CGFloat {
-        max(pageSize.width, pageSize.height) > 1000 ? 8 : 12
+        // سقف أطول ضلع صورة الحبر ٦٠٠٠px (كان ١٢ لصفحة A4 ينتج
+        // ~٧١٤٠×١٠١٠٤ ≈ ٧٢MP أثناء تصدير PDF/OCR).
+        let longest = max(BoardSafe.extent(pageSize.width, fallback: 595),
+                          BoardSafe.extent(pageSize.height, fallback: 842))
+        let preferred: CGFloat = longest > 1000 ? 8 : 12
+        return min(preferred, 6000 / max(longest, 1))
     }
     
     private func drawPage(_ page: BoardPageData, in context: CGContext, inkScale customScale: CGFloat? = nil, visibleRect: CGRect? = nil, pageIndex: Int = 0, pageNumbering: PageNumberingSettings = PageNumberingSettings()) {
@@ -1042,20 +1180,33 @@ final class EditorSession: ObservableObject {
     
     /// الأشكال والجداول متجهية: تُرسم بدقة 3x عند التصدير حتى لا تضعف جودتها.
     private func drawShapesAndTables(_ page: BoardPageData, in context: CGContext) {
-        for shape in page.extras.shapes {
-            let renderer = ImageRenderer(content: BoardShapeView(shape: shape).frame(width: shape.w, height: shape.h))
-            renderer.scale = 6
-            if let image = renderer.uiImage { image.draw(in: shape.rect) }
+        // scale مثبّت بأطول ضلع ≤ ٣٠٠٠px: شكل/جدول ضخم من بيانات
+        // تالفة كان ينتج صورة عملاقة عند scale ثابت ٦.
+        func cappedScale(_ size: CGSize) -> CGFloat {
+            let longest = max(size.width, size.height)
+            guard longest.isFinite, longest > 0 else { return 1 }
+            return min(6, max(3000 / longest, 0.1))
         }
+        for shape in page.extras.shapes {
+            let rect = BoardSafe.rect(shape.rect)
+            let renderer = ImageRenderer(content: BoardShapeView(shape: shape).frame(width: rect.width, height: rect.height))
+            renderer.scale = cappedScale(rect.size)
+            if let image = renderer.uiImage { image.draw(in: rect) }
+        }
+        // التصدير أيضاً بعرض الهامش الكامل حتى لو كان الجدول
+        // المحفوظ قديماً أضيق (يُمدّ بصرياً دون مسّ محتواه).
+        let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
         for table in page.extras.tables {
-            let renderer = ImageRenderer(content: BoardTableView(table: table).frame(width: table.w, height: table.h))
-            renderer.scale = 6
-            if let image = renderer.uiImage { image.draw(in: table.rect) }
+            let rect = table.fullWidthRect(writable: writable)
+            let renderer = ImageRenderer(content: BoardTableView(table: table).frame(width: rect.width, height: rect.height))
+            renderer.scale = cappedScale(rect.size)
+            if let image = renderer.uiImage { image.draw(in: rect) }
         }
     }
 
     private func drawStrokes(_ drawing: PKDrawing, pageSize: BoardPageSize, in context: CGContext, scale: CGFloat, visibleRect: CGRect?) {
         guard !drawing.strokes.isEmpty else { return }
+        let scale = BoardSafe.finite(scale, fallback: 3, min: 0.1, max: 12)
         let pageRect = pageSize.rect
         let target = (visibleRect ?? pageRect).intersection(pageRect)
         guard !target.isNull, !target.isEmpty else { return }
@@ -1069,8 +1220,10 @@ final class EditorSession: ObservableObject {
     
     private func drawBackground(_ background: BoardPageBackground, pageSize: BoardPageSize, in context: CGContext) {
         if let pdfData = background.pdfData, let doc = PDFDocument(data: pdfData), let page = doc.page(at: 0) {
-            context.saveGState()
             let b = page.bounds(for: .mediaBox)
+            guard b.width.isFinite, b.height.isFinite, b.width > 0, b.height > 0,
+                  b.minX.isFinite, b.minY.isFinite else { return }
+            context.saveGState()
             let sc = min(pageSize.width / max(b.width, 1), pageSize.height / max(b.height, 1))
             context.translateBy(x: (pageSize.width - b.width * sc) / 2, y: pageSize.height - (pageSize.height - b.height * sc) / 2)
             context.scaleBy(x: sc, y: -sc)
@@ -1467,8 +1620,8 @@ extension EditorSession {
     func moveAudioAnchor(id: UUID, to point: CGPoint, documentID: UUID, pageIndex: Int) {
         performPageEdit(documentID: documentID, pageIndex: pageIndex, actionName: "نقل التسجيل الصوتي") { page in
             if let index = page.extras.audioAnchors.firstIndex(where: { $0.id == id }) {
-                page.extras.audioAnchors[index].x = point.x
-                page.extras.audioAnchors[index].y = point.y
+                page.extras.audioAnchors[index].x = BoardSafe.coord(point.x)
+                page.extras.audioAnchors[index].y = BoardSafe.coord(point.y)
             }
         }
     }
@@ -1525,7 +1678,8 @@ extension EditorSession {
         guard clampedOffset > 0 else { return 0 }
         let prefix = String(characters[..<clampedOffset])
         let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
-        let lineHeight = max(body.fontSize * page.lineSpacing, 1)
+        // NaN هنا كان ينهار في Int(ceil(...)) أدناه.
+        let lineHeight = max(BoardSafe.fontSize(body.fontSize) * BoardSafe.spacing(page.lineSpacing), 1)
         var paragraphs = prefix.components(separatedBy: "\n")
         // سطر أخير فارغ بعد \n أخيرة هو موضع الجدول نفسه لا سطر فوقه.
         if prefix.hasSuffix("\n") { paragraphs.removeLast() }
@@ -1539,11 +1693,13 @@ extension EditorSession {
                                                  spacing: page.lineSpacing,
                                                  color: .black, arabic: body.isArabic)
             let measured = (paragraph as NSString).boundingRect(
-                with: CGSize(width: writable.width, height: .greatestFiniteMagnitude),
+                with: CGSize(width: max(writable.width, 1), height: .greatestFiniteMagnitude),
                 options: [.usesLineFragmentOrigin], attributes: attributes, context: nil).height
-            lines += max(Int(ceil(measured / lineHeight - 0.01)), 1)
+            let rawLines = ceil(measured / lineHeight - 0.01)
+            lines += rawLines.isFinite ? min(max(Int(min(rawLines, 100_000)), 1), 100_000) : 1
+            if lines > 100_000 { break }
         }
-        return CGFloat(lines) * lineHeight
+        return min(CGFloat(lines) * lineHeight, 100_000)
     }
 
     /// بعد تعديل نص الجسم: تُزاح مرساة كل جدول بمقدار التعديل إن وقع
@@ -1579,9 +1735,10 @@ extension EditorSession {
                 var oldBody = page.extras.texts[bodyIndex]
                 oldBody.text = oldText
                 table.anchorOffset = oldCharacters.count
-                table.anchorYOffset = table.y - writable.minY
+                table.anchorYOffset = BoardSafe.coord(
+                BoardSafe.coord(table.y) - writable.minY
                     - tableAnchorPrefixHeight(page: page, body: oldBody,
-                                              offset: oldCharacters.count)
+                                              offset: oldCharacters.count))
             }
             var anchor = table.anchorOffset ?? newCharacters.count
             if editOldEnd <= anchor {
@@ -1594,9 +1751,9 @@ extension EditorSession {
             let body = page.extras.texts[bodyIndex]
             let targetY = writable.minY
                 + tableAnchorPrefixHeight(page: page, body: body, offset: anchor)
-                + (table.anchorYOffset ?? 0)
-            table.y = min(max(targetY, writable.minY),
-                          max(writable.maxY - table.h, writable.minY))
+                + BoardSafe.coord(table.anchorYOffset ?? 0)
+            table.y = min(max(BoardSafe.coord(targetY, fallback: writable.minY), writable.minY),
+                          max(writable.maxY - BoardSafe.extent(table.h, fallback: 50), writable.minY))
             page.extras.tables[tableIndex] = table
         }
     }
@@ -1629,11 +1786,12 @@ extension EditorSession {
         }
         if let bodyIndex = pageBodyTextIndex(page) {
             let body = page.extras.texts[bodyIndex]
-            table.anchorYOffset = table.y - writable.minY
-                - tableAnchorPrefixHeight(page: page, body: body,
-                                          offset: table.anchorOffset ?? 0)
+            table.anchorYOffset = BoardSafe.coord(
+                BoardSafe.coord(table.y) - writable.minY
+                    - tableAnchorPrefixHeight(page: page, body: body,
+                                              offset: table.anchorOffset ?? 0))
         } else {
-            table.anchorYOffset = table.y - writable.minY
+            table.anchorYOffset = BoardSafe.coord(BoardSafe.coord(table.y) - writable.minY)
         }
     }
 
@@ -1647,6 +1805,10 @@ extension EditorSession {
     func addTable(rows: Int, columns: Int, style: Int, documentID: UUID, pageIndex: Int,
                   cells: [[String]] = [], fontSize: CGFloat? = nil,
                   lineSpacing: CGFloat? = nil, textColorHex: String? = nil) {
+        // rows/columns سالبة كانت تنهار في 0..<min(rows,...) أدناه،
+        // والضخمة تخصّص شبكة عملاقة؛ تُثبّت قبل أي حساب.
+        let rows = min(max(rows, 1), BoardTableObject.maxRows)
+        let columns = min(max(columns, 1), BoardTableObject.maxColumns)
         performPageEdit(documentID: documentID, pageIndex: pageIndex, actionName: "إضافة جدول") { page in
             // الجدول بعرض الهوامش بالضبط، ويُدرج في أول فراغ عمودي لا يغطي
             // نصاً أو صورة أو شكلاً أو جدولاً موجوداً (لا يطمس محتوى عمر).
@@ -1700,11 +1862,17 @@ extension EditorSession {
             }
             let rect = CGRect(x: writable.minX, y: chosenY, width: writable.width, height: chosenHeight)
             var table = BoardTableObject(rect: rect, rows: rows, columns: columns, style: style)
-            for r in 0..<min(rows, cells.count) {
-                for c in 0..<min(columns, cells[r].count) { table.cells[r][c] = cells[r][c] }
+            for r in 0..<min(rows, cells.count, table.cells.count) {
+                for c in 0..<min(columns, cells[r].count, table.cells[r].count) {
+                    table.cells[r][c] = cells[r][c]
+                }
             }
-            if let fontSize { table.fontSize = fontSize }
-            if let lineSpacing { table.lineSpacing = lineSpacing }
+            if let fontSize {
+                table.fontSize = BoardSafe.finite(fontSize, fallback: table.fontSize, min: 8, max: 72)
+            }
+            if let lineSpacing {
+                table.lineSpacing = BoardSafe.finite(lineSpacing, fallback: table.lineSpacing, min: 0.5, max: 4)
+            }
             table.textColorHex = textColorHex
             // مرساة في تدفق النص عند نهاية نص الجسم: Enter قبل الجدول
             // يدفعه لأسفل وحذف الأسطر يرفعه. سطر فارغ بعد المرساة حتى
@@ -1765,16 +1933,12 @@ extension EditorSession {
                 var updated = table
                 updated.normalizeCells()
                 updated.style = 3
-                // الجدول لا يخرج عن الهامش أبداً حتى لو كبر صف لصورة خلية:
-                // يُزاح لأعلى عند الحاجة ويُقصّ ارتفاعه لحد الهامش،
+                // العرض دائماً كامل من الهامش للهامش (لا يصغر بتقليل
+                // الأعمدة أبداً)، وحتى لو كبر صف لصورة خلية يُزاح
+                // الجدول لأعلى عند الحاجة ويُقصّ ارتفاعه لحد الهامش،
                 // وتصغر صورة الخلية بصرياً لتناسب المساحة الباقية.
                 let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
-                var rect = updated.rect
-                rect.size.width = min(rect.width, writable.width)
-                rect.size.height = min(rect.height, writable.height)
-                rect.origin.x = min(max(rect.minX, writable.minX), max(writable.maxX - rect.width, writable.minX))
-                rect.origin.y = min(max(rect.minY, writable.minY), max(writable.maxY - rect.height, writable.minY))
-                updated.setRect(rect)
+                updated.stretchToMargins(writable)
                 // السحب/الحفظ يثبّت المرساة على الموضع الجديد حتى لا
                 // يقفز الجدول عند أول تعديل نص بعده.
                 self.refreshTableAnchor(&updated, page: &page)

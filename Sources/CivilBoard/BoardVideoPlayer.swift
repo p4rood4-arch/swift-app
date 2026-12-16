@@ -71,7 +71,7 @@ enum BoardVideoStore {
             let rect = CGRect(origin: .zero, size: naturalSize).applying(transform)
             let width = abs(rect.width)
             let height = abs(rect.height)
-            guard width > 0, height > 0 else { return fallback }
+            guard width.isFinite, height.isFinite, width > 0, height > 0 else { return fallback }
             // حدّ معقول حتى لا يفسد ملف غريب تخطيط الصفحة.
             return min(max(width / height, 0.2), 5)
         } catch {
@@ -110,6 +110,8 @@ final class BoardVideoPlaybackCenter: ObservableObject {
     @Published private(set) var visibleVideoIDs: Set<UUID> = []
 
     private var players: [UUID: AVPlayer] = [:]
+    /// ترتيب آخر استعمال للمشغّلات (الأقدم أولاً) لإخلاء غير النشط.
+    private var playerOrder: [UUID] = []
     private var playerFileNames: [UUID: String] = [:]
     private var playerURLs: [UUID: URL] = [:]
     /// معرّف ثابت لكل مسار ملف خارجي (تسجيل/مصدَّر) حتى يعاد استعمال
@@ -143,6 +145,7 @@ final class BoardVideoPlaybackCenter: ObservableObject {
     /// إعادة بناء SwiftUI للعرض. إن تغيّر اسم الملف لنفس المعرّف يُستبدل.
     func player(for video: BoardVideo) -> AVPlayer {
         if let existing = players[video.id], playerFileNames[video.id] == video.fileName {
+            touchPlayer(video.id)
             return existing
         }
         if players[video.id] != nil {
@@ -162,7 +165,38 @@ final class BoardVideoPlaybackCenter: ObservableObject {
         playerURLs[video.id] = url
         observeEnd(of: item, videoID: video.id)
         observeStatus(of: player, videoID: video.id)
+        touchPlayer(video.id)
         return player
+    }
+
+    /// سقف المشغّلات المحتفظ بها: كل فيديو ظهر مرة كان يبقى بمشغّله
+    /// وbuffers للأبد، فالتمرير عبر صفحات كثيرة يراكم ذاكرة حتى
+    /// قتل النظام. يُخلى الأقدم غير النشط وغير الظاهر فقط؛ النشط
+    /// لا يُمسّ أبداً فلا يتوقف الفيديو عند التمرير، والظاهر لا
+    /// يُخلى فلا يومض. ثمنه الوحيد: فيديو قديم أُخلي يبدأ من الصفر
+    /// عند عودة عمر إليه بعد أكثر من ٨ فيديوهات أخرى.
+    private var evictionScheduled = false
+
+    private func touchPlayer(_ id: UUID) {
+        playerOrder.removeAll { $0 == id }
+        playerOrder.append(id)
+        // player(for:) يُستدعى أثناء بناء الواجهة؛ الإخلاء الفعلي
+        // مؤجل لما بعد اكتمال التحديث حتى لا نهدم مشغّلاً أثناءه.
+        guard players.count > 8, !evictionScheduled else { return }
+        evictionScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.evictionScheduled = false
+            while self.players.count > 8 {
+                guard let victim = self.playerOrder.first(where: {
+                    $0 != self.activeVideoID
+                        && !self.visibleVideoIDs.contains($0)
+                        && self.players[$0] != nil
+                }) else { break }
+                self.teardownPlayer(videoID: victim)
+                self.urlVideoIDs = self.urlVideoIDs.filter { $0.value != victim }
+            }
+        }
     }
 
     /// نقرة على الفيديو: تشغيل، ونقرة أخرى إيقاف مؤقت، وتشغيل فيديو آخر
@@ -247,6 +281,7 @@ final class BoardVideoPlaybackCenter: ObservableObject {
             playerURLs[id] = url
             observeEnd(of: item, videoID: id)
             observeStatus(of: player, videoID: id)
+            touchPlayer(id)
         }
         guard let player = players[id] else { return }
         activeVideoID = id
@@ -329,6 +364,7 @@ final class BoardVideoPlaybackCenter: ObservableObject {
         }
         playerFileNames.removeValue(forKey: videoID)
         playerURLs.removeValue(forKey: videoID)
+        playerOrder.removeAll { $0 == videoID }
     }
 
     private func observeEnd(of item: AVPlayerItem, videoID: UUID) {
@@ -488,8 +524,8 @@ struct InteractiveBoardVideoView: View {
         editable && selected ? 2.5 : 1
     }
 
-    private var contentWidth: CGFloat { max(video.w, 1) }
-    private var contentHeight: CGFloat { max(video.h, 1) }
+    private var contentWidth: CGFloat { BoardSafe.extent(video.w, fallback: 320) }
+    private var contentHeight: CGFloat { BoardSafe.extent(video.h, fallback: 180) }
 
     @ViewBuilder
     private var videoSurface: some View {
@@ -539,7 +575,8 @@ struct InteractiveBoardVideoView: View {
             .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { frame in
                 updateVisibility(frame: frame)
             }
-            .position(x: video.x + video.w / 2, y: video.y + video.h / 2)
+            .position(x: BoardSafe.coord(video.x) + contentWidth / 2,
+                      y: BoardSafe.coord(video.y) + contentHeight / 2)
             .onTapGesture { handleTap() }
             .onAppear {
                 recheckFile()
@@ -795,7 +832,9 @@ struct BoardVideoMiniPlayerView: View {
     }
 
     private func cardWidth(in size: CGSize) -> CGFloat {
-        min(max(center.floatingWidth, 220), max(size.width - 16, 220))
+        let available = size.width.isFinite ? max(size.width - 16, 220) : 320
+        return min(BoardSafe.finite(center.floatingWidth, fallback: 320, min: 220, max: 2000),
+                   available)
     }
 
     private func cardHeight(width: CGFloat) -> CGFloat {
@@ -818,8 +857,8 @@ struct BoardVideoMiniPlayerView: View {
         let maxX: CGFloat = max(size.width - width / 2 - 8, minX)
         let minY: CGFloat = height / 2 + 8
         let maxY: CGFloat = max(size.height - height / 2 - 8, minY)
-        return CGPoint(x: min(max(point.x, minX), maxX),
-                       y: min(max(point.y, minY), maxY))
+        return CGPoint(x: min(max(BoardSafe.coord(point.x, fallback: minX), minX), maxX),
+                       y: min(max(BoardSafe.coord(point.y, fallback: minY), minY), maxY))
     }
 
     private func fallbackCenter(in size: CGSize,
@@ -963,12 +1002,17 @@ struct BoardVideoMiniPlayerView: View {
     private func scrubSlider(player: AVPlayer,
                              current: Double,
                              duration: Double) -> some View {
+        // current قد يكون NaN (مدة غير محددة/ملف تالف) حتى لو كانت
+        // duration منتهية؛ Slider بقيمة NaN ينهار في UIKit.
+        let safeDuration = duration.isFinite && duration > 0 ? duration : 1
+        let safeCurrent = current.isFinite ? min(max(current, 0), safeDuration) : 0
         let value = Binding<Double>(
-            get: { min(max(current, 0), duration) },
-            set: { scrubSeconds = $0 })
-        return Slider(value: value, in: 0...duration) { editing in
-            if !editing, let target = scrubSeconds {
-                player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+            get: { scrubSeconds.map { $0.isFinite ? min(max($0, 0), safeDuration) : safeCurrent } ?? safeCurrent },
+            set: { scrubSeconds = $0.isFinite ? min(max($0, 0), safeDuration) : safeCurrent })
+        return Slider(value: value, in: 0...safeDuration) { editing in
+            if !editing, let target = scrubSeconds, target.isFinite {
+                player.seek(to: CMTime(seconds: min(max(target, 0), safeDuration),
+                                       preferredTimescale: 600),
                             toleranceBefore: .zero, toleranceAfter: .zero,
                             completionHandler: { _ in })
                 scrubSeconds = nil

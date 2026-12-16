@@ -289,13 +289,23 @@ struct FloatingYouTubeView: View {
 // MARK: - Camera & Photos
 struct BoardDocumentScanner: UIViewControllerRepresentable {
     let onScan: ([UIImage]) -> Void; let onCancel: () -> Void
-    func makeUIViewController(context: Context) -> VNDocumentCameraViewController { let scanner = VNDocumentCameraViewController(); scanner.delegate = context.coordinator; return scanner }
-    func updateUIViewController(_ uiViewController: VNDocumentCameraViewController, context: Context) {}
+    func makeUIViewController(context: Context) -> UIViewController {
+        // تقديم الماسح على جهاز لا يدعمه ينهار/يفشل بشدة؛ إلغاء آمن.
+        guard VNDocumentCameraViewController.isSupported else {
+            let cancel = onCancel
+            DispatchQueue.main.async { cancel() }
+            return UIViewController()
+        }
+        let scanner = VNDocumentCameraViewController()
+        scanner.delegate = context.coordinator
+        return scanner
+    }
+    func updateUIViewController(_ uiViewController: UIViewController, context: Context) {}
     func makeCoordinator() -> Coordinator { Coordinator(onScan: onScan, onCancel: onCancel) }
     class Coordinator: NSObject, VNDocumentCameraViewControllerDelegate {
         let onScan: ([UIImage]) -> Void; let onCancel: () -> Void
         init(onScan: @escaping ([UIImage]) -> Void, onCancel: @escaping () -> Void) { self.onScan = onScan; self.onCancel = onCancel }
-        func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFinishWith scan: VNDocumentCameraScan) { var images: [UIImage] = []; for i in 0..<scan.pageCount { images.append(scan.imageOfPage(at: i)) }; onScan(images); controller.dismiss(animated: true) }
+        func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFinishWith scan: VNDocumentCameraScan) { var images: [UIImage] = []; for i in 0..<min(scan.pageCount, 200) { images.append(scan.imageOfPage(at: i).boardCappedForStorage()) }; onScan(images); controller.dismiss(animated: true) }
         func documentCameraViewControllerDidCancel(_ controller: VNDocumentCameraViewController) { onCancel(); controller.dismiss(animated: true) }
         func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFailWithError error: Error) { onCancel(); controller.dismiss(animated: true) }
     }
@@ -332,10 +342,16 @@ struct BoardCameraCapture: UIViewControllerRepresentable {
     
     func makeUIViewController(context: Context) -> UIImagePickerController {
         let picker = UIImagePickerController()
-        picker.sourceType = .camera
+        // بلا كاميرا متاحة (جهاز مقيّد) تقديم منتقي الكاميرا ينهار؛
+        // البديل الآمن مكتبة الصور بنفس callback.
+        if UIImagePickerController.isSourceTypeAvailable(.camera) {
+            picker.sourceType = .camera
+            picker.cameraCaptureMode = .photo
+            picker.cameraDevice = .rear
+        } else {
+            picker.sourceType = .photoLibrary
+        }
         picker.mediaTypes = [UTType.image.identifier]
-        picker.cameraCaptureMode = .photo
-        picker.cameraDevice = .rear
         picker.allowsEditing = false
         picker.delegate = context.coordinator
         return picker
@@ -795,7 +811,10 @@ final class AudioAnchorRecorder: ObservableObject {
         return folder
     }
 
-    func fileURL(for fileName: String) -> URL { folderURL.appendingPathComponent(fileName) }
+    func fileURL(for fileName: String) -> URL {
+        // اسم من نموذج محفوظ قد يحمل ../ فيخرج من مجلد المراسي.
+        folderURL.appendingPathComponent(URL(fileURLWithPath: fileName).lastPathComponent)
+    }
 
     /// يبدأ التسجيل أو يوقفه؛ عند الإيقاف يعيد اسم الملف لوضعه مرساةً على سطر.
     /// إصلاح الصوت على iPad: وضع .default (لا قياس خام هادئ)، إيقاف إلغاء الصدى/المعالجة،
@@ -813,8 +832,14 @@ final class AudioAnchorRecorder: ObservableObject {
             recorder = nil
             isRecording = false
             if let pendingFileName {
-                Self.normalizeWAV(at: fileURL(for: pendingFileName))
-                onFinished(pendingFileName)
+                // التطبيع يقرأ الملف كله ويعدّل كل عيّنة: كان على
+                // الخيط الرئيسي فيجمّد الواجهة مع تسجيل طويل.
+                let url = fileURL(for: pendingFileName)
+                let name = pendingFileName
+                DispatchQueue.global(qos: .userInitiated).async {
+                    Self.normalizeWAV(at: url)
+                    DispatchQueue.main.async { onFinished(name) }
+                }
             }
             pendingFileName = nil
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -878,7 +903,11 @@ final class AudioAnchorRecorder: ObservableObject {
 
     /// يرفع مستوى WAV PCM16 إلى ذروة 0.9 حتى يُسمع الصوت بوضوح حتى لو كان التسجيل هادئاً.
     private static func normalizeWAV(at url: URL) {
-        guard var data = try? Data(contentsOf: url), data.count > 44 else { return }
+        // تسجيل ضخم: تخطّي التطبيع بدل قراءة/نسخ مئات الميغابايت
+        // في الذاكرة (الصوت نفسه يبقى كما هو صالحاً للتشغيل).
+        let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard fileSize > 44, fileSize <= 64 * 1024 * 1024,
+              var data = try? Data(contentsOf: url), data.count > 44 else { return }
         // إيجاد مقطع data داخل ملف WAV
         var offset = 12
         var dataStart: Int?
@@ -1077,13 +1106,15 @@ struct BoardPhotoVideoImporter: UIViewControllerRepresentable {
 }
 
 /// تجميع نتائج متعددة مع الحفاظ على ترتيب الاختيار، بأمان عبر الخيوط.
+/// تُحفظ البيانات المضغوطة المصغّرة لا الصور المفكوكة: عشرات الصور
+/// عالية الدقة مفكوكة دفعة واحدة كانت تستدعي قتل الذاكرة.
 private final class BoardIndexedImageCollector {
-    private var storage: [Int: UIImage] = [:]
+    private var storage: [Int: Data] = [:]
     private let lock = NSLock()
 
-    func set(_ image: UIImage, at index: Int) {
+    func set(_ data: Data, at index: Int) {
         lock.lock()
-        storage[index] = image
+        storage[index] = data
         lock.unlock()
     }
 
@@ -1091,10 +1122,12 @@ private final class BoardIndexedImageCollector {
         lock.lock()
         defer { lock.unlock() }
         return storage.keys.sorted().compactMap { storage[$0] }
+            .compactMap { UIImage(data: $0) }
     }
 }
 
-/// منتقي صور متعدد (معرض)، بلا حدّ، يحافظ على ترتيب الاختيار.
+/// منتقي صور متعدد (معرض) يحافظ على ترتيب الاختيار، بسقف دفاعي
+/// ١٠٠ صورة وتحميل تسلسلي مصغّر حتى لا تنفجر الذاكرة.
 /// ما فشل تحميله يُتخطى، وإن فشل الكل يُستدعى onReject.
 struct BoardGalleryImporter: UIViewControllerRepresentable {
     let onPickImages: ([UIImage]) -> Void
@@ -1103,7 +1136,7 @@ struct BoardGalleryImporter: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> PHPickerViewController {
         var configuration = PHPickerConfiguration(photoLibrary: .shared())
         configuration.filter = .images
-        configuration.selectionLimit = 0
+        configuration.selectionLimit = 100
         configuration.preferredAssetRepresentationMode = .current
         let controller = PHPickerViewController(configuration: configuration)
         controller.delegate = context.coordinator
@@ -1130,18 +1163,30 @@ struct BoardGalleryImporter: UIViewControllerRepresentable {
             let pick = onPickImages
             let reject = onReject
             let collector = BoardIndexedImageCollector()
-            let group = DispatchGroup()
-            for (index, result) in results.enumerated() {
-                group.enter()
-                boardLoadPickedImage(from: result.itemProvider) { image in
-                    if let image { collector.set(image, at: index) }
-                    group.leave()
+            let providers = results.map(\.itemProvider)
+            // تسلسلياً صورةً صورة مع تصغير فوري وتحرير المفكوك، بدل
+            // تحميل الكل بالتوازي بكامل الدقة في الذاكرة.
+            func loadNext(_ index: Int) {
+                guard index < providers.count else {
+                    DispatchQueue.main.async {
+                        let images = collector.orderedImages
+                        if images.isEmpty { reject() } else { pick(images) }
+                    }
+                    return
+                }
+                boardLoadPickedImage(from: providers[index]) { image in
+                    if let image {
+                        let data: Data? = autoreleasepool {
+                            image.boardCappedForStorage().boardPNGData()
+                        }
+                        if let data { collector.set(data, at: index) }
+                    }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        loadNext(index + 1)
+                    }
                 }
             }
-            group.notify(queue: .main) {
-                let images = collector.orderedImages
-                if images.isEmpty { reject() } else { pick(images) }
-            }
+            loadNext(0)
         }
     }
 }
@@ -1155,11 +1200,15 @@ struct BoardVideoCameraCapture: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> UIImagePickerController {
         let picker = UIImagePickerController()
-        picker.sourceType = .camera
+        if UIImagePickerController.isSourceTypeAvailable(.camera) {
+            picker.sourceType = .camera
+            picker.cameraDevice = .rear
+            picker.videoQuality = .typeHigh
+        } else {
+            picker.sourceType = .photoLibrary
+        }
         picker.mediaTypes = [UTType.image.identifier, UTType.movie.identifier]
-        picker.cameraDevice = .rear
         picker.allowsEditing = false
-        picker.videoQuality = .typeHigh
         picker.delegate = context.coordinator
         return picker
     }

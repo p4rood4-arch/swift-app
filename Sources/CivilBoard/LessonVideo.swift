@@ -391,7 +391,9 @@ extension LessonVideoRecorder {
         var audioCursor = 0 // عينات أُرسلت حتى الآن
         let chunkSamples = Int(Self.sampleRate / 2)
 
-        func appendAudio(upTo seconds: Double) {
+        // async حتى لا يحجب انتظار الكاتب الخيط الرئيسي (usleep كان
+        // يجمّد الواجهة حتى ~٢٠ ثانية ويستدعي watchdog).
+        func appendAudio(upTo seconds: Double) async {
             guard seconds.isFinite else { return }
             let target = min(Int(min(max(seconds, 0), 300) * Self.sampleRate), audio.count)
             while audioCursor < target {
@@ -401,7 +403,7 @@ extension LessonVideoRecorder {
                     spins += 1
                     if writer.status == .failed || writer.status == .cancelled
                         || cancelRequested || spins > 4000 { return }
-                    usleep(5000)
+                    try? await Task.sleep(nanoseconds: 5_000_000)
                 }
                 let count = min(chunkSamples, target - audioCursor)
                 if count > 0, audioCursor >= 0, audioCursor + count <= audio.count,
@@ -417,7 +419,7 @@ extension LessonVideoRecorder {
         for frame in 0...frameCount {
             if cancelRequested { if writer.status == .writing { writer.cancelWriting() }; return }
             let time = Double(frame) / Self.fps
-            appendAudio(upTo: time + 0.5)
+            await appendAudio(upTo: time + 0.5)
             var spins = 0
             while !videoInput.isReadyForMoreMediaData {
                 spins += 1
@@ -426,7 +428,7 @@ extension LessonVideoRecorder {
                     throw MCPToolError(message: "فشلت كتابة الفيديو: \(writer.error?.localizedDescription ?? "")")
                 }
                 if cancelRequested { if writer.status == .writing { writer.cancelWriting() }; return }
-                usleep(5000)
+                try? await Task.sleep(nanoseconds: 5_000_000)
             }
             let image = Self.drawFrame(time: time, intro: intro, outro: outro, total: total,
                                        durations: durations, rects: rects, pageRect: pageRect,
@@ -439,13 +441,13 @@ extension LessonVideoRecorder {
                     throw MCPToolError(message: "فشلت كتابة الفيديو: \(writer.error?.localizedDescription ?? "")")
                 }
             }
-            if frame % 20 == 0 {
+            if frame % 5 == 0 {
                 progress = 0.25 + 0.7 * Double(frame) / Double(max(frameCount, 1))
                 statusMessage = "جارٍ مونتاج الفيديو… \(Int(progress * 100))٪"
                 await Task.yield()
             }
         }
-        appendAudio(upTo: total)
+        await appendAudio(upTo: total)
         guard writer.status == .writing else {
             throw MCPToolError(message: "لم يكتمل الفيديو: \(writer.error?.localizedDescription ?? "حالة \(writer.status.rawValue)")")
         }

@@ -28,7 +28,8 @@ enum MathRenderer {
     }()
 
     static func render(latex: String, fontSize: CGFloat) -> MathRendered {
-        let size: CGFloat = max(fontSize, 2)
+        // حجم NaN/ضخم كان ينهار في Int(size*100) وينتج قماشاً عملاقاً.
+        let size: CGFloat = BoardSafe.finite(fontSize, fallback: 12, min: 2, max: 200)
         let key: NSString = "\(Int((size * 100).rounded()))|\(latex)" as NSString
         if let hit = cache.object(forKey: key) { return hit }
 
@@ -36,13 +37,18 @@ enum MathRenderer {
         let box: MathBox = parser.parseAll()
 
         let pad: CGFloat = size * 0.06
-        let width: CGFloat = min(max(ceil(box.width + pad * 2), 1), 4000)
-        let height: CGFloat = min(max(ceil(box.ascent + box.descent + pad), 1), 2000)
-        let baseline: CGFloat = box.ascent + pad / 2
+        let rawWidth = ceil(box.width + pad * 2)
+        let rawHeight = ceil(box.ascent + box.descent + pad)
+        let width: CGFloat = rawWidth.isFinite ? min(max(rawWidth, 1), 4000) : 1
+        let height: CGFloat = rawHeight.isFinite ? min(max(rawHeight, 1), 2000) : 1
+        let baseline: CGFloat = BoardSafe.finite(box.ascent + pad / 2, fallback: height / 2,
+                                                 min: 0, max: height)
         let canvas = CGSize(width: width, height: height)
 
         let format = UIGraphicsImageRendererFormat.default()
-        format.scale = 4
+        // أطول ضلع بالبكسل ≤ ٤٠٠٠ (كان scale ثابت ٤ مع قماش
+        // ٤٠٠٠×٢٠٠٠ ينتج صورة ١٦٠٠٠×٨٠٠٠).
+        format.scale = min(4, max(4000 / max(width, height), 0.1))
         format.opaque = false
         let renderer = UIGraphicsImageRenderer(size: canvas, format: format)
         let image: UIImage = renderer.image { _ in
@@ -104,6 +110,9 @@ final class MathParser {
     private let chars: [Character]
     private var pos: Int = 0
     private let baseSize: CGFloat
+    /// عمق تداخل الأقواس/الكسور الحالي؛ بلا سقف كان LaTeX متداخل
+    /// آلاف المرات يفيض مكدس الاستدعاء وينهار التطبيق.
+    private var depth: Int = 0
 
     init(source: String, fontSize: CGFloat) {
         chars = Array(source.replacingOccurrences(of: "\u{00A0}", with: " "))
@@ -220,6 +229,13 @@ final class MathParser {
     }
 
     private func parseSequence(_ style: MathStyle, stopAt close: Character?, stopAtRight: Bool) -> MathBox {
+        guard depth < 64 else {
+            // تجاوز العمق: تخطّي بقية المدخل بدل التكرار الأعمق.
+            pos = chars.count
+            return MathBox.empty()
+        }
+        depth += 1
+        defer { depth -= 1 }
         var items: [Item] = []
         var safety: Int = 0
         while pos < chars.count && safety < 20000 {

@@ -6,6 +6,13 @@ import PencilKit
 import WebKit
 import Vision
 
+/// نانو ثانية آمنة لأي مدة نوم: NaN/inf/قيمة ضخمة في
+/// UInt64(seconds * 1e9) تنهار فوراً؛ تُثبّت هنا مركزياً.
+func boardSafeSleepNanoseconds(_ seconds: Double) -> UInt64 {
+    guard seconds.isFinite else { return 0 }
+    return UInt64(min(max(seconds, 0), 3600) * 1_000_000_000)
+}
+
 enum ClaudePhysicalSide { case left, right }
 
 extension ClaudeWindowState {
@@ -324,7 +331,7 @@ final class ClaudePointerState: ObservableObject {
     private func scheduleClear(id: UUID, persistent: Bool, seconds: Double) {
         if !persistent {
             Task { @MainActor in
-                try? await Task.sleep(nanoseconds: UInt64(max(seconds, 0.5) * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: boardSafeSleepNanoseconds(max(seconds, 0.5)))
                 if self.showID == id { self.clear() }
             }
         }
@@ -1786,16 +1793,37 @@ enum MCPTools {
     }
 
     static func intArg(_ args: [String: Any], _ key: String) -> Int? {
-        if let value = args[key] as? Int { return value }
-        if let value = args[key] as? Double { return Int(value) }
-        if let value = args[key] as? String { return Int(value) }
+        // Int(1e30/inf/NaN) ينهار فوراً؛ وسائط JSON قد تحملها.
+        if let value = args[key] as? Int {
+            return min(max(value, -1_000_000_000), 1_000_000_000)
+        }
+        if let value = args[key] as? Double {
+            guard value.isFinite else { return nil }
+            return Int(min(max(value, -1_000_000_000), 1_000_000_000))
+        }
+        if let value = args[key] as? String {
+            if let parsed = Int(value) {
+                return min(max(parsed, -1_000_000_000), 1_000_000_000)
+            }
+            if let parsed = Double(value), parsed.isFinite {
+                return Int(min(max(parsed, -1_000_000_000), 1_000_000_000))
+            }
+            return nil
+        }
         return nil
     }
 
     static func doubleArg(_ args: [String: Any], _ key: String) -> Double? {
-        if let value = args[key] as? Double { return value }
-        if let value = args[key] as? Int { return Double(value) }
-        if let value = args[key] as? String { return Double(value) }
+        // NaN/inf (من JSON أو سلسلة "inf"/"nan") لا تدخل هندسة/مدداً
+        // أبداً، والضخمة تُثبّت حتى لا تفيض تحويلات لاحقة.
+        func safe(_ value: Double) -> Double? {
+            value.isFinite ? min(max(value, -1e9), 1e9) : nil
+        }
+        if let value = args[key] as? Double { return safe(value) }
+        if let value = args[key] as? Int { return safe(Double(value)) }
+        if let value = args[key] as? String, let parsed = Double(value) {
+            return safe(parsed)
+        }
         return nil
     }
 
@@ -2149,7 +2177,7 @@ enum MCPTools {
         sequenceTask?.cancel()
         let total = steps.reduce(0) { $0 + $1.seconds }
         sequenceTask = Task { @MainActor in
-            if startDelay > 0 { try? await Task.sleep(nanoseconds: UInt64(startDelay * 1_000_000_000)) }
+            if startDelay > 0 { try? await Task.sleep(nanoseconds: boardSafeSleepNanoseconds(startDelay)) }
             // مواعيد مطلقة: تأخّر خطوة لا يتراكم على بقية الشرح.
             let sequenceStart = Date()
             var cumulative = 0.0
@@ -2163,7 +2191,7 @@ enum MCPTools {
                 let wait = sequenceStart.addingTimeInterval(cumulative)
                     .timeIntervalSinceNow
                 if wait > 0 {
-                    try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                    try? await Task.sleep(nanoseconds: boardSafeSleepNanoseconds(wait))
                 }
             }
         }

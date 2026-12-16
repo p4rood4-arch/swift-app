@@ -7,6 +7,48 @@ extension Notification.Name {
     static let civilBoardInsertTable = Notification.Name("CivilBoard.InsertTable")
 }
 
+// MARK: - Crash guards (حواجز انهيار)
+
+/// تثبيت دفاعي لكل قيمة هندسية/عددية قادمة من ملف محفوظ أو MCP أو
+/// حساب واجهة: NaN/inf/قيم ضخمة في frame أو خط أو Int(...) تنهار
+/// فوراً في UIKit/Swift، فتُستبدل هنا بقيمة آمنة دون أي تغيير
+/// للقيم الطبيعية (المجالات أوسع بكثير من أي صفحة/عنصر حقيقي).
+enum BoardSafe {
+    static func finite(_ value: CGFloat, fallback: CGFloat,
+                       min lower: CGFloat, max upper: CGFloat) -> CGFloat {
+        guard value.isFinite else { return fallback }
+        return Swift.min(Swift.max(value, lower), upper)
+    }
+    /// إحداثي موضع داخل/حول صفحة.
+    static func coord(_ value: CGFloat, fallback: CGFloat = 0) -> CGFloat {
+        finite(value, fallback: fallback, min: -20_000, max: 20_000)
+    }
+    /// بُعد (عرض/ارتفاع) موجب بسقف آمن للرسم والتخطيط.
+    static func extent(_ value: CGFloat, fallback: CGFloat, min lower: CGFloat = 1) -> CGFloat {
+        finite(value, fallback: fallback, min: lower, max: 20_000)
+    }
+    static func fontSize(_ value: CGFloat, fallback: CGFloat = PageMetrics.fontSize) -> CGFloat {
+        finite(value, fallback: fallback, min: 4, max: 200)
+    }
+    static func spacing(_ value: CGFloat, fallback: CGFloat = 1.5) -> CGFloat {
+        finite(value, fallback: fallback, min: 0.5, max: 4)
+    }
+    static func rect(_ rect: CGRect, minWidth: CGFloat = 1, minHeight: CGFloat = 1) -> CGRect {
+        let s = rect.standardized
+        return CGRect(x: coord(s.minX), y: coord(s.minY),
+                      width: extent(s.width, fallback: minWidth, min: minWidth),
+                      height: extent(s.height, fallback: minHeight, min: minHeight))
+    }
+    /// عدد صحيح آمن من أي CGFloat/Double (بديل Int(...) الذي ينهار مع NaN/inf/الفائض).
+    static func int(_ value: CGFloat, fallback: Int = 0,
+                    min lower: Int = -1_000_000, max upper: Int = 1_000_000) -> Int {
+        guard value.isFinite else { return fallback }
+        let clamped = Swift.min(Swift.max(value, CGFloat(lower)), CGFloat(upper))
+        return Swift.min(Swift.max(Int(clamped), lower), upper)
+    }
+}
+
+
 enum BoardTool: String, Codable, CaseIterable, Identifiable {
     case none
     case select
@@ -49,12 +91,32 @@ struct PageMargins: Codable, Equatable {
          bottom: CGFloat = PageMetrics.marginBottom,
          left: CGFloat = PageMetrics.marginLeft,
          right: CGFloat = PageMetrics.marginRight) {
-        self.top = max(top, 0)
-        self.bottom = max(bottom, 0)
-        self.left = max(left, 0)
-        self.right = max(right, 0)
+        self.top = BoardSafe.finite(top, fallback: PageMetrics.marginTop, min: 0, max: 2_000)
+        self.bottom = BoardSafe.finite(bottom, fallback: PageMetrics.marginBottom, min: 0, max: 2_000)
+        self.left = BoardSafe.finite(left, fallback: PageMetrics.marginLeft, min: 0, max: 2_000)
+        self.right = BoardSafe.finite(right, fallback: PageMetrics.marginRight, min: 0, max: 2_000)
     }
-    
+
+    private enum CodingKeys: String, CodingKey { case top, bottom, left, right }
+
+    // فك الترميز الاصطناعي كان يتجاوز init فيدخل هامش سالب/ضخم يفسد
+    // writableRect؛ هنا نفس تثبيت init تماماً (توافق رجعي كامل).
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(top: try c.decodeIfPresent(CGFloat.self, forKey: .top) ?? PageMetrics.marginTop,
+                  bottom: try c.decodeIfPresent(CGFloat.self, forKey: .bottom) ?? PageMetrics.marginBottom,
+                  left: try c.decodeIfPresent(CGFloat.self, forKey: .left) ?? PageMetrics.marginLeft,
+                  right: try c.decodeIfPresent(CGFloat.self, forKey: .right) ?? PageMetrics.marginRight)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(top, forKey: .top)
+        try c.encode(bottom, forKey: .bottom)
+        try c.encode(left, forKey: .left)
+        try c.encode(right, forKey: .right)
+    }
+
     static let `default` = PageMargins()
     
     var horizontalInsets: CGFloat { left + right }
@@ -129,6 +191,9 @@ enum PageNumberFormat: String, Codable, CaseIterable, Identifiable {
             return "\(value)"
         case .lowerRoman:
             guard value >= 1 else { return "\(value)" }
+            // قيمة ضخمة (ملف تالف/MCP) كانت تبني سلسلة رومانية بملايين
+            // الحروف في حلقة while؛ فوق هذا الحد يُعرض الرقم كما هو.
+            guard value <= 9999 else { return "\(value)" }
             let table: [(Int, String)] = [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"),
                                           (100, "c"), (90, "xc"), (50, "l"), (40, "xl"),
                                           (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")]
@@ -168,7 +233,7 @@ struct PageNumberingSettings: Codable, Equatable {
          showsOnFirstPage: Bool = true) {
         self.isVisible = isVisible
         self.format = format
-        self.startAt = startAt
+        self.startAt = min(max(startAt, -100_000), 100_000)
         self.showsOnFirstPage = showsOnFirstPage
     }
 
@@ -177,7 +242,8 @@ struct PageNumberingSettings: Codable, Equatable {
     func label(pageIndex: Int) -> String? {
         guard isVisible, pageIndex >= 0 else { return nil }
         if pageIndex == 0, !showsOnFirstPage { return nil }
-        return format.label(for: startAt + pageIndex)
+        // startAt مثبّت عند الإنشاء/الفك، والجمع هنا لا يفيض أبداً.
+        return format.label(for: min(max(startAt, -100_000), 100_000) + min(pageIndex, 100_000))
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -188,7 +254,7 @@ struct PageNumberingSettings: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         isVisible = try c.decodeIfPresent(Bool.self, forKey: .isVisible) ?? true
         format = try c.decodeIfPresent(PageNumberFormat.self, forKey: .format) ?? .decimal
-        startAt = try c.decodeIfPresent(Int.self, forKey: .startAt) ?? 1
+        startAt = min(max(try c.decodeIfPresent(Int.self, forKey: .startAt) ?? 1, -100_000), 100_000)
         showsOnFirstPage = try c.decodeIfPresent(Bool.self, forKey: .showsOnFirstPage) ?? true
     }
 
@@ -211,7 +277,7 @@ struct Highlight: Identifiable, Codable, Equatable {
     
     init(id: UUID = UUID(), rawRect: CGRect, color: UIColor) {
         self.id = id
-        let s = rawRect.standardized
+        let s = BoardSafe.rect(rawRect)
         x = s.minX
         y = s.minY
         w = s.width
@@ -223,11 +289,33 @@ struct Highlight: Identifiable, Codable, Equatable {
     var color: UIColor { UIColor(hex: colorHex) ?? .hlYellow }
     
     mutating func setRect(_ newRect: CGRect) {
-        let s = newRect.standardized
+        let s = BoardSafe.rect(newRect)
         x = s.minX
         y = s.minY
         w = s.width
         h = s.height
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, x, y, w, h, colorHex }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        x = BoardSafe.coord(try c.decodeIfPresent(CGFloat.self, forKey: .x) ?? 0)
+        y = BoardSafe.coord(try c.decodeIfPresent(CGFloat.self, forKey: .y) ?? 0)
+        w = BoardSafe.extent(try c.decodeIfPresent(CGFloat.self, forKey: .w) ?? 1, fallback: 1)
+        h = BoardSafe.extent(try c.decodeIfPresent(CGFloat.self, forKey: .h) ?? 1, fallback: 1)
+        colorHex = try c.decodeIfPresent(String.self, forKey: .colorHex) ?? ""
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(x, forKey: .x)
+        try c.encode(y, forKey: .y)
+        try c.encode(w, forKey: .w)
+        try c.encode(h, forKey: .h)
+        try c.encode(colorHex, forKey: .colorHex)
     }
 }
 
@@ -243,25 +331,36 @@ struct BoardImage: Identifiable, Codable, Equatable {
     
     init(id: UUID = UUID(), x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat, pngData: Data, rotation: Double = 0, cropRect: CGRect? = nil) {
         self.id = id
-        self.x = x
-        self.y = y
-        self.w = max(w, 1)
-        self.h = max(h, 1)
+        self.x = BoardSafe.coord(x)
+        self.y = BoardSafe.coord(y)
+        self.w = BoardSafe.extent(w, fallback: 1)
+        self.h = BoardSafe.extent(h, fallback: 1)
         self.pngData = pngData
-        self.rotation = rotation
-        self.cropRect = cropRect
+        self.rotation = rotation.isFinite ? min(max(rotation, -3600), 3600) : 0
+        self.cropRect = cropRect.map { Self.sanitizedCrop($0) }
     }
-    
+
     init(id: UUID = UUID(), rect: CGRect, pngData: Data, rotation: Double = 0, cropRect: CGRect? = nil) {
-        let s = rect.standardized
+        let s = BoardSafe.rect(rect)
         self.id = id
         x = s.minX
         y = s.minY
-        w = max(s.width, 1)
-        h = max(s.height, 1)
+        w = s.width
+        h = s.height
         self.pngData = pngData
-        self.rotation = rotation
-        self.cropRect = cropRect
+        self.rotation = rotation.isFinite ? min(max(rotation, -3600), 3600) : 0
+        self.cropRect = cropRect.map { Self.sanitizedCrop($0) }
+    }
+
+    /// قصّ نسبي (٠...١) دائماً: NaN/خارج المجال كان ينتج pixelRect
+    /// غير صالح عند القصّ الفعلي.
+    static func sanitizedCrop(_ crop: CGRect) -> CGRect {
+        let s = crop.standardized
+        let x = BoardSafe.finite(s.minX, fallback: 0, min: 0, max: 1)
+        let y = BoardSafe.finite(s.minY, fallback: 0, min: 0, max: 1)
+        let w = BoardSafe.finite(s.width, fallback: 1, min: 0.001, max: 1)
+        let h = BoardSafe.finite(s.height, fallback: 1, min: 0.001, max: 1)
+        return CGRect(x: min(x, 1 - w), y: min(y, 1 - h), width: w, height: h)
     }
     
     var rect: CGRect { CGRect(x: x, y: y, width: w, height: h).standardized }
@@ -277,6 +376,7 @@ struct BoardImage: Identifiable, Codable, Equatable {
     
     private func croppedCopy(of original: UIImage, cropRect: CGRect) -> UIImage? {
         guard let cgImage = original.cgImage else { return original }
+        let cropRect = Self.sanitizedCrop(cropRect)
         let pixelRect = CGRect(
             x: cropRect.minX * CGFloat(cgImage.width),
             y: cropRect.minY * CGFloat(cgImage.height),
@@ -287,16 +387,19 @@ struct BoardImage: Identifiable, Codable, Equatable {
         return UIImage(cgImage: cropped, scale: original.scale, orientation: original.imageOrientation)
     }
     
-    var aspectRatio: CGFloat { h > 0 ? w / h : 1 }
-    
-    mutating func setRect(_ newRect: CGRect) {
-        let s = newRect.standardized
-        x = s.minX
-        y = s.minY
-        w = max(s.width, 1)
-        h = max(s.height, 1)
+    var aspectRatio: CGFloat {
+        guard w.isFinite, h.isFinite, h > 0 else { return 1 }
+        return min(max(w / h, 0.01), 100)
     }
     
+    mutating func setRect(_ newRect: CGRect) {
+        let s = BoardSafe.rect(newRect)
+        x = s.minX
+        y = s.minY
+        w = s.width
+        h = s.height
+    }
+
     private enum CodingKeys: String, CodingKey {
         case id, x, y, w, h, pngData, jpegData, rotation, cropRect
     }
@@ -304,18 +407,19 @@ struct BoardImage: Identifiable, Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        x = try c.decode(CGFloat.self, forKey: .x)
-        y = try c.decode(CGFloat.self, forKey: .y)
-        w = max(try c.decode(CGFloat.self, forKey: .w), 1)
-        h = max(try c.decode(CGFloat.self, forKey: .h), 1)
+        x = BoardSafe.coord(try c.decode(CGFloat.self, forKey: .x))
+        y = BoardSafe.coord(try c.decode(CGFloat.self, forKey: .y))
+        w = BoardSafe.extent(try c.decode(CGFloat.self, forKey: .w), fallback: 1)
+        h = BoardSafe.extent(try c.decode(CGFloat.self, forKey: .h), fallback: 1)
         if let png = try c.decodeIfPresent(Data.self, forKey: .pngData) {
             pngData = png
         } else {
             let legacy = try c.decode(Data.self, forKey: .jpegData)
             pngData = UIImage(data: legacy)?.boardPNGData() ?? legacy
         }
-        rotation = try c.decodeIfPresent(Double.self, forKey: .rotation) ?? 0
-        cropRect = try c.decodeIfPresent(CGRect.self, forKey: .cropRect)
+        let rawRotation = try c.decodeIfPresent(Double.self, forKey: .rotation) ?? 0
+        rotation = rawRotation.isFinite ? min(max(rawRotation, -3600), 3600) : 0
+        cropRect = try c.decodeIfPresent(CGRect.self, forKey: .cropRect).map { Self.sanitizedCrop($0) }
     }
     
     func encode(to encoder: Encoder) throws {
@@ -366,24 +470,77 @@ struct TextStyleRun: Codable, Equatable {
     var fontName: String?
     var fontSize: CGFloat?
 
-    var range: NSRange { NSRange(location: max(location, 0), length: max(length, 0)) }
+    var range: NSRange {
+        // سقف يمنع فيض NSMaxRange مع قيم ملف تالف قريبة من Int.max.
+        NSRange(location: min(max(location, 0), 10_000_000),
+                length: min(max(length, 0), 10_000_000))
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case location, length, isBold, isItalic, isUnderlined, isStrikethrough, colorHex, fontName, fontSize
+    }
+
+    init(location: Int, length: Int, isBold: Bool? = nil, isItalic: Bool? = nil,
+         isUnderlined: Bool? = nil, isStrikethrough: Bool? = nil,
+         colorHex: String? = nil, fontName: String? = nil, fontSize: CGFloat? = nil) {
+        self.location = min(max(location, 0), 10_000_000)
+        self.length = min(max(length, 0), 10_000_000)
+        self.isBold = isBold
+        self.isItalic = isItalic
+        self.isUnderlined = isUnderlined
+        self.isStrikethrough = isStrikethrough
+        self.colorHex = colorHex
+        self.fontName = fontName
+        self.fontSize = fontSize.map { BoardSafe.fontSize($0) }
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        location = min(max(try c.decodeIfPresent(Int.self, forKey: .location) ?? 0, 0), 10_000_000)
+        length = min(max(try c.decodeIfPresent(Int.self, forKey: .length) ?? 0, 0), 10_000_000)
+        isBold = try c.decodeIfPresent(Bool.self, forKey: .isBold)
+        isItalic = try c.decodeIfPresent(Bool.self, forKey: .isItalic)
+        isUnderlined = try c.decodeIfPresent(Bool.self, forKey: .isUnderlined)
+        isStrikethrough = try c.decodeIfPresent(Bool.self, forKey: .isStrikethrough)
+        colorHex = try c.decodeIfPresent(String.self, forKey: .colorHex)
+        fontName = try c.decodeIfPresent(String.self, forKey: .fontName)
+        fontSize = try c.decodeIfPresent(CGFloat.self, forKey: .fontSize).map { BoardSafe.fontSize($0) }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(location, forKey: .location)
+        try c.encode(length, forKey: .length)
+        try c.encodeIfPresent(isBold, forKey: .isBold)
+        try c.encodeIfPresent(isItalic, forKey: .isItalic)
+        try c.encodeIfPresent(isUnderlined, forKey: .isUnderlined)
+        try c.encodeIfPresent(isStrikethrough, forKey: .isStrikethrough)
+        try c.encodeIfPresent(colorHex, forKey: .colorHex)
+        try c.encodeIfPresent(fontName, forKey: .fontName)
+        try c.encodeIfPresent(fontSize, forKey: .fontSize)
+    }
 
     /// يزيح المجالات بعد استبدال نص (إدراج/حذف) حتى يبقى التنسيق على حروفه.
     static func adjusted(_ runs: [TextStyleRun], replacing range: NSRange, withLength newLength: Int) -> [TextStyleRun] {
-        let delta = newLength - range.length
+        // مجالات مثبّتة السقف أولاً: location+length الخام قد يفيض.
+        let safeRange = NSRange(location: min(max(range.location, 0), 10_000_000),
+                                length: min(max(range.length, 0), 10_000_000))
+        let delta = min(max(newLength, 0), 10_000_000) - safeRange.length
         var result: [TextStyleRun] = []
         for var run in runs {
+            run.location = min(max(run.location, 0), 10_000_000)
+            run.length = min(max(run.length, 0), 10_000_000)
             let start = run.location
             let end = run.location + run.length
-            if end <= range.location {
+            if end <= safeRange.location {
                 result.append(run)
-            } else if start >= NSMaxRange(range) {
-                run.location += delta
+            } else if start >= NSMaxRange(safeRange) {
+                run.location = min(max(start + delta, 0), 10_000_000)
                 result.append(run)
             } else {
                 // تداخل مع الجزء المستبدَل: نقصّ ما حُذف ونبقي الباقي.
-                let keepBefore = max(min(end, range.location) - start, 0)
-                let keepAfterStart = max(start, NSMaxRange(range))
+                let keepBefore = max(min(end, safeRange.location) - start, 0)
+                let keepAfterStart = max(start, NSMaxRange(safeRange))
                 let keepAfter = max(end - keepAfterStart, 0)
                 if keepBefore > 0 {
                     var before = run
@@ -392,7 +549,7 @@ struct TextStyleRun: Codable, Equatable {
                 }
                 if keepAfter > 0 {
                     var after = run
-                    after.location = keepAfterStart + delta
+                    after.location = min(max(keepAfterStart + delta, 0), 10_000_000)
                     after.length = keepAfter
                     result.append(after)
                 }
@@ -413,12 +570,32 @@ struct AudioAnchor: Identifiable, Codable, Equatable {
     init(id: UUID = UUID(), fileName: String, x: CGFloat, y: CGFloat, createdAt: Date = Date()) {
         self.id = id
         self.fileName = fileName
-        self.x = x
-        self.y = y
+        self.x = BoardSafe.coord(x)
+        self.y = BoardSafe.coord(y)
         self.createdAt = createdAt
     }
 
-    var point: CGPoint { CGPoint(x: x, y: y) }
+    var point: CGPoint { CGPoint(x: BoardSafe.coord(x), y: BoardSafe.coord(y)) }
+
+    private enum CodingKeys: String, CodingKey { case id, fileName, x, y, createdAt }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        fileName = try c.decodeIfPresent(String.self, forKey: .fileName) ?? ""
+        x = BoardSafe.coord(try c.decodeIfPresent(CGFloat.self, forKey: .x) ?? 0)
+        y = BoardSafe.coord(try c.decodeIfPresent(CGFloat.self, forKey: .y) ?? 0)
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(fileName, forKey: .fileName)
+        try c.encode(x, forKey: .x)
+        try c.encode(y, forKey: .y)
+        try c.encode(createdAt, forKey: .createdAt)
+    }
 }
 
 /// فيديو مضمّن في الصفحة: الملف نفسه في Documents/CivilBoard/Videos
@@ -433,34 +610,34 @@ struct BoardVideo: Identifiable, Codable, Equatable {
     var createdAt: Date
 
     init(id: UUID = UUID(), fileName: String, rect: CGRect, createdAt: Date = Date()) {
-        let s = rect.standardized
+        let s = BoardSafe.rect(rect, minWidth: 30, minHeight: 30)
         self.id = id
         self.fileName = fileName
         x = s.minX
         y = s.minY
-        w = max(s.width, 30)
-        h = max(s.height, 30)
+        w = s.width
+        h = s.height
         self.createdAt = createdAt
     }
 
     init(id: UUID = UUID(), fileName: String, x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat, createdAt: Date = Date()) {
         self.id = id
         self.fileName = fileName
-        self.x = x
-        self.y = y
-        self.w = max(w, 30)
-        self.h = max(h, 30)
+        self.x = BoardSafe.coord(x)
+        self.y = BoardSafe.coord(y)
+        self.w = BoardSafe.extent(w, fallback: 30, min: 30)
+        self.h = BoardSafe.extent(h, fallback: 30, min: 30)
         self.createdAt = createdAt
     }
 
     var rect: CGRect { CGRect(x: x, y: y, width: w, height: h).standardized }
 
     mutating func setRect(_ newRect: CGRect) {
-        let s = newRect.standardized
+        let s = BoardSafe.rect(newRect, minWidth: 30, minHeight: 30)
         x = s.minX
         y = s.minY
-        w = max(s.width, 30)
-        h = max(s.height, 30)
+        w = s.width
+        h = s.height
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -471,10 +648,10 @@ struct BoardVideo: Identifiable, Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         fileName = try c.decodeIfPresent(String.self, forKey: .fileName) ?? ""
-        x = try c.decodeIfPresent(CGFloat.self, forKey: .x) ?? 0
-        y = try c.decodeIfPresent(CGFloat.self, forKey: .y) ?? 0
-        w = max(try c.decodeIfPresent(CGFloat.self, forKey: .w) ?? 30, 30)
-        h = max(try c.decodeIfPresent(CGFloat.self, forKey: .h) ?? 30, 30)
+        x = BoardSafe.coord(try c.decodeIfPresent(CGFloat.self, forKey: .x) ?? 0)
+        y = BoardSafe.coord(try c.decodeIfPresent(CGFloat.self, forKey: .y) ?? 0)
+        w = BoardSafe.extent(try c.decodeIfPresent(CGFloat.self, forKey: .w) ?? 30, fallback: 30, min: 30)
+        h = BoardSafe.extent(try c.decodeIfPresent(CGFloat.self, forKey: .h) ?? 30, fallback: 30, min: 30)
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
     }
 
@@ -511,7 +688,7 @@ struct BoardText: Identifiable, Codable, Equatable {
     init(id: UUID = UUID(), text: String, rect: CGRect, languageCode: String, fontSize: CGFloat = PageMetrics.fontSize,
          isBold: Bool = false, isItalic: Bool = false, isUnderlined: Bool = false, isStrikethrough: Bool = false,
          alignment: BoardTextAlignment = .natural, forceRightToLeft: Bool? = nil, styleRuns: [TextStyleRun] = [], fontName: String? = nil) {
-        let s = rect.standardized
+        let s = BoardSafe.rect(rect)
         self.id = id
         self.text = text
         x = s.minX
@@ -519,7 +696,7 @@ struct BoardText: Identifiable, Codable, Equatable {
         w = s.width
         h = s.height
         self.languageCode = languageCode
-        self.fontSize = fontSize
+        self.fontSize = BoardSafe.fontSize(fontSize)
         self.isBold = isBold
         self.isItalic = isItalic
         self.isUnderlined = isUnderlined
@@ -558,6 +735,7 @@ struct BoardText: Identifiable, Codable, Equatable {
     /// الحجم هو fontSize نفسه بلا أي معامل تصحيح، فلا يتغيّر موضع
     /// الصندوق ولا قياساته؛ العريض بالوزن والمائل بـ symbolic traits.
     static func defaultSystemFont(size: CGFloat, isBold: Bool, isItalic: Bool) -> UIFont {
+        let size = BoardSafe.fontSize(size)
         let base = UIFont.systemFont(ofSize: size, weight: isBold ? .bold : .regular)
         guard isItalic else { return base }
         return applyingTraits(to: base, size: size, isBold: isBold, isItalic: true)
@@ -567,6 +745,7 @@ struct BoardText: Identifiable, Codable, Equatable {
     /// إن لم يدعم الخط التركيبة المطلوبة يرجع الخط نفسه بالحجم المطلوب
     /// (لا خط بديل آخر) حتى يبقى الشكل والحجم ثابتين قدر الإمكان.
     static func applyingTraits(to base: UIFont, size: CGFloat, isBold: Bool, isItalic: Bool) -> UIFont {
+        let size = BoardSafe.fontSize(size)
         var traits = base.fontDescriptor.symbolicTraits
         if isBold { traits.insert(.traitBold) } else { traits.remove(.traitBold) }
         if isItalic { traits.insert(.traitItalic) } else { traits.remove(.traitItalic) }
@@ -577,8 +756,9 @@ struct BoardText: Identifiable, Codable, Equatable {
     }
 
     var font: UIFont {
-        if let fontName, let named = UIFont(name: fontName, size: fontSize) { return named }
-        return Self.defaultSystemFont(size: fontSize, isBold: isBold, isItalic: isItalic)
+        let size = BoardSafe.fontSize(fontSize)
+        if let fontName, let named = UIFont(name: fontName, size: size) { return named }
+        return Self.defaultSystemFont(size: size, isBold: isBold, isItalic: isItalic)
     }
     
     func draw(lineSpacing: CGFloat = 1.5) {
@@ -593,7 +773,8 @@ struct BoardText: Identifiable, Codable, Equatable {
             guard range.length > 0 else { continue }
             let bold = run.isBold ?? isBold
             let italic = run.isItalic ?? isItalic
-            let size = (run.fontSize ?? fontSize) * lineSpacing / 1.5
+            let size = BoardSafe.fontSize(
+                BoardSafe.fontSize(run.fontSize ?? fontSize) * BoardSafe.spacing(lineSpacing) / 1.5)
             if let fontName = run.fontName, let named = UIFont(name: fontName, size: size) {
                 // خط صريح للجزء: يبقى كما هو.
                 styled.addAttribute(.font, value: named, range: range)
@@ -620,13 +801,13 @@ struct BoardText: Identifiable, Codable, Equatable {
     }
     
     mutating func setRect(_ newRect: CGRect) {
-        let s = newRect.standardized
+        let s = BoardSafe.rect(newRect)
         x = s.minX
         y = s.minY
         w = s.width
         h = s.height
     }
-    
+
     private enum CodingKeys: String, CodingKey {
         case id, text, x, y, w, h, languageCode, fontSize, isBold, isItalic, isUnderlined, isStrikethrough, alignment, forceRightToLeft, styleRuns, fontName
     }
@@ -635,12 +816,12 @@ struct BoardText: Identifiable, Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
-        x = try c.decodeIfPresent(CGFloat.self, forKey: .x) ?? 0
-        y = try c.decodeIfPresent(CGFloat.self, forKey: .y) ?? 0
-        w = try c.decodeIfPresent(CGFloat.self, forKey: .w) ?? 200
-        h = try c.decodeIfPresent(CGFloat.self, forKey: .h) ?? 40
+        x = BoardSafe.coord(try c.decodeIfPresent(CGFloat.self, forKey: .x) ?? 0)
+        y = BoardSafe.coord(try c.decodeIfPresent(CGFloat.self, forKey: .y) ?? 0)
+        w = BoardSafe.extent(try c.decodeIfPresent(CGFloat.self, forKey: .w) ?? 200, fallback: 200)
+        h = BoardSafe.extent(try c.decodeIfPresent(CGFloat.self, forKey: .h) ?? 40, fallback: 40)
         languageCode = try c.decodeIfPresent(String.self, forKey: .languageCode) ?? "en-US"
-        fontSize = try c.decodeIfPresent(CGFloat.self, forKey: .fontSize) ?? PageMetrics.fontSize
+        fontSize = BoardSafe.fontSize(try c.decodeIfPresent(CGFloat.self, forKey: .fontSize) ?? PageMetrics.fontSize)
         isBold = try c.decodeIfPresent(Bool.self, forKey: .isBold) ?? false
         isItalic = try c.decodeIfPresent(Bool.self, forKey: .isItalic) ?? false
         isUnderlined = try c.decodeIfPresent(Bool.self, forKey: .isUnderlined) ?? false
@@ -704,7 +885,10 @@ struct BoardPageBackground: Codable, Equatable {
     
     var image: UIImage? {
         guard let imageData else { return nil }
-        return UIImage(data: imageData)
+        // كانت تُفكّ كاملة عند كل بناء واجهة (قائمة صفحات/مكتبة)؛
+        // الكاش بمفتاح رخيص من محتوى البيانات نفسها فلا تعرض قديمة.
+        let data = imageData
+        return RenderCache.shared.image("bg-\(data.cheapKey)") { UIImage(data: data) }
     }
 }
 
@@ -785,14 +969,40 @@ struct BoardShapeObject: Identifiable, Codable, Equatable {
     var fillHex: String?
     init(id: UUID = UUID(), kind: BoardShapeKind, rect: CGRect, strokeHex: String? = nil, fillHex: String? = nil) {
         self.id = id; self.kind = kind
-        let r = rect.standardized
+        let r = BoardSafe.rect(rect)
         x = r.minX; y = r.minY; w = r.width; h = r.height
         self.strokeHex = strokeHex; self.fillHex = fillHex
     }
     var rect: CGRect { CGRect(x: x, y: y, width: w, height: h).standardized }
     mutating func setRect(_ rect: CGRect) {
-        let r = rect.standardized
-        x = r.minX; y = r.minY; w = max(r.width, 12); h = max(r.height, 12)
+        let r = BoardSafe.rect(rect, minWidth: 12, minHeight: 12)
+        x = r.minX; y = r.minY; w = r.width; h = r.height
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, kind, x, y, w, h, strokeHex, fillHex }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        kind = try c.decodeIfPresent(BoardShapeKind.self, forKey: .kind) ?? .rectangle
+        x = BoardSafe.coord(try c.decodeIfPresent(CGFloat.self, forKey: .x) ?? 0)
+        y = BoardSafe.coord(try c.decodeIfPresent(CGFloat.self, forKey: .y) ?? 0)
+        w = BoardSafe.extent(try c.decodeIfPresent(CGFloat.self, forKey: .w) ?? 12, fallback: 12)
+        h = BoardSafe.extent(try c.decodeIfPresent(CGFloat.self, forKey: .h) ?? 12, fallback: 12)
+        strokeHex = try c.decodeIfPresent(String.self, forKey: .strokeHex)
+        fillHex = try c.decodeIfPresent(String.self, forKey: .fillHex)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(x, forKey: .x)
+        try c.encode(y, forKey: .y)
+        try c.encode(w, forKey: .w)
+        try c.encode(h, forKey: .h)
+        try c.encodeIfPresent(strokeHex, forKey: .strokeHex)
+        try c.encodeIfPresent(fillHex, forKey: .fillHex)
     }
 }
 
@@ -803,15 +1013,15 @@ enum BoardTableFormatPreferences {
     private static let lineSpacingKey = "CivilBoard.Table.LineSpacing"
     static var fontSize: CGFloat {
         let saved = UserDefaults.standard.double(forKey: fontSizeKey)
-        return saved > 0 ? min(max(CGFloat(saved), 8), 36) : PageMetrics.fontSize
+        return saved.isFinite && saved > 0 ? min(max(CGFloat(saved), 8), 36) : PageMetrics.fontSize
     }
     static var lineSpacing: CGFloat {
         let saved = UserDefaults.standard.double(forKey: lineSpacingKey)
-        return saved > 0 ? min(max(CGFloat(saved), 1), 2.5) : PageMetrics.lineSpacingMultiplier
+        return saved.isFinite && saved > 0 ? min(max(CGFloat(saved), 1), 2.5) : PageMetrics.lineSpacingMultiplier
     }
     static func save(fontSize: CGFloat, lineSpacing: CGFloat) {
-        UserDefaults.standard.set(Double(min(max(fontSize, 8), 36)), forKey: fontSizeKey)
-        UserDefaults.standard.set(Double(min(max(lineSpacing, 1), 2.5)), forKey: lineSpacingKey)
+        UserDefaults.standard.set(Double(BoardSafe.finite(fontSize, fallback: PageMetrics.fontSize, min: 8, max: 36)), forKey: fontSizeKey)
+        UserDefaults.standard.set(Double(BoardSafe.finite(lineSpacing, fallback: PageMetrics.lineSpacingMultiplier, min: 1, max: 2.5)), forKey: lineSpacingKey)
     }
 }
 
@@ -826,9 +1036,29 @@ struct BoardTableCellImage: Codable, Equatable {
     var textAbove: String
     init(fileName: String, aspectRatio: CGFloat, widthFraction: CGFloat = 0.92, textAbove: String = "") {
         self.fileName = fileName
-        self.aspectRatio = max(aspectRatio, 0.05)
-        self.widthFraction = min(max(widthFraction, 0.3), 1)
+        self.aspectRatio = BoardSafe.finite(aspectRatio, fallback: 1, min: 0.05, max: 20)
+        self.widthFraction = BoardSafe.finite(widthFraction, fallback: 0.92, min: 0.3, max: 1)
         self.textAbove = textAbove
+    }
+
+    private enum CodingKeys: String, CodingKey { case fileName, aspectRatio, widthFraction, textAbove }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fileName = try c.decodeIfPresent(String.self, forKey: .fileName) ?? ""
+        aspectRatio = BoardSafe.finite(try c.decodeIfPresent(CGFloat.self, forKey: .aspectRatio) ?? 1,
+                                       fallback: 1, min: 0.05, max: 20)
+        widthFraction = BoardSafe.finite(try c.decodeIfPresent(CGFloat.self, forKey: .widthFraction) ?? 0.92,
+                                         fallback: 0.92, min: 0.3, max: 1)
+        textAbove = try c.decodeIfPresent(String.self, forKey: .textAbove) ?? ""
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(fileName, forKey: .fileName)
+        try c.encode(aspectRatio, forKey: .aspectRatio)
+        try c.encode(widthFraction, forKey: .widthFraction)
+        try c.encode(textAbove, forKey: .textAbove)
     }
     var image: UIImage? {
         let name = fileName
@@ -849,7 +1079,8 @@ enum BoardTableImageStore {
     /// يصغّر الصورة (حد ١٦٠٠) ويحفظها JPEG، ويعيد اسم الملف ونسبة أبعادها.
     static func save(_ image: UIImage) -> (fileName: String, aspectRatio: CGFloat)? {
         let size = image.size
-        guard size.width > 0, size.height > 0 else { return nil }
+        guard size.width.isFinite, size.height.isFinite,
+              size.width > 0, size.height > 0 else { return nil }
         let scale = min(1, 1600 / max(size.width, size.height))
         let target = CGSize(width: max((size.width * scale).rounded(), 1),
                             height: max((size.height * scale).rounded(), 1))
@@ -865,7 +1096,7 @@ enum BoardTableImageStore {
         } catch {
             return nil
         }
-        return (fileName, size.width / size.height)
+        return (fileName, BoardSafe.finite(size.width / size.height, fallback: 1, min: 0.05, max: 20))
     }
 }
 
@@ -895,11 +1126,18 @@ struct BoardTableObject: Identifiable, Codable, Equatable {
     /// إزاحة عمودية ثابتة من نهاية النص قبل المرساة إلى أعلى الجدول
     /// (مسافة الجدول عن النص الذي فوقه). السحب باللمس يحدّثها.
     var anchorYOffset: CGFloat? = nil
+    /// سقف دفاعي لشبكة الجدول: عدد ضخم (MCP/ملف تالف) كان يخصّص
+    /// ملايين الخلايا ويرسم ForEach لا نهائياً عملياً فينهار التطبيق.
+    /// ٢٠٠×٢٠٠ أوسع بكثير من أي جدول صفحة حقيقي.
+    static let maxRows = 200
+    static let maxColumns = 200
+
     init(id: UUID = UUID(), rect: CGRect, rows: Int = 4, columns: Int = 4, style: Int = 0) {
         self.id = id
-        let r = rect.standardized
+        let r = BoardSafe.rect(rect)
         x = r.minX; y = r.minY; w = r.width; h = r.height
-        cells = Array(repeating: Array(repeating: "", count: max(columns, 1)), count: max(rows, 1))
+        cells = Array(repeating: Array(repeating: "", count: min(max(columns, 1), Self.maxColumns)),
+                      count: min(max(rows, 1), Self.maxRows))
         // الشكل الموحد دائماً مهما طلب المستدعي (توافق MCP دون أنماط).
         self.style = 3
         fontSize = BoardTableFormatPreferences.fontSize
@@ -907,13 +1145,33 @@ struct BoardTableObject: Identifiable, Codable, Equatable {
         textColorHex = nil
     }
     var rect: CGRect { CGRect(x: x, y: y, width: w, height: h).standardized }
-    var rowCount: Int { max(cells.count, 1) }
-    var columnCount: Int { max(cells.map(\.count).max() ?? 1, 1) }
+    /// جدول Pages دائماً من الهامش إلى الهامش: العرض الكامل ثابت
+    /// مهما تغيّر عدد الأعمدة (الخلايا تتوزع عليه بالتساوي)،
+    /// والارتفاع/الموضع العمودي وحدهما يتكيفان داخل الهامش.
+    /// الجداول القديمة الأضيق تُمدّ بهذا للعرض الكامل دون مسّ محتواها.
+    func fullWidthRect(writable: CGRect) -> CGRect {
+        let height = min(max(h.isFinite ? h : 50, min(50, writable.height)),
+                         max(writable.height, 1))
+        let top = min(max(y.isFinite ? y : writable.minY, writable.minY),
+                      max(writable.maxY - height, writable.minY))
+        return CGRect(x: writable.minX, y: top,
+                      width: max(writable.width, 1), height: height)
+    }
+    mutating func stretchToMargins(_ writable: CGRect) {
+        let r = fullWidthRect(writable: writable)
+        x = r.minX; y = r.minY; w = r.width; h = r.height
+    }
+    var rowCount: Int { min(max(cells.count, 1), Self.maxRows) }
+    var columnCount: Int { min(max(cells.map(\.count).max() ?? 1, 1), Self.maxColumns) }
     mutating func setRect(_ rect: CGRect) {
-        let r = rect.standardized
-        x = r.minX; y = r.minY; w = max(r.width, 60); h = max(r.height, 40)
+        let r = BoardSafe.rect(rect, minWidth: 60, minHeight: 40)
+        x = r.minX; y = r.minY; w = r.width; h = r.height
     }
     mutating func normalizeCells() {
+        // قصّ الشبكة الفائضة أولاً حتى لا يوسّع التطبيع جدولاً ضخماً
+        // مفكوكاً من ملف تالف إلى كل الصفوف×الأعمدة.
+        if cells.count > Self.maxRows { cells = Array(cells.prefix(Self.maxRows)) }
+        cells = cells.map { Array($0.prefix(Self.maxColumns)) }
         let cols = columnCount
         cells = cells.map { row in row + Array(repeating: "", count: max(cols - row.count, 0)) }
         if cells.isEmpty { cells = [[""]] }
@@ -943,19 +1201,21 @@ struct BoardTableObject: Identifiable, Codable, Equatable {
         if cellImages == nil {
             cellImages = Array(repeating: Array<BoardTableCellImage?>(repeating: nil, count: columnCount), count: rowCount)
         }
-        guard cellImages!.indices.contains(row), cellImages![row].indices.contains(col) else { return }
-        cellImages![row][col] = image
-        if cellImages!.allSatisfy({ $0.allSatisfy { $0 == nil } }) { cellImages = nil }
+        guard var images = cellImages, images.indices.contains(row),
+              images[row].indices.contains(col) else { return }
+        images[row][col] = image
+        cellImages = images.allSatisfy { $0.allSatisfy { $0 == nil } } ? nil : images
     }
     /// نسب صالحة دائماً: العدد الصحيح، كل نسبة ≥ ٠٫٠٥، والمجموع ١.
     static func resolvedFractions(_ fractions: [CGFloat]?, count: Int) -> [CGFloat] {
-        let n = max(count, 1)
+        let n = min(max(count, 1), maxRows)
         guard let fractions, fractions.count == n else {
             return Array(repeating: 1 / CGFloat(n), count: n)
         }
-        let clamped = fractions.map { max($0, 0.05) }
+        // inf كان يجعل المجموع inf ثم inf/inf = NaN في كل إطار خلية.
+        let clamped = fractions.map { BoardSafe.finite($0, fallback: 1 / CGFloat(n), min: 0.05, max: 10) }
         let total = clamped.reduce(0, +)
-        guard total > 0 else { return Array(repeating: 1 / CGFloat(n), count: n) }
+        guard total.isFinite, total > 0 else { return Array(repeating: 1 / CGFloat(n), count: n) }
         return clamped.map { $0 / total }
     }
     var resolvedColumnFractions: [CGFloat] { Self.resolvedFractions(columnFractions, count: columnCount) }
@@ -963,6 +1223,59 @@ struct BoardTableObject: Identifiable, Codable, Equatable {
     mutating func normalizeFractions() {
         if columnFractions != nil { columnFractions = resolvedColumnFractions }
         if rowFractions != nil { rowFractions = resolvedRowFractions }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, x, y, w, h, cells, style, fontSize, lineSpacing, textColorHex
+        case columnFractions, rowFractions, cellImages, anchorOffset, anchorYOffset
+    }
+
+    // فك اصطناعي كان يدخل هندسة/خطاً/شبكة بلا أي سقف من ملف تالف؛
+    // هنا نفس الحقول ونفس التوافق، مع تثبيت دفاعي فقط.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        x = BoardSafe.coord(try c.decodeIfPresent(CGFloat.self, forKey: .x) ?? 0)
+        y = BoardSafe.coord(try c.decodeIfPresent(CGFloat.self, forKey: .y) ?? 0)
+        w = BoardSafe.extent(try c.decodeIfPresent(CGFloat.self, forKey: .w) ?? 200, fallback: 200)
+        h = BoardSafe.extent(try c.decodeIfPresent(CGFloat.self, forKey: .h) ?? 100, fallback: 100)
+        let rawCells = try c.decodeIfPresent([[String]].self, forKey: .cells) ?? [[""]]
+        cells = rawCells.prefix(Self.maxRows).map { Array($0.prefix(Self.maxColumns)) }
+        if cells.isEmpty { cells = [[""]] }
+        style = try c.decodeIfPresent(Int.self, forKey: .style) ?? 3
+        fontSize = BoardSafe.finite(try c.decodeIfPresent(CGFloat.self, forKey: .fontSize)
+                                        ?? BoardTableFormatPreferences.fontSize,
+                                    fallback: BoardTableFormatPreferences.fontSize, min: 8, max: 72)
+        lineSpacing = BoardSafe.finite(try c.decodeIfPresent(CGFloat.self, forKey: .lineSpacing)
+                                           ?? BoardTableFormatPreferences.lineSpacing,
+                                       fallback: BoardTableFormatPreferences.lineSpacing, min: 0.5, max: 4)
+        textColorHex = try c.decodeIfPresent(String.self, forKey: .textColorHex)
+        columnFractions = try c.decodeIfPresent([CGFloat].self, forKey: .columnFractions)
+        rowFractions = try c.decodeIfPresent([CGFloat].self, forKey: .rowFractions)
+        cellImages = try c.decodeIfPresent([[BoardTableCellImage?]].self, forKey: .cellImages)
+        anchorOffset = try c.decodeIfPresent(Int.self, forKey: .anchorOffset)
+            .map { min(max($0, 0), 10_000_000) }
+        anchorYOffset = try c.decodeIfPresent(CGFloat.self, forKey: .anchorYOffset)
+            .map { BoardSafe.coord($0) }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(x, forKey: .x)
+        try c.encode(y, forKey: .y)
+        try c.encode(w, forKey: .w)
+        try c.encode(h, forKey: .h)
+        try c.encode(cells, forKey: .cells)
+        try c.encode(style, forKey: .style)
+        try c.encode(fontSize, forKey: .fontSize)
+        try c.encode(lineSpacing, forKey: .lineSpacing)
+        try c.encodeIfPresent(textColorHex, forKey: .textColorHex)
+        try c.encodeIfPresent(columnFractions, forKey: .columnFractions)
+        try c.encodeIfPresent(rowFractions, forKey: .rowFractions)
+        try c.encodeIfPresent(cellImages, forKey: .cellImages)
+        try c.encodeIfPresent(anchorOffset, forKey: .anchorOffset)
+        try c.encodeIfPresent(anchorYOffset, forKey: .anchorYOffset)
     }
 }
 
@@ -1096,7 +1409,7 @@ struct BoardPageData: Identifiable, Codable, Equatable {
         self.showsWritingGuides = showsWritingGuides
         self.margins = margins
         self.guides = guides
-        self.lineSpacing = lineSpacing
+        self.lineSpacing = BoardSafe.spacing(lineSpacing)
     }
     
     var drawing: PKDrawing {
@@ -1126,7 +1439,7 @@ struct BoardPageData: Identifiable, Codable, Equatable {
         showsWritingGuides = try c.decodeIfPresent(Bool.self, forKey: .showsWritingGuides) ?? (background.kind == .plain)
         margins = try c.decodeIfPresent(PageMargins.self, forKey: .margins) ?? .default
         guides = try c.decodeIfPresent(PageGuides.self, forKey: .guides) ?? .default
-        lineSpacing = try c.decodeIfPresent(CGFloat.self, forKey: .lineSpacing) ?? 1.5
+        lineSpacing = BoardSafe.spacing(try c.decodeIfPresent(CGFloat.self, forKey: .lineSpacing) ?? 1.5)
         template = try c.decodeIfPresent(PageTemplate.self, forKey: .template)
         recognizedHandwritingText = try c.decodeIfPresent(String.self, forKey: .recognizedHandwritingText)
         recognizedHandwritingStamp = try c.decodeIfPresent(String.self, forKey: .recognizedHandwritingStamp)
@@ -1253,21 +1566,60 @@ struct BoardDocument: Identifiable, Codable, Equatable {
 }
 
 extension UIImage {
+    /// سقف أطول ضلع بالبكسل لما يُحفظ داخل JSON المستندات: صورة
+    /// ٤٨MP كاملة base64 كانت تضخّم ملف الحفظ وذاكرة الترميز/الفك
+    /// حتى قتل النظام للتطبيق. ٣٠٠٠px أوضح من أي عرض صفحة/تصدير.
+    static let boardMaxStoredPixels: CGFloat = 3000
+
+    /// نسخة مصغّرة للسقف أعلاه مع تصحيح الاتجاه، أو nil إن كانت
+    /// الصورة ضمن السقف أصلاً (فتُحفظ كما هي بلا إعادة رسم).
+    private func boardDownscaledIfNeeded(opaque: Bool) -> UIImage? {
+        let pixelSize = CGSize(width: size.width * scale, height: size.height * scale)
+        let longest = max(pixelSize.width, pixelSize.height)
+        guard longest.isFinite, longest > Self.boardMaxStoredPixels,
+              pixelSize.width > 0, pixelSize.height > 0 else { return nil }
+        let ratio = Self.boardMaxStoredPixels / longest
+        let target = CGSize(width: max((pixelSize.width * ratio).rounded(), 1),
+                            height: max((pixelSize.height * ratio).rounded(), 1))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = opaque
+        format.preferredRange = .standard
+        return UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            draw(in: CGRect(origin: .zero, size: target))
+        }
+    }
+
+    /// نسخة ضمن سقف التخزين (أطول ضلع ٣٠٠٠px) أو الصورة نفسها إن
+    /// كانت ضمنه؛ لتصغير صور المعرض قبل تجميعها في الذاكرة.
+    func boardCappedForStorage() -> UIImage {
+        boardDownscaledIfNeeded(opaque: false) ?? self
+    }
+
     /// JPEG بأعلى جودة (للصور الملتقطة بالكاميرا) مع تصحيح الاتجاه؛ أسرع وأصغر بكثير من PNG.
     func boardJPEGData(quality: CGFloat = 0.98) -> Data? {
-        if imageOrientation == .up { return jpegData(compressionQuality: quality) }
+        let safeQuality = BoardSafe.finite(quality, fallback: 0.98, min: 0.1, max: 1)
+        if let downscaled = boardDownscaledIfNeeded(opaque: true) {
+            return downscaled.jpegData(compressionQuality: safeQuality)
+        }
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return nil }
+        if imageOrientation == .up { return jpegData(compressionQuality: safeQuality) }
         let format = UIGraphicsImageRendererFormat()
-        format.scale = scale
+        format.scale = BoardSafe.finite(scale, fallback: 1, min: 0.1, max: 4)
         format.opaque = true
         format.preferredRange = .standard
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
-        return renderer.image { _ in draw(in: CGRect(origin: .zero, size: size)) }.jpegData(compressionQuality: quality)
+        return renderer.image { _ in draw(in: CGRect(origin: .zero, size: size)) }.jpegData(compressionQuality: safeQuality)
     }
-    
+
     func boardPNGData() -> Data? {
+        if let downscaled = boardDownscaledIfNeeded(opaque: false) {
+            return downscaled.pngData()
+        }
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return nil }
         if imageOrientation == .up, cgImage != nil { return pngData() }
         let format = UIGraphicsImageRendererFormat()
-        format.scale = scale
+        format.scale = BoardSafe.finite(scale, fallback: 1, min: 0.1, max: 4)
         format.opaque = false
         format.preferredRange = .standard
         let renderer = UIGraphicsImageRenderer(size: size, format: format)

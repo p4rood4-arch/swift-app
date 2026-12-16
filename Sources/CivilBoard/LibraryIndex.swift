@@ -131,7 +131,12 @@ final class LibraryIndexer: ObservableObject {
         self.session = session
         loadIfNeeded()
         if isIndexing {
-            while isIndexing { try? await Task.sleep(nanoseconds: 200_000_000) }
+            // سقف انتظار دفاعي حتى لا يعلق البحث للأبد إن تعثّرت الفهرسة.
+            var waits = 0
+            while isIndexing && waits < 600 {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                waits += 1
+            }
             return
         }
         await runIndexing()

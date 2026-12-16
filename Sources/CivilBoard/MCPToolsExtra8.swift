@@ -151,7 +151,7 @@ extension ClaudeWindowState {
     private func scheduleWindowReturn(token: UUID, seconds: Double) {
         let wait = max(seconds, 1) + 1.4
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: boardSafeSleepNanoseconds(wait))
             guard WindowAutoState.token == token,
                   let back = WindowAutoState.returnFrame,
                   let moved = WindowAutoState.movedFrame else { return }
@@ -229,7 +229,8 @@ extension MCPTools {
         CTRunGetAdvances(run, full, &advances)
         let attrs = CTRunGetAttributes(run) as NSDictionary
         let runFont: CTFont
-        if let value = attrs[kCTFontAttributeName as String] {
+        if let value = attrs[kCTFontAttributeName as String],
+           CFGetTypeID(value as CFTypeRef) == CTFontGetTypeID() {
             runFont = value as! CTFont
         } else {
             runFont = CTFontCreateWithName(box.font.fontName as CFString,
@@ -335,7 +336,7 @@ extension MCPTools {
             glyphs: glyphs, documentID: documentID, pageIndex: pageIndex,
             mode: mode, colorHex: colorHex, fontSize: box.fontSize,
             totalDuration: total)
-        try? await Task.sleep(nanoseconds: UInt64((total + 0.3) * 1_000_000_000))
+        try? await Task.sleep(nanoseconds: boardSafeSleepNanoseconds(total + 0.3))
         setBoxText(session: session, documentID: documentID,
                    pageIndex: pageIndex, boxID: box.id, text: fullText)
         session.save()
@@ -373,7 +374,7 @@ extension MCPTools {
             let deadline = started.addingTimeInterval(total * Double(step) / Double(steps))
             let wait = deadline.timeIntervalSinceNow
             if wait > 0 {
-                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: boardSafeSleepNanoseconds(wait))
             }
         }
         setBoxText(session: session, documentID: documentID,

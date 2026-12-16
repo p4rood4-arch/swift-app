@@ -9,8 +9,26 @@ struct BoardPageSize: Codable, Equatable, Hashable {
     var height: CGFloat
     
     init(width: CGFloat, height: CGFloat) {
-        self.width = max(width, 1)
-        self.height = max(height, 1)
+        // سقف دفاعي: مقاس ضخم/غير منتهٍ (ملف تالف/MCP) كان ينتج
+        // renderer وحلقات تسطير عملاقة. ١٠٠٠٠pt أكبر من أي ورقة.
+        self.width = BoardSafe.extent(width, fallback: 595.28)
+        self.height = BoardSafe.extent(height, fallback: 841.89)
+        self.width = min(self.width, 10_000)
+        self.height = min(self.height, 10_000)
+    }
+
+    private enum CodingKeys: String, CodingKey { case width, height }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(width: try c.decodeIfPresent(CGFloat.self, forKey: .width) ?? 595.28,
+                  height: try c.decodeIfPresent(CGFloat.self, forKey: .height) ?? 841.89)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(width, forKey: .width)
+        try c.encode(height, forKey: .height)
     }
     
     init(_ size: CGSize) {
@@ -65,35 +83,45 @@ enum PageMetrics {
     }
     
     static func writableRect(for pageSize: BoardPageSize, margins: PageMargins = .default) -> CGRect {
-        guard pageSize.width > margins.horizontalInsets,
-              pageSize.height > margins.verticalInsets else {
-            let inset = min(max(min(pageSize.width, pageSize.height) * 0.05, 4), 28)
-            return pageSize.rect.insetBy(dx: inset, dy: inset)
+        // هوامش/مقاس غير منتهية أو سالبة (تجاوزت init) لا تدخل الحساب.
+        let safe = PageMargins(top: margins.top, bottom: margins.bottom,
+                               left: margins.left, right: margins.right)
+        let width = BoardSafe.extent(pageSize.width, fallback: 595.28)
+        let height = BoardSafe.extent(pageSize.height, fallback: 841.89)
+        guard width > safe.horizontalInsets,
+              height > safe.verticalInsets else {
+            let inset = min(max(min(width, height) * 0.05, 4), 28)
+            return CGRect(x: 0, y: 0, width: width, height: height)
+                .insetBy(dx: inset, dy: inset)
         }
-        
+
         return CGRect(
-            x: margins.left,
-            y: margins.top,
-            width: pageSize.width - margins.horizontalInsets,
-            height: pageSize.height - margins.verticalInsets
+            x: safe.left,
+            y: safe.top,
+            width: width - safe.horizontalInsets,
+            height: height - safe.verticalInsets
         )
     }
     
     static func pageNumberRect(for pageSize: BoardPageSize, margins: PageMargins = .default) -> CGRect {
         let writable = writableRect(for: pageSize, margins: margins)
-        let proposedY = max(writable.maxY + 8, pageSize.height - margins.bottom + 8)
-        let maximumY = max(pageSize.height - pageNumberHeight, 0)
-        
+        let height = BoardSafe.extent(pageSize.height, fallback: 841.89)
+        let bottom = BoardSafe.finite(margins.bottom, fallback: marginBottom, min: 0, max: 2_000)
+        let proposedY = max(writable.maxY + 8, height - bottom + 8)
+        let maximumY = max(height - pageNumberHeight, 0)
+
         return CGRect(
             x: writable.minX,
             y: min(proposedY, maximumY),
             width: writable.width,
-            height: min(pageNumberHeight, pageSize.height)
+            height: min(pageNumberHeight, height)
         )
     }
     
     static func lineCount(for pageSize: BoardPageSize, margins: PageMargins = .default) -> Int {
-        max(Int(floor(writableRect(for: pageSize, margins: margins).height / lineHeight)), 1)
+        let raw = floor(writableRect(for: pageSize, margins: margins).height / lineHeight)
+        guard raw.isFinite else { return 1 }
+        return min(max(Int(min(raw, 100_000)), 1), 100_000)
     }
     
     static func lineY(at index: Int) -> CGFloat {
@@ -101,7 +129,8 @@ enum PageMetrics {
     }
     
     static func lineY(at index: Int, pageSize: BoardPageSize, margins: PageMargins = .default) -> CGFloat {
-        writableRect(for: pageSize, margins: margins).minY + CGFloat(index) * lineHeight
+        writableRect(for: pageSize, margins: margins).minY
+            + CGFloat(min(max(index, 0), 100_000)) * lineHeight
     }
     
     static func nearestLineY(for y: CGFloat) -> CGFloat {
@@ -110,6 +139,7 @@ enum PageMetrics {
     
     static func nearestLineY(for y: CGFloat, pageSize: BoardPageSize, margins: PageMargins = .default) -> CGFloat {
         let writable = writableRect(for: pageSize, margins: margins)
+        guard y.isFinite else { return writable.minY }
         let relative = y - writable.minY
         let index = round(relative / lineHeight)
         let result = writable.minY + index * lineHeight
@@ -137,13 +167,16 @@ enum PageMetrics {
         availableWidth: CGFloat,
         horizontalPadding: CGFloat = 12
     ) -> CGFloat {
-        guard pageSize.width > 0 else { return 1 }
-        let usableWidth = max(availableWidth - horizontalPadding * 2, 1)
-        return usableWidth / pageSize.width
+        guard pageSize.width.isFinite, pageSize.width > 0,
+              availableWidth.isFinite else { return 1 }
+        let padding = BoardSafe.finite(horizontalPadding, fallback: 12, min: 0, max: 10_000)
+        let usableWidth = max(availableWidth - padding * 2, 1)
+        return BoardSafe.finite(usableWidth / pageSize.width, fallback: 1, min: 0.01, max: 100)
     }
-    
+
     static func displayedHeight(pageSize: BoardPageSize, scale: CGFloat) -> CGFloat {
-        pageSize.height * max(scale, 0.01)
+        BoardSafe.extent(pageSize.height, fallback: 841.89)
+            * BoardSafe.finite(scale, fallback: 1, min: 0.01, max: 100)
     }
 }
 
@@ -183,10 +216,14 @@ extension UIColor {
     
     var hexString: String {
         let components = rgbaComponents
-        let red = Int(round(min(max(components[0], 0), 1) * 255))
-        let green = Int(round(min(max(components[1], 0), 1) * 255))
-        let blue = Int(round(min(max(components[2], 0), 1) * 255))
-        let alpha = Int(round(min(max(components[3], 0), 1) * 255))
+        // مكوّن NaN كان ينهار في Int(round(...)).
+        func byte(_ value: CGFloat) -> Int {
+            Int(round(BoardSafe.finite(value, fallback: 0, min: 0, max: 1) * 255))
+        }
+        let red = byte(components[0])
+        let green = byte(components[1])
+        let blue = byte(components[2])
+        let alpha = byte(components[3])
         return String(format: "#%02X%02X%02X%02X", red, green, blue, alpha)
     }
     

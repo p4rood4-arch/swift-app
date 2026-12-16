@@ -589,27 +589,33 @@ extension EditorSession {
         var page = baseline.page
         let from = baseline.rect
         let contents = baseline.contents
-        guard from.width > 0, from.height > 0,
+        // inf كان يجتاز فحص > 0 فينتج sx/sy غير منتهية تنتشر
+        // NaN في كل العناصر والخطوط وضربات الحبر.
+        guard from.width.isFinite, from.height.isFinite,
+              newRect.width.isFinite, newRect.height.isFinite,
+              from.minX.isFinite, from.minY.isFinite,
+              newRect.minX.isFinite, newRect.minY.isFinite,
+              from.width > 0, from.height > 0,
               newRect.width > 0, newRect.height > 0 else { return page }
-        let sx = newRect.width / from.width
-        let sy = newRect.height / from.height
+        let sx = min(max(newRect.width / from.width, 0.01), 20)
+        let sy = min(max(newRect.height / from.height, 0.01), 20)
         let moved = abs(newRect.minX - from.minX) > 0.5
             || abs(newRect.minY - from.minY) > 0.5
         let scaled = abs(sx - 1) > 0.001 || abs(sy - 1) > 0.001
         guard moved || scaled else { return page }
 
         func mapPoint(_ point: CGPoint) -> CGPoint {
-            CGPoint(x: newRect.minX + (point.x - from.minX) * sx,
-                    y: newRect.minY + (point.y - from.minY) * sy)
+            CGPoint(x: BoardSafe.coord(newRect.minX + (BoardSafe.coord(point.x) - from.minX) * sx),
+                    y: BoardSafe.coord(newRect.minY + (BoardSafe.coord(point.y) - from.minY) * sy))
         }
         func mapRect(_ rect: CGRect) -> CGRect {
             let origin = mapPoint(rect.origin)
-            return CGRect(x: origin.x, y: origin.y,
-                          width: rect.width * sx,
-                          height: rect.height * sy).standardized
+            return BoardSafe.rect(CGRect(x: origin.x, y: origin.y,
+                                         width: rect.width * sx,
+                                         height: rect.height * sy))
         }
         func scaleFont(_ size: CGFloat) -> CGFloat {
-            min(max(size * sy, 6), 120)
+            BoardSafe.finite(BoardSafe.fontSize(size) * sy, fallback: 12, min: 6, max: 120)
         }
 
         if !contents.strokeIndices.isEmpty {
@@ -683,8 +689,8 @@ extension EditorSession {
             page.extras.tables[index].y = rect.minY
             page.extras.tables[index].w = rect.width
             page.extras.tables[index].h = rect.height
-            page.extras.tables[index].fontSize = min(
-                max(page.extras.tables[index].fontSize * sy, 8), 48)
+            page.extras.tables[index].fontSize = BoardSafe.finite(
+                page.extras.tables[index].fontSize * sy, fallback: 12, min: 8, max: 48)
         }
         for index in page.extras.videos.indices
         where contents.videoIDs.contains(page.extras.videos[index].id) {
@@ -701,9 +707,9 @@ extension EditorSession {
         where contents.anchorIDs.contains(page.extras.audioAnchors[index].id) {
             let point = mapPoint(page.extras.audioAnchors[index].point)
             page.extras.audioAnchors[index].x = min(
-                max(point.x, pageRect.minX), pageRect.maxX)
+                max(BoardSafe.coord(point.x), pageRect.minX), pageRect.maxX)
             page.extras.audioAnchors[index].y = min(
-                max(point.y, pageRect.minY), pageRect.maxY)
+                max(BoardSafe.coord(point.y), pageRect.minY), pageRect.maxY)
         }
         return page
     }
@@ -715,6 +721,9 @@ extension EditorSession {
         _ stroke: PKStroke, from: CGRect, to newRect: CGRect,
         sx: CGFloat, sy: CGFloat
     ) -> PKStroke {
+        guard sx.isFinite, sy.isFinite, sx > 0, sy > 0,
+              from.minX.isFinite, from.minY.isFinite,
+              newRect.minX.isFinite, newRect.minY.isFinite else { return stroke }
         if abs(sx - 1) < 0.001, abs(sy - 1) < 0.001 {
             var moved = stroke
             moved.transform = stroke.transform.concatenating(
@@ -737,16 +746,16 @@ extension EditorSession {
         }
         let path = stroke.path
         guard path.count > 0 else { return stroke }
-        let sizeScale = min(max((sx + sy) / 2, 0.2), 5)
+        let sizeScale = BoardSafe.finite((sx + sy) / 2, fallback: 1, min: 0.2, max: 5)
         func mapped(_ point: PKStrokePoint) -> PKStrokePoint {
             let location = point.location.applying(stroke.transform)
             return PKStrokePoint(
                 location: CGPoint(
-                    x: newRect.minX + (location.x - from.minX) * sx,
-                    y: newRect.minY + (location.y - from.minY) * sy),
-                timeOffset: point.timeOffset,
-                size: CGSize(width: max(point.size.width * sizeScale, 0.5),
-                             height: max(point.size.height * sizeScale, 0.5)),
+                    x: BoardSafe.coord(newRect.minX + (BoardSafe.coord(location.x) - from.minX) * sx),
+                    y: BoardSafe.coord(newRect.minY + (BoardSafe.coord(location.y) - from.minY) * sy)),
+                timeOffset: point.timeOffset.isFinite ? point.timeOffset : 0,
+                size: CGSize(width: BoardSafe.extent(point.size.width * sizeScale, fallback: 1, min: 0.5),
+                             height: BoardSafe.extent(point.size.height * sizeScale, fallback: 1, min: 0.5)),
                 opacity: point.opacity, force: point.force,
                 azimuth: point.azimuth, altitude: point.altitude)
         }
@@ -759,7 +768,9 @@ extension EditorSession {
             if let previous, max(sx, sy) > 1.2 {
                 let distance = hypot(point.location.x - previous.location.x,
                                      point.location.y - previous.location.y)
-                let steps = min(max(Int(distance / 4), 1), 24)
+                // Int(NaN/inf) هنا كان ينهار قبل التثبيت.
+                let steps = distance.isFinite
+                    ? min(max(Int(min(distance / 4, 24)), 1), 24) : 1
                 if steps > 1 {
                     for step in 1..<steps {
                         let t = CGFloat(step) / CGFloat(steps)
@@ -966,6 +977,10 @@ extension EditorSession {
                 contents.anchorIDs.contains($0.id)
             }
         }
+        // فيديو محذوف بالتحديد لا يبقى مشغّله يعمل/محتفظاً به في المركز.
+        for videoID in contents.videoIDs {
+            BoardVideoPlaybackCenter.shared.stop(videoID: videoID)
+        }
     }
 
     /// قص = نسخ شامل ثم حذف شامل (تراجع واحد للحذف).
@@ -979,8 +994,41 @@ extension EditorSession {
         return true
     }
 
+    /// نسخ جدول وحده (شريط Pages السياقي أسفل الجدول) إلى حافظة
+    /// التحديد نفسها فيُلصق باللصق المعتاد، ونصه المفصول بعلامات
+    /// جدولة إلى حافظة النظام أيضاً. لا يلتقط ما حول الجدول أبداً.
+    @discardableResult
+    func copyTable(id: UUID, documentID: UUID, pageIndex: Int) -> Bool {
+        guard let doc = document(documentID),
+              doc.pages.indices.contains(pageIndex),
+              let table = doc.pages[pageIndex].extras.tables
+                  .first(where: { $0.id == id }) else { return false }
+        var payload = RegionSelectionClipboardPayload()
+        payload.tables = [table]
+        payload.sourceRect = table.fullWidthRect(
+            writable: doc.pages[pageIndex].writableRect)
+        RegionSelectionClipboardStore.shared.payload = payload
+        RegionSelectionClipboardStore.shared.pasteCount = 0
+        selectionClipboard = nil
+        let tsv = table.cells.map { $0.joined(separator: "\t") }
+            .joined(separator: "\n")
+        if !tsv.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            UIPasteboard.general.string = tsv
+        }
+        return true
+    }
+
+    /// قص جدول وحده: نسخ ثم حذف (تراجع واحد للحذف).
+    @discardableResult
+    func cutTable(id: UUID, documentID: UUID, pageIndex: Int) -> Bool {
+        guard copyTable(id: id, documentID: documentID,
+                        pageIndex: pageIndex) else { return false }
+        deleteTable(id: id, documentID: documentID, pageIndex: pageIndex)
+        return true
+    }
+
     /// لصق حافظة التحديد الشاملة بمعرّفات جديدة وإزاحة متزايدة،
-    /// مقيَّدة بالصفحة (والجدول بالهامش). تُرجع مستطيل الملصوق
+    /// مقيَّدة بالصفحة (والجدول بعرض الهامش الكامل). تُرجع مستطيل الملصوق
     /// لتحديده فوراً، أو nil عند الرجوع لحافظة الحبر القديمة (MCP).
     @discardableResult
     func regionSelectionPaste(documentID: UUID, pageIndex: Int) -> CGRect? {
@@ -1032,17 +1080,13 @@ extension EditorSession {
             }
             for var table in payload.tables {
                 table.id = UUID()
-                var rect = table.rect.offsetBy(dx: dx, dy: dy)
-                rect.size.width = min(rect.width, writable.width)
-                rect.size.height = min(rect.height, writable.height)
-                rect.origin.x = min(
-                    max(rect.minX, writable.minX),
-                    max(writable.maxX - rect.width, writable.minX))
-                rect.origin.y = min(
-                    max(rect.minY, writable.minY),
-                    max(writable.maxY - rect.height, writable.minY))
-                table.x = rect.minX; table.y = rect.minY
-                table.w = rect.width; table.h = rect.height
+                // الملصوق أيضاً بعرض الهامش الكامل دائماً، ومرساة
+                // جديدة تُشتق من موضعه الملصوق حتى تدفعه الأسطر
+                // من هناك لا من موضع الجدول الأصلي.
+                table.y += dy
+                table.stretchToMargins(writable)
+                table.anchorOffset = nil
+                table.anchorYOffset = nil
                 page.extras.tables.append(table)
             }
             for var video in payload.videos {
@@ -1126,22 +1170,35 @@ extension EditorSession {
               let image = doc.pages[pageIndex].extras.images.first(
                 where: { $0.id == imageID }),
               let source = image.image ?? image.croppedImage else { return false }
+        let points = normalizedPoints.filter { $0.x.isFinite && $0.y.isFinite }
+        guard points.count >= 3,
+              source.size.width.isFinite, source.size.height.isFinite,
+              source.size.width > 0, source.size.height > 0 else { return false }
+        // سقف أطول ضلع ٣٠٠٠px: صورة قديمة ضخمة كانت تُرسم كاملة
+        // بحجمها وscaleها في الذاكرة عند الاقتصاص الحر.
+        let pixelLongest = max(source.size.width, source.size.height)
+            * BoardSafe.finite(source.scale, fallback: 1, min: 0.1, max: 4)
+        let ratio = min(1, 3000 / max(pixelLongest, 1))
+        let targetSize = CGSize(
+            width: max((source.size.width * source.scale * ratio).rounded(), 1),
+            height: max((source.size.height * source.scale * ratio).rounded(), 1))
         let format = UIGraphicsImageRendererFormat()
-        format.scale = source.scale
+        format.scale = 1
         format.opaque = false
-        let renderer = UIGraphicsImageRenderer(size: source.size,
+        let renderer = UIGraphicsImageRenderer(size: targetSize,
                                                format: format)
         let masked = renderer.image { _ in
             let path = UIBezierPath()
-            for (index, point) in normalizedPoints.enumerated() {
-                let scaled = CGPoint(x: point.x * source.size.width,
-                                     y: point.y * source.size.height)
+            for (index, point) in points.enumerated() {
+                let scaled = CGPoint(
+                    x: min(max(point.x, -0.5), 1.5) * targetSize.width,
+                    y: min(max(point.y, -0.5), 1.5) * targetSize.height)
                 if index == 0 { path.move(to: scaled) }
                 else { path.addLine(to: scaled) }
             }
             path.close()
             path.addClip()
-            source.draw(in: CGRect(origin: .zero, size: source.size))
+            source.draw(in: CGRect(origin: .zero, size: targetSize))
         }
         guard let data = masked.boardPNGData() ?? masked.pngData()
         else { return false }

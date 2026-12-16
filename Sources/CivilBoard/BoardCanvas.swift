@@ -839,9 +839,13 @@ enum HiddenOCRRecognizer {
     static func renderForOCR(background: BoardPageBackground, pageSize: BoardPageSize) -> CGImage? {
         if let pdfData = background.pdfData,
            let doc = PDFDocument(data: pdfData), let page = doc.page(at: 0) {
-            let targetWidth = min(pageSize.width * 2.5, 3000)
-            let scale = targetWidth / max(pageSize.width, 1)
-            let target = CGSize(width: pageSize.width * scale, height: pageSize.height * scale)
+            // سقف البعدين معاً: صفحة ضيقة طويلة جداً كانت تنتج
+            // ارتفاعاً هائلاً رغم سقف العرض وحده.
+            let safeWidth = BoardSafe.extent(pageSize.width, fallback: 595)
+            let safeHeight = BoardSafe.extent(pageSize.height, fallback: 842)
+            let scale = min(2.5, 3000 / max(safeWidth, 1), 3000 / max(safeHeight, 1))
+            let target = CGSize(width: max((safeWidth * scale).rounded(), 1),
+                                height: max((safeHeight * scale).rounded(), 1))
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1
             format.opaque = true
@@ -850,6 +854,8 @@ enum HiddenOCRRecognizer {
                 context.setFillColor(UIColor.white.cgColor)
                 context.fill(CGRect(origin: .zero, size: target))
                 let b = page.bounds(for: .mediaBox)
+                guard b.width.isFinite, b.height.isFinite, b.width > 0, b.height > 0,
+                      b.minX.isFinite, b.minY.isFinite else { return }
                 let sc = min(target.width / max(b.width, 1), target.height / max(b.height, 1))
                 context.translateBy(x: (target.width - b.width * sc) / 2,
                                     y: target.height - (target.height - b.height * sc) / 2)
@@ -895,9 +901,11 @@ enum HiddenOCRRecognizer {
     static func renderPreview(background: BoardPageBackground, pageSize: BoardPageSize) -> UIImage? {
         if let pdfData = background.pdfData,
            let doc = PDFDocument(data: pdfData), let page = doc.page(at: 0) {
-            let targetWidth: CGFloat = 900
-            let scale = targetWidth / max(pageSize.width, 1)
-            let target = CGSize(width: pageSize.width * scale, height: pageSize.height * scale)
+            let safeWidth = BoardSafe.extent(pageSize.width, fallback: 595)
+            let safeHeight = BoardSafe.extent(pageSize.height, fallback: 842)
+            let scale = min(900 / max(safeWidth, 1), 1600 / max(safeHeight, 1))
+            let target = CGSize(width: max((safeWidth * scale).rounded(), 1),
+                                height: max((safeHeight * scale).rounded(), 1))
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1
             format.opaque = true
@@ -906,6 +914,8 @@ enum HiddenOCRRecognizer {
                 context.setFillColor(UIColor.white.cgColor)
                 context.fill(CGRect(origin: .zero, size: target))
                 let b = page.bounds(for: .mediaBox)
+                guard b.width.isFinite, b.height.isFinite, b.width > 0, b.height > 0,
+                      b.minX.isFinite, b.minY.isFinite else { return }
                 let sc = min(target.width / max(b.width, 1), target.height / max(b.height, 1))
                 context.translateBy(x: (target.width - b.width * sc) / 2,
                                     y: target.height - (target.height - b.height * sc) / 2)
@@ -915,7 +925,11 @@ enum HiddenOCRRecognizer {
             }
         }
         if let data = background.imageData, let image = UIImage(data: data) {
-            let target = CGSize(width: 900, height: 900 * pageSize.height / max(pageSize.width, 1))
+            let safeWidth = BoardSafe.extent(pageSize.width, fallback: 595)
+            let safeHeight = BoardSafe.extent(pageSize.height, fallback: 842)
+            let scale = min(900 / max(safeWidth, 1), 1600 / max(safeHeight, 1))
+            let target = CGSize(width: max((safeWidth * scale).rounded(), 1),
+                                height: max((safeHeight * scale).rounded(), 1))
             return image.preparingThumbnail(of: target) ?? image
         }
         return nil
@@ -1724,7 +1738,10 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             if !pendingHandwritingStrokes.isEmpty { scheduleHandwritingConversion() }
         }
 
-        private var eraserSide: CGFloat { max(parent.eraserSide, 18) }
+        private var eraserSide: CGFloat {
+            // NaN هنا كان ينتشر إلى Int(rawSteps) في sweepEraser فينهار.
+            BoardSafe.finite(parent.eraserSide, fallback: 36, min: 18, max: 200)
+        }
         
         private func eraserRect(at point: CGPoint) -> CGRect {
             let side = eraserSide
@@ -1959,7 +1976,8 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             let pageSize = parent.pageSize
             let lined = parent.pageBackground.kind == .plain && parent.showsWritingGuides
             let area = lined ? PageMetrics.writableRect(for: pageSize, margins: parent.margins) : pageSize.rect
-            let height = max(lined ? min(parent.highlighterWidth, PageMetrics.lineHeight) : parent.highlighterWidth, 4)
+            let safeWidth = BoardSafe.finite(parent.highlighterWidth, fallback: 18, min: 4, max: 200)
+            let height = max(lined ? min(safeWidth, PageMetrics.lineHeight) : safeWidth, 4)
             
             var y: CGFloat
             if lined {
@@ -1967,10 +1985,11 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             } else {
                 y = start.y - height / 2
             }
-            y = min(max(y, area.minY), max(area.maxY - height, area.minY))
-            
-            let startX = min(max(start.x, area.minX), area.maxX)
-            let endX = min(max(current.x, area.minX), area.maxX)
+            y = min(max(BoardSafe.coord(y, fallback: area.minY), area.minY),
+                    max(area.maxY - height, area.minY))
+
+            let startX = min(max(BoardSafe.coord(start.x, fallback: area.minX), area.minX), area.maxX)
+            let endX = min(max(BoardSafe.coord(current.x, fallback: area.minX), area.minX), area.maxX)
             let width = max(abs(endX - startX), height)
             var x = min(startX, endX)
             if x + width > area.maxX { x = area.maxX - width }
