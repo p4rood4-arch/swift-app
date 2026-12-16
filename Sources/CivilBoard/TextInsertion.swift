@@ -1,3 +1,4 @@
+// CI retry after macOS runner acquisition failure; documentation only, no code change.
 import UIKit
 
 extension EditorSession {
