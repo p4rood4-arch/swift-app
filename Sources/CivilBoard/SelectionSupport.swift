@@ -1,3 +1,5 @@
+// Selection support: region selection, handles and floating selection bar for the CivilBoard editor.
+// CI retry after macOS runner acquisition failure.
 import SwiftUI
 import UIKit
 import PencilKit
