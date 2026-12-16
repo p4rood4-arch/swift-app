@@ -1,3 +1,4 @@
+// Text flow helpers; CI retry after hosted macOS runner acquisition failure, documentation only.
 import UIKit
 
 enum TextFlow {
