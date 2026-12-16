@@ -1192,7 +1192,6 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
     let onDrawingDataChange: (Data, Bool) -> Void
     let onExtrasChange: (PageExtras, Bool) -> Void
     var onPageUndoSnapshot: ((PageExtras, Data, Data) -> Void)? = nil
-    let onRecognitionMessage: (String) -> Void
     /// نص مُتعرَّف عليه من خط اليد + موضعه في الصفحة ليُدرج ضمن نص الصفحة.
     var onRecognizedText: ((String, CGPoint) -> Void)? = nil
     /// السماح بالكتابة بقلم Apple Pencil أثناء فتح الكيبورد (للتحويل إلى نص).
@@ -2275,7 +2274,6 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             }
             let language = parent.recognitionLanguage
             let rowHeight = PageMetrics.fontSize * parent.lineSpacing
-            let onMessage = parent.onRecognitionMessage
             let rightToLeft = !language.lowercased().hasPrefix("en")
             let previous = conversionChain
             conversionChain = Task { @MainActor [weak self] in
@@ -2291,30 +2289,20 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                     }
                 }
                 let rows = Self.wordGroups(strokes, rowHeight: rowHeight, rightToLeft: rightToLeft)
-                var failure: String?
                 for row in rows {
                     for word in row {
                         // مُسحت/تُراجع عنها قبل التعرّف: لا إحياء لها نصاً.
                         guard self.strokesStillPresent(word, in: host) else { continue }
-                        let result: HandwritingRecognitionResult
-                        do {
-                            result = try await HandwritingRecognizer().recogniseStrokes(word, language: language)
-                        } catch {
-                            failure = error.localizedDescription
-                            continue
-                        }
+                        // أفضل تخمين يُحوَّل دائماً مهما هبطت ثقته، ولو
+                        // حرفاً واحداً؛ ولا مرشح إطلاقاً = بقاء الحبر
+                        // بصمت تام، بلا تنبيه أو رسالة خطأ أبداً.
+                        guard let result = await HandwritingRecognizer()
+                            .recogniseStrokes(word, language: language) else { continue }
                         let clean = result.text
                             .components(separatedBy: .whitespacesAndNewlines)
                             .filter { !$0.isEmpty }
                             .joined(separator: " ")
-                        // ثقة هزيلة = إبقاء الحبر أأمن من نص خاطئ يحل محله.
-                        let accepted = !clean.isEmpty
-                            && (result.confidence >= 0.15
-                                || (clean.count <= 2 && result.confidence >= 0.05))
-                        guard accepted else {
-                            failure = "لم يتم التعرف على الكتابة بثقة كافية، وبقيت كما هي."
-                            continue
-                        }
+                        guard !clean.isEmpty else { continue }
                         // قد يكون عمر مسحها أثناء التعرّف نفسه.
                         guard self.strokesStillPresent(word, in: host),
                               let onText = self.parent.onRecognizedText else { continue }
@@ -2342,7 +2330,6 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                         }
                     }
                 }
-                if let failure { onMessage(failure) }
             }
         }
 

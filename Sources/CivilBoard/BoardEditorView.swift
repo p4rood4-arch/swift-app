@@ -53,7 +53,6 @@ struct BoardEditorView: View {
     @State private var showPageSettings = false
     @State private var showSearch = false
     @State private var showShapeGallery = false
-    @State private var showTableGallery = false
     @State private var showInsertMenu = false
     @State private var showGalleryImporter = false
     @State private var showFileImporter = false
@@ -256,9 +255,10 @@ struct BoardEditorView: View {
             videoEditorInitialTitle = info["title"] as? String ?? "فيديو"
             presentSheet { showVideoEditor = true }
         }
+        // زر الجدول في شريط تنسيق الكيبورد: إدراج فوري مثل Pages،
+        // بلا معرض ولا خيارات ولا ورقة وسيطة.
         .onReceive(NotificationCenter.default.publisher(for: .civilBoardInsertTable)) { _ in
-            commitPageText()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { showTableGallery = true }
+            insertTableNow()
         }
     }
 
@@ -293,16 +293,10 @@ struct BoardEditorView: View {
                 if let documentID = activeDocumentForPane { session.addShape(kind: kind, documentID: documentID, pageIndex: activeIndex) }
             }
         }
-        .sheet(isPresented: $showTableGallery) {
-            BoardTableGalleryView { rows, cols, style in
-                commitPageText()
-                if let documentID = activeDocumentForPane { session.addTable(rows: rows, columns: cols, style: style, documentID: documentID, pageIndex: activeIndex) }
-            }
-        }
         .sheet(isPresented: $showInsertMenu) {
             InsertMenuView(
                 onShapes: { presentSheet { commitPageText(); showShapeGallery = true } },
-                onTables: { presentSheet { commitPageText(); showTableGallery = true } },
+                onTables: { showInsertMenu = false; insertTableNow() },
                 onTemplate: { template in
                     showInsertMenu = false
                     commitPageText()
@@ -506,6 +500,15 @@ struct BoardEditorView: View {
         activeTextId = nil
         activeTextString = ""
     }
+
+    /// إدراج جدول فوري بنقرة واحدة في الصفحة الحالية (الشريط السفلي،
+    /// قائمة الإدراج، وزر الكيبورد كلها هنا): بلا أي خيارات وسيطة.
+    private func insertTableNow() {
+        commitPageText()
+        if let documentID = activeDocumentForPane {
+            session.insertTable(documentID: documentID, pageIndex: activeIndex)
+        }
+    }
     
     private func loadLastToolForActiveDocument() { guard let documentID = activeDocumentForPane else { return }; let stored = session.lastTool(for: documentID); if stored != tool { tool = stored } }
     
@@ -651,7 +654,9 @@ struct BoardEditorView: View {
         case .camera: editorToolbarButton(selected: false, icon: "camera", action: { openCamera() }, longPress: { commitPageText(); showPhotos = true })
         case .insert: editorToolbarButton(selected: showInsertMenu, icon: "plus", action: { commitPageText(); showInsertMenu = true }, longPress: nil)
         case .shapes: editorToolbarButton(selected: false, icon: "square.on.circle", action: { commitPageText(); showShapeGallery = true }, longPress: nil)
-        case .tables: editorToolbarButton(selected: false, icon: "tablecells", action: { commitPageText(); showTableGallery = true }, longPress: nil)
+        // نقرة واحدة تُدرج جدولاً فوراً في الصفحة الحالية مثل Pages:
+        // لا معرض، لا خيارات، لا مقاسات، لا ورقة وسيطة.
+        case .tables: editorToolbarButton(selected: false, icon: "tablecells", action: { insertTableNow() }, longPress: nil)
         case .search: editorToolbarButton(selected: false, icon: "magnifyingglass", action: { commitPageText(); showSearch = true }, longPress: nil)
         case .select: editorToolbarButton(selected: tool == .select, icon: BoardTool.select.systemImage, action: { tool = (tool == .select) ? .none : .select }, longPress: { showYouTube = true })
         case .pen: editorToolbarButton(selected: tool == .pen, icon: BoardTool.pen.systemImage, action: { tool = (tool == .pen) ? .none : .pen }, longPress: { tool = .pen; showPenSettings = true })
@@ -875,7 +880,7 @@ extension BoardEditorView {
     private var anySheetOpen: Bool {
         showPenSettings || showHighlighterSettings || showPageSettings
             || showSplitOptions || showSecondDocPicker || showRecordings
-            || showAudioClips || showShapeGallery || showTableGallery
+            || showAudioClips || showShapeGallery
             || showSearch || showPhotos || showCamera
             || showInsertMenu || showGalleryImporter || showFileImporter
             || showDrawingInsert || showVideoEditor
@@ -886,7 +891,7 @@ extension BoardEditorView {
         showPageSettings = false; showSplitOptions = false
         showSecondDocPicker = false; showRecordings = false
         showAudioClips = false; showShapeGallery = false
-        showTableGallery = false; showSearch = false
+        showSearch = false
         showPhotos = false; showCamera = false
         showInsertMenu = false; showGalleryImporter = false
         showFileImporter = false; showDrawingInsert = false
@@ -947,7 +952,7 @@ extension BoardEditorView {
         case "audio_clips": presentSheet { showAudioClips = true }
         case "insert": presentSheet { commitPageText(); showInsertMenu = true }
         case "shapes": presentSheet { commitPageText(); showShapeGallery = true }
-        case "tables": presentSheet { commitPageText(); showTableGallery = true }
+        case "tables": closeSheets(); insertTableNow()
         case "search": presentSheet { commitPageText(); showSearch = true }
         case "photos": presentSheet { commitPageText(); showPhotos = true }
         case "camera": presentSheet { openCamera() }
@@ -987,7 +992,7 @@ extension BoardEditorView {
             if longPress { presentSheet { commitPageText(); showPhotos = true } }
             else { presentSheet { openCamera() } }
         case "shapes": presentSheet { commitPageText(); showShapeGallery = true }
-        case "tables": presentSheet { commitPageText(); showTableGallery = true }
+        case "tables": insertTableNow()
         case "search": presentSheet { commitPageText(); showSearch = true }
         case "select":
             if longPress { showYouTube = true }

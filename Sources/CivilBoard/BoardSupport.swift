@@ -589,23 +589,10 @@ struct HandwritingRecognitionResult {
     let rect: CGRect
 }
 
-// MARK: - Handwriting recognition errors
-
-enum HandwritingRecognitionError: LocalizedError {
-    case noStrokes
-    case renderingFailed
-    case noRecognisedText
-
-    var errorDescription: String? {
-        switch self {
-        case .noStrokes: return "لا توجد كتابة لتحويلها."
-        case .renderingFailed: return "تعذّر تجهيز الكتابة للتعرّف."
-        case .noRecognisedText: return "لم أتعرّف على الكتابة بوضوح، بقيت كما هي — اكتب أكبر قليلاً وحاول مجدداً."
-        }
-    }
-}
-
 // MARK: - Handwriting recognizer
+//
+// لا أخطاء معروضة هنا أبداً: الفشل يعيد nil بصمت ويبقى الحبر كما هو،
+// دون تنبيه أو رسالة. وأي مرشح نصي يجده Vision يُقبل مهما هبطت ثقته.
 
 /// يضمن استئناف الـ continuation مرة واحدة فقط.
 final class ResumeOnce: @unchecked Sendable {
@@ -622,15 +609,18 @@ final class ResumeOnce: @unchecked Sendable {
 
 final class HandwritingRecognizer {
 
-    /// تعرّف ذكي على كلمة/حرف مكتوب باليد (عربي أو إنجليزي):
-    /// تُرسم الضربات من جديد سوداء سميكة على أبيض بحجم سطر نص حقيقي
-    /// (~192px ارتفاعاً مع هوامش واسعة) لأن Vision يتوقع صورة سطر،
-    /// لا قصاصة صغيرة شفافة. تُجرَّب عدة نسخ (سماكة/هامش/تصحيح لغوي)
-    /// وعدة مجموعات لغات، ويُختار أفضل مرشح من topCandidates(5).
-    func recogniseStrokes(_ strokes: [PKStroke], language: String) async throws -> HandwritingRecognitionResult {
-        guard !strokes.isEmpty else { throw HandwritingRecognitionError.noStrokes }
+    /// تعرّف على كلمة/حرف مكتوب باليد (عربي أو إنجليزي)، ولو حرفاً
+    /// واحداً صغيراً: تُرسم الضربات من جديد سوداء على أبيض مكبَّرة
+    /// (4x على الأقل، وارتفاع الحروف ~288px مهما صغرت الكتابة على
+    /// الصفحة) مع هوامش بيضاء سخية وسمك خط مضاعف، لأن Vision يتوقع
+    /// صورة سطر نص حقيقي لا قصاصة صغيرة. تُجرَّب عدة نسخ
+    /// (سماكة/هامش/تصحيح لغوي) وعدة مجموعات لغات (ar+en معاً ثم كل
+    /// لغة وحدها)، ويُختار أعلى مرشح ثقة من topCandidates(10) دون أي
+    /// عتبة قبول. لا مرشح إطلاقاً = nil بصمت ويبقى الحبر كما هو.
+    func recogniseStrokes(_ strokes: [PKStroke], language: String) async -> HandwritingRecognitionResult? {
+        guard !strokes.isEmpty else { return nil }
         let bounds = strokes.map(\.renderBounds).reduce(CGRect.null) { $0.union($1) }.standardized
-        guard !bounds.isNull, !bounds.isEmpty else { throw HandwritingRecognitionError.renderingFailed }
+        guard !bounds.isNull, !bounds.isEmpty else { return nil }
 
         let preferArabic = !language.lowercased().hasPrefix("en")
         let arabicSupported = Self.supportsArabic()
@@ -642,21 +632,33 @@ final class HandwritingRecognizer {
             if arabicSupported { languageSets = [["en-US", "ar-SA"], ["en-US"], ["ar-SA"]] }
             else { languageSets = [["en-US"]] }
         }
-        // (سماكة الخط، هامش بالبكسل، تصحيح لغوي)
-        let variants: [(CGFloat, CGFloat, Bool)] = [
-            (1.7, 56, false), (2.6, 88, false), (1.2, 40, true), (3.4, 120, false)
+        // (مضاعف سمك الخط، سقف السمك نسبة لارتفاع الحروف، الهامش نسبة
+        // لارتفاع الحروف، تصحيح لغوي، ارتفاع الحروف المستهدف بالبكسل)
+        // سقف السمك مهم للكتابة الصغيرة: بدونه يبتلع الخط المضاعف
+        // تجويف حرف مثل o/ه فيصير كتلة سوداء لا يقرأها Vision.
+        let variants: [(CGFloat, CGFloat, CGFloat, Bool, CGFloat)] = [
+            (2.0, 0.13, 0.50, false, 288),
+            (2.0, 0.08, 0.65, false, 288),
+            (2.6, 0.18, 0.40, true, 224),
+            (1.4, 0.06, 0.85, false, 352),
+            (2.0, 0.11, 0.50, true, 288)
         ]
-        // تسلسل محاولات: الأرجح نجاحاً أولاً، وخروج مبكر عند ثقة جيدة.
-        let plan: [(Int, Int)] = [(0, 0), (0, 1), (1, 0), (2, 0), (1, 1), (3, 0), (0, 2), (2, 1)]
+        // تسلسل محاولات: الأرجح نجاحاً أولاً، وخروج مبكر عند ثقة جيدة
+        // حتى يبقى التحويل فورياً كلمةً كلمة. الثقة الهابطة لا ترفض
+        // المرشح أبداً؛ تُكمل المحاولات بحثاً عن أفضل منه فقط.
+        let plan: [(Int, Int)] = [(0, 0), (1, 0), (0, 1), (2, 0), (4, 0), (1, 1),
+                                  (3, 0), (0, 2), (2, 1), (1, 2), (3, 1), (4, 1)]
         var best: HandwritingRecognitionResult?
         var bestScore: Float = -1
         for step in plan {
             guard step.0 < variants.count, step.1 < languageSets.count else { continue }
             let variant = variants[step.0]
             guard let image = Self.render(strokes: strokes, bounds: bounds,
-                                          thicken: variant.0, pad: variant.1) else { continue }
+                                          thicken: variant.0, widthCap: variant.1,
+                                          padFraction: variant.2,
+                                          targetHeight: variant.4) else { continue }
             let found = await Self.recognise(image: image, languages: languageSets[step.1],
-                                             correction: variant.2, preferArabic: preferArabic)
+                                             correction: variant.3, preferArabic: preferArabic)
             guard let found else { continue }
             let text = Self.lookalikeLetters(found.text)
             let score = found.confidence + Self.scriptBonus(text, preferArabic: preferArabic)
@@ -664,10 +666,43 @@ final class HandwritingRecognizer {
                 bestScore = score
                 best = HandwritingRecognitionResult(text: text, confidence: found.confidence, rect: bounds)
             }
-            if bestScore >= 0.62 { break }
+            if bestScore >= 0.50 { break }
         }
         if let best { return best }
-        throw HandwritingRecognitionError.noRecognisedText
+        // آخر ملاذ صامت: حلقة مغلقة واحدة لم يقرأها Vision إطلاقاً
+        // (دائرة صغيرة مثلاً) تتحول لأقرب حرف شكلاً بدل بقائها وتنبيه
+        // عمر؛ وضع التحويل مفعَّل فالمقصود نص لا شكل هندسي.
+        if let loop = Self.closedLoopLetter(strokes, bounds: bounds, preferArabic: preferArabic) {
+            return HandwritingRecognitionResult(text: loop, confidence: 0, rect: bounds)
+        }
+        return nil
+    }
+
+    /// حرف الحلقة المغلقة الواحدة (o إنجليزياً، ه عربياً) إن كانت
+    /// الضربة الوحيدة مغلقة وقريبة من الاستدارة؛ غير ذلك nil.
+    private static func closedLoopLetter(_ strokes: [PKStroke], bounds: CGRect,
+                                         preferArabic: Bool) -> String? {
+        guard strokes.count == 1, let stroke = strokes.first else { return nil }
+        let path = stroke.path
+        guard path.count >= 8 else { return nil }
+        let side = max(bounds.width, bounds.height)
+        guard side >= 4 else { return nil }
+        let aspect = bounds.width / max(bounds.height, 1)
+        guard (0.45...2.2).contains(aspect) else { return nil }
+        let first = path[0].location.applying(stroke.transform)
+        let last = path[path.count - 1].location.applying(stroke.transform)
+        guard hypot(last.x - first.x, last.y - first.y) <= side * 0.35 else { return nil }
+        // النقاط تحيط بالمركز من جهات متقابلة، لا قوس مفتوح من جهة.
+        var minDX = CGFloat.greatestFiniteMagnitude, maxDX = -CGFloat.greatestFiniteMagnitude
+        var minDY = CGFloat.greatestFiniteMagnitude, maxDY = -CGFloat.greatestFiniteMagnitude
+        for i in 0..<path.count {
+            let loc = path[i].location.applying(stroke.transform)
+            minDX = min(minDX, loc.x - bounds.midX); maxDX = max(maxDX, loc.x - bounds.midX)
+            minDY = min(minDY, loc.y - bounds.midY); maxDY = max(maxDY, loc.y - bounds.midY)
+        }
+        guard minDX < -side * 0.2, maxDX > side * 0.2,
+              minDY < -side * 0.2, maxDY > side * 0.2 else { return nil }
+        return preferArabic ? "ه" : "o"
     }
 
     private static func supportsArabic() -> Bool {
@@ -690,16 +725,21 @@ final class HandwritingRecognizer {
         return map[text] ?? text
     }
 
-    /// رسم الضربات سوداء سميكة على أبيض بحجم سطر نص: ارتفاع الهدف
-    /// ~192px مهما صغرت الكتابة على الصفحة، مع هامش واسع حولها
-    /// (نقاط العربية فوق/تحت الحروف تحتاج هواءً حول الكلمة).
+    /// رسم الضربات سوداء على أبيض بحجم سطر نص: مقياس 4x على الأقل
+    /// وارتفاع حروف مستهدف مهما صغرت الكتابة على الصفحة (حرف بارتفاع
+    /// 10pt يصير ~288px)، مع هامش أبيض سخي حولها (نقاط العربية
+    /// فوق/تحت الحروف تحتاج هواءً حول الكلمة) وسمك خط مضاعف مسقوف
+    /// نسبة لارتفاع الحروف حتى لا يبتلع تجاويف الحروف الصغيرة.
     private static func render(strokes: [PKStroke], bounds: CGRect,
-                               thicken: CGFloat, pad: CGFloat) -> CGImage? {
-        var scale = 192 / max(bounds.height, 8)
-        scale = min(max(scale, 1.5), 12)
-        if bounds.width * scale > 1800 { scale = 1800 / max(bounds.width, 1) }
+                               thicken: CGFloat, widthCap: CGFloat,
+                               padFraction: CGFloat, targetHeight: CGFloat) -> CGImage? {
+        var scale = targetHeight / max(bounds.height, 1)
+        scale = min(max(scale, 4), 32)
+        if bounds.width * scale > 3000 { scale = 3000 / max(bounds.width, 1) }
+        let glyphHeight = bounds.height * scale
+        let pad = max(glyphHeight * padFraction, 48)
         let width = bounds.width * scale + pad * 2
-        let height = bounds.height * scale + pad * 2
+        let height = glyphHeight + pad * 2
         guard width >= 32, height >= 32 else { return nil }
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
@@ -713,7 +753,8 @@ final class HandwritingRecognizer {
             cg.setFillColor(UIColor.black.cgColor)
             cg.setLineCap(.round)
             cg.setLineJoin(.round)
-            let maxWidth = max(height * 0.20, 6)
+            let maxWidth = max(glyphHeight * widthCap, 6)
+            let minWidth = max(glyphHeight * 0.03, 6)
             for stroke in strokes {
                 let path = stroke.path
                 guard path.count > 0 else { continue }
@@ -723,7 +764,7 @@ final class HandwritingRecognizer {
                     let loc = point.location.applying(stroke.transform)
                     let mapped = CGPoint(x: (loc.x - bounds.minX) * scale + pad,
                                          y: (loc.y - bounds.minY) * scale + pad)
-                    let lineWidth = min(max(point.size.width * scale * thicken, 5), maxWidth)
+                    let lineWidth = min(max(point.size.width * scale * thicken, minWidth), maxWidth)
                     if let previous {
                         cg.setLineWidth(lineWidth)
                         cg.move(to: previous)
@@ -755,7 +796,7 @@ final class HandwritingRecognizer {
                     var bestText: String?
                     var bestScore: Float = -1
                     var bestConfidence: Float = 0
-                    for candidate in observation.topCandidates(5) {
+                    for candidate in observation.topCandidates(10) {
                         let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !text.isEmpty else { continue }
                         var score = candidate.confidence
@@ -787,7 +828,9 @@ final class HandwritingRecognizer {
             request.recognitionLevel = .accurate
             request.usesLanguageCorrection = correction
             request.recognitionLanguages = languages
-            request.minimumTextHeight = 0.04
+            // أدنى حد ممكن: الحرف الصغير وسط هوامش سخية لا يُستبعد
+            // لصغر نسبته من ارتفاع الصورة.
+            request.minimumTextHeight = 0.01
             let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
             let safeHandler = UncheckedSendable(value: handler)
             let safeRequest = UncheckedSendable(value: request)

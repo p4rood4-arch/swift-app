@@ -887,6 +887,14 @@ struct BoardTableObject: Identifiable, Codable, Equatable {
     var rowFractions: [CGFloat]?
     /// صور الخلايا بنفس شبكة cells؛ nil في الملفات القديمة.
     var cellImages: [[BoardTableCellImage?]]?
+    /// مرساة الجدول داخل تدفق نص الصفحة (مثل Pages): موضع حرفي في نص
+    /// الصفحة الأساسي يقع الجدول عنده، فإضافة أسطر فارغة (Enter) قبله
+    /// تدفعه لأسفل بمقدار سطر وحذفها ترفعه. nil في الملفات القديمة،
+    /// وتُشتق تلقائياً عند أول تعديل نص أو سحب دون أن يقفز الجدول.
+    var anchorOffset: Int? = nil
+    /// إزاحة عمودية ثابتة من نهاية النص قبل المرساة إلى أعلى الجدول
+    /// (مسافة الجدول عن النص الذي فوقه). السحب باللمس يحدّثها.
+    var anchorYOffset: CGFloat? = nil
     init(id: UUID = UUID(), rect: CGRect, rows: Int = 4, columns: Int = 4, style: Int = 0) {
         self.id = id
         let r = rect.standardized

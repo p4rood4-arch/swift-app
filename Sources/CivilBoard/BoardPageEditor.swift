@@ -524,7 +524,6 @@ struct BoardPageEditor: View {
                                                    afterDrawingData: afterDrawingData,
                                                    actionName: "ممحاة")
                 },
-                onRecognitionMessage: { reportMessage($0) },
                 onRecognizedText: { text, point in insertRecognizedText(text, at: point, page: page) },
                 inkWhileTyping: activeTextId != nil,
                 onSelectionDrag: { start, current, ended in handleSelectionDrag(start: start, current: current, ended: ended, page: page) },
@@ -921,172 +920,281 @@ struct BoardPageEditor: View {
 
     @ViewBuilder
     private func tablesLayer(page: BoardPageData) -> some View {
-            // جدول Pages: يُسحب من جسمه وينزل ثابتاً داخل الهامش ولا يخرج
-            // عنه أبداً (تقييد حي أثناء السحب لا عند الحفظ فقط)، مقبض سفلي
-            // لزيادة/إنقاص الصفوف، مقبض جانبي للأعمدة، ومقبض زاوية للتحجيم.
-            ForEach(page.extras.tables) { table in
-                let drag = objectDragOffsets[table.id] ?? .zero
-                let resize = objectResizeOffsets[table.id] ?? .zero
-                let preview = tableLivePreviews[table.id]
-                let liveTable = preview ?? table
-                let writable = page.writableRect
-                let liveRect = preview.map { constrainedTableRect($0.rect, writable: writable, resizing: true) }
-                    ?? constrainedTableRect(CGRect(x: table.x + drag.width, y: table.y + drag.height,
-                                                   width: table.w + resize.width,
-                                                   height: table.h + resize.height),
-                                            writable: writable, resizing: resize != .zero)
-                BoardTableView(table: liveTable,
-                               editingRow: editingCellTableID == table.id ? editingCellRow : nil,
-                               editingCol: editingCellTableID == table.id ? editingCellCol : nil,
-                               editingDraft: cellDraft,
-                               onTapCell: { row, col in beginCellEditing(table: table, row: row, col: col, page: page) },
-                               onCommitFractions: { cols, rows in
-                                   var updated = table
-                                   updated.columnFractions = cols
-                                   updated.rowFractions = rows
-                                   session.updateTable(updated, documentID: documentID, pageIndex: pageIndex)
-                               })
-                    .frame(width: liveRect.width, height: liveRect.height)
-                    .overlay(alignment: .bottomTrailing) {
-                        // مقبض زاوية التحجيم: الحافتان اليمنى والسفلى تلتصقان
-                        // بخطوط الإرشاد، ولا يتجاوز الجدول الهامش أبداً.
-                        Circle().fill(Color.white).overlay(Circle().stroke(PagesTheme.selection, lineWidth: 2))
-                            .frame(width: 22, height: 22).offset(x: 8, y: 8)
-                            .contentShape(Circle())
-                            .accessibilityLabel("تغيير حجم الجدول")
-                            .highPriorityGesture(DragGesture(minimumDistance: 1, coordinateSpace: .named(BoardPageSpace.name))
-                                .onChanged { value in
-                                    if editingCellTableID == table.id { finishCellEditing() }
-                                    let raw = CGRect(x: table.x, y: table.y,
-                                                     width: max(table.w + value.translation.width, 80),
-                                                     height: max(table.h + value.translation.height, 50))
-                                    let (snapped, guides) = snapRect(raw, page: page, excludeID: table.id,
-                                                                     movingEdges: [.right, .bottom],
-                                                                     minimumSize: CGSize(width: 80, height: 50))
-                                    let clamped = constrainedTableRect(snapped, writable: writable, resizing: true)
-                                    objectResizeOffsets[table.id] = CGSize(width: clamped.width - table.w,
-                                                                           height: clamped.height - table.h)
-                                    currentAlignmentGuides = clamped == snapped ? guides : []
-                                }
-                                .onEnded { value in
-                                    let raw = CGRect(x: table.x, y: table.y,
-                                                     width: max(table.w + value.translation.width, 80),
-                                                     height: max(table.h + value.translation.height, 50))
-                                    let (snapped, _) = snapRect(raw, page: page, excludeID: table.id,
-                                                                movingEdges: [.right, .bottom],
-                                                                minimumSize: CGSize(width: 80, height: 50))
-                                    let clamped = constrainedTableRect(snapped, writable: writable, resizing: true)
-                                    objectResizeOffsets[table.id] = nil
-                                    currentAlignmentGuides = []
-                                    showMarginGuides = false
-                                    var updated = table
-                                    updated.x = clamped.minX; updated.y = clamped.minY
-                                    updated.w = clamped.width; updated.h = clamped.height
-                                    if updated != table {
-                                        session.updateTable(updated, documentID: documentID, pageIndex: pageIndex)
-                                    }
-                                })
-                    }
-                    .overlay(alignment: .bottom) {
-                        // مقبض الصفوف: سحب لأسفل/لأعلى يزيد/ينقص الصفوف حياً.
-                        tableCountHandle(systemName: "chevron.up.chevron.down", label: "زيادة أو إنقاص الصفوف")
-                            .offset(y: 26)
-                            .highPriorityGesture(DragGesture(minimumDistance: 1, coordinateSpace: .named(BoardPageSpace.name))
-                                .onChanged { value in
-                                    if editingCellTableID == table.id { finishCellEditing() }
-                                    let live = tableCountPreview(table: table, page: page,
-                                                                 translation: value.translation, rows: true)
-                                    tableLivePreviews[table.id] = live
-                                    tableRowBadges[table.id] = "\(live.rowCount) صف"
-                                    currentAlignmentGuides = []
-                                }
-                                .onEnded { value in
-                                    let live = tableCountPreview(table: table, page: page,
-                                                                 translation: value.translation, rows: true)
-                                    tableLivePreviews[table.id] = nil
-                                    tableRowBadges[table.id] = nil
-                                    if live != table {
-                                        session.updateTable(live, documentID: documentID, pageIndex: pageIndex)
-                                    }
-                                })
-                    }
-                    .overlay(alignment: .trailing) {
-                        // مقبض الأعمدة: سحب لليمين/لليسار يزيد/ينقص الأعمدة حياً.
-                        tableCountHandle(systemName: "chevron.left.chevron.right", label: "زيادة أو إنقاص الأعمدة")
-                            .offset(x: 26)
-                            .highPriorityGesture(DragGesture(minimumDistance: 1, coordinateSpace: .named(BoardPageSpace.name))
-                                .onChanged { value in
-                                    if editingCellTableID == table.id { finishCellEditing() }
-                                    let live = tableCountPreview(table: table, page: page,
-                                                                 translation: value.translation, rows: false)
-                                    tableLivePreviews[table.id] = live
-                                    tableColumnBadges[table.id] = "\(live.columnCount) عمود"
-                                    currentAlignmentGuides = []
-                                }
-                                .onEnded { value in
-                                    let live = tableCountPreview(table: table, page: page,
-                                                                 translation: value.translation, rows: false)
-                                    tableLivePreviews[table.id] = nil
-                                    tableColumnBadges[table.id] = nil
-                                    if live != table {
-                                        session.updateTable(live, documentID: documentID, pageIndex: pageIndex)
-                                    }
-                                })
-                    }
-                    .overlay(alignment: .bottom) {
-                        if let badge = tableRowBadges[table.id] {
-                            tableCountBadge(badge).offset(y: 48)
-                        }
-                    }
-                    .overlay(alignment: .top) {
-                        if let badge = tableColumnBadges[table.id] {
-                            tableCountBadge(badge).offset(y: -34)
-                        }
-                    }
-                    .overlay(alignment: .topTrailing) {
-                        deleteXButton {
-                            if editingCellTableID == table.id { finishCellEditing() }
-                            tableLivePreviews[table.id] = nil
-                            tableRowBadges[table.id] = nil
-                            tableColumnBadges[table.id] = nil
-                            session.deleteTable(id: table.id, documentID: documentID, pageIndex: pageIndex)
-                        }
-                        .offset(x: 10, y: -10)
-                    }
-                    .position(x: liveRect.midX, y: liveRect.midY)
-                    .onLongPressGesture { finishCellEditing(); editingTable = table }
-                    .highPriorityGesture(DragGesture(minimumDistance: 8, coordinateSpace: .named(BoardPageSpace.name))
-                        .onChanged { value in
-                            if editingCellTableID == table.id { finishCellEditing() }
-                            let raw = table.rect.offsetBy(dx: value.translation.width, dy: value.translation.height)
-                            let (snapped, guides) = snapRect(raw, page: page, excludeID: table.id)
-                            let clamped = constrainedTableRect(snapped, writable: writable, resizing: false)
-                            objectDragOffsets[table.id] = CGSize(width: clamped.minX - table.x,
-                                                                 height: clamped.minY - table.y)
-                            currentAlignmentGuides = clamped == snapped ? guides : []
-                        }
-                        .onEnded { value in
-                            let raw = table.rect.offsetBy(dx: value.translation.width, dy: value.translation.height)
-                            let (snapped, _) = snapRect(raw, page: page, excludeID: table.id)
-                            let clamped = constrainedTableRect(snapped, writable: writable, resizing: false)
-                            objectDragOffsets[table.id] = nil
-                            currentAlignmentGuides = []
-                            showMarginGuides = false
-                            var updated = table
-                            updated.x = clamped.minX; updated.y = clamped.minY
-                            updated.w = clamped.width; updated.h = clamped.height
-                            if updated != table {
-                                session.updateTable(updated, documentID: documentID, pageIndex: pageIndex)
-                            }
-                        })
-                    .contextMenu {
-                        Button { finishCellEditing(); editingTable = table } label: { Label("إعدادات الجدول (صفوف/أعمدة/نمط)", systemImage: "tablecells") }
-                        Button { session.fitTableToMargins(id: table.id, documentID: documentID, pageIndex: pageIndex) } label: { Label("ملاءمة عرض الهوامش", systemImage: "arrow.left.and.right") }
-                        Button(role: .destructive) { session.deleteTable(id: table.id, documentID: documentID, pageIndex: pageIndex) } label: { Label("حذف الجدول", systemImage: "trash") }
-                    }
-                    .zIndex(945)
-            }
+        // جدول Pages: يُدرج فوراً داخل تدفق النص (الأسطر الفارغة قبله
+        // تدفعه لأسفل)، ويُسحب من جسمه أيضاً، ويبقى داخل الهامش دائماً.
+        // مقبض سفلي لعدد الصفوف وجانبي لعدد الأعمدة ومقبض زاوية
+        // للتحجيم، وكل مناطق لمسها داخل إطار الجدول وبمساحة 44pt
+        // على الأقل: اللمس خارج إطار العرض لا يصل في SwiftUI، وسحب
+        // الجسم ليس highPriority حتى لا يسرق سحب المقابض.
+        ForEach(page.extras.tables) { table in
+            tableItemView(table: table, page: page)
+        }
+    }
 
+    private func tableItemView(table: BoardTableObject, page: BoardPageData) -> some View {
+        let drag = objectDragOffsets[table.id] ?? .zero
+        let resize = objectResizeOffsets[table.id] ?? .zero
+        let preview = tableLivePreviews[table.id]
+        let liveTable = preview ?? table
+        let writable = page.writableRect
+        let liveRect: CGRect
+        if let preview {
+            liveRect = constrainedTableRect(preview.rect, writable: writable, resizing: true)
+        } else {
+            let proposed = CGRect(x: table.x + drag.width, y: table.y + drag.height,
+                                  width: table.w + resize.width,
+                                  height: table.h + resize.height)
+            liveRect = constrainedTableRect(proposed, writable: writable,
+                                            resizing: resize != .zero)
+        }
+        return BoardTableView(
+            table: liveTable,
+            editingRow: editingCellTableID == table.id ? editingCellRow : nil,
+            editingCol: editingCellTableID == table.id ? editingCellCol : nil,
+            editingDraft: cellDraft,
+            onTapCell: { row, col in beginCellEditing(table: table, row: row, col: col, page: page) },
+            onCommitFractions: { cols, rows in
+                var updated = table
+                updated.columnFractions = cols
+                updated.rowFractions = rows
+                session.updateTable(updated, documentID: documentID, pageIndex: pageIndex)
+            })
+            .frame(width: liveRect.width, height: liveRect.height)
+            .overlay(alignment: .top) {
+                if let badge = tableColumnBadges[table.id] {
+                    tableCountBadge(badge).padding(.top, 6)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if let badge = tableRowBadges[table.id] {
+                    tableCountBadge(badge).padding(.bottom, 52)
+                }
+            }
+            .overlay(alignment: .bottom) { rowCountHandle(table: table, page: page) }
+            .overlay(alignment: .trailing) { columnCountHandle(table: table, page: page) }
+            .overlay(alignment: .bottomTrailing) {
+                cornerResizeHandle(table: table, page: page, writable: writable)
+            }
+            .overlay(alignment: .topTrailing) { tableDeleteHandle(table: table) }
+            .position(x: liveRect.midX, y: liveRect.midY)
+            .onLongPressGesture { finishCellEditing(); editingTable = table }
+            .gesture(tableBodyDragGesture(table: table, page: page, writable: writable))
+            .contextMenu {
+                Button { finishCellEditing(); editingTable = table } label: {
+                    Label("إعدادات الجدول (تنسيق/صور الخلايا)", systemImage: "tablecells")
+                }
+                Button { session.fitTableToMargins(id: table.id, documentID: documentID, pageIndex: pageIndex) } label: {
+                    Label("ملاءمة عرض الهوامش", systemImage: "arrow.left.and.right")
+                }
+                Button(role: .destructive) {
+                    session.deleteTable(id: table.id, documentID: documentID, pageIndex: pageIndex)
+                } label: { Label("حذف الجدول", systemImage: "trash") }
+            }
+            .zIndex(945)
+    }
+
+    /// مقبض عدد الصفوف على الحافة السفلية: منطقة لمس 76×44 داخل
+    /// الجدول، سحب لأسفل/لأعلى يزيد/ينقص الصفوف حياً مع عدّاد.
+    private func rowCountHandle(table: BoardTableObject, page: BoardPageData) -> some View {
+        ZStack(alignment: .bottom) {
+            Color.clear
+            Capsule().fill(PagesTheme.selection)
+                .frame(width: 46, height: 16)
+                .overlay {
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(Color.white)
+                }
+                .padding(.bottom, 2)
+        }
+        .frame(width: 76, height: 44)
+        .contentShape(Rectangle())
+        .accessibilityLabel("زيادة أو إنقاص الصفوف")
+        .highPriorityGesture(DragGesture(minimumDistance: 2,
+                                         coordinateSpace: .named(BoardPageSpace.name))
+            .onChanged { value in
+                if editingCellTableID == table.id { finishCellEditing() }
+                let live = tableCountPreview(table: table, page: page,
+                                             translation: value.translation, rows: true)
+                tableLivePreviews[table.id] = live
+                tableRowBadges[table.id] = "\(live.rowCount) صف"
+                currentAlignmentGuides = []
+            }
+            .onEnded { value in
+                let live = tableCountPreview(table: table, page: page,
+                                             translation: value.translation, rows: true)
+                tableLivePreviews[table.id] = nil
+                tableRowBadges[table.id] = nil
+                if live != table {
+                    session.updateTable(live, documentID: documentID, pageIndex: pageIndex)
+                }
+            })
+    }
+
+    /// مقبض عدد الأعمدة على الحافة الجانبية اليمنى (اتجاه نمو الجدول
+    /// ومقبض زاوية التحجيم): منطقة لمس 44×76 داخل الجدول، سحب
+    /// لليمين/لليسار يزيد/ينقص الأعمدة حياً مع عدّاد.
+    private func columnCountHandle(table: BoardTableObject, page: BoardPageData) -> some View {
+        ZStack(alignment: .trailing) {
+            Color.clear
+            Capsule().fill(PagesTheme.selection)
+                .frame(width: 16, height: 46)
+                .overlay {
+                    Image(systemName: "chevron.left.chevron.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(Color.white)
+                }
+                .padding(.trailing, 2)
+        }
+        .frame(width: 44, height: 76)
+        .contentShape(Rectangle())
+        .accessibilityLabel("زيادة أو إنقاص الأعمدة")
+        .highPriorityGesture(DragGesture(minimumDistance: 2,
+                                         coordinateSpace: .named(BoardPageSpace.name))
+            .onChanged { value in
+                if editingCellTableID == table.id { finishCellEditing() }
+                let live = tableCountPreview(table: table, page: page,
+                                             translation: value.translation, rows: false)
+                tableLivePreviews[table.id] = live
+                tableColumnBadges[table.id] = "\(live.columnCount) عمود"
+                currentAlignmentGuides = []
+            }
+            .onEnded { value in
+                let live = tableCountPreview(table: table, page: page,
+                                             translation: value.translation, rows: false)
+                tableLivePreviews[table.id] = nil
+                tableColumnBadges[table.id] = nil
+                if live != table {
+                    session.updateTable(live, documentID: documentID, pageIndex: pageIndex)
+                }
+            })
+    }
+
+    /// مقبض زاوية التحجيم: منطقة لمس 44×44 داخل الزاوية السفلية
+    /// اليمنى، والحافتان المتحركتان تلتصقان بخطوط الإرشاد ولا
+    /// يتجاوز الجدول الهامش أبداً.
+    private func cornerResizeHandle(table: BoardTableObject, page: BoardPageData,
+                                    writable: CGRect) -> some View {
+        ZStack(alignment: .bottomTrailing) {
+            Color.clear
+            Circle().fill(Color.white)
+                .overlay(Circle().stroke(PagesTheme.selection, lineWidth: 2))
+                .frame(width: 20, height: 20)
+                .padding(2)
+        }
+        .frame(width: 44, height: 44)
+        .contentShape(Rectangle())
+        .accessibilityLabel("تغيير حجم الجدول")
+        .highPriorityGesture(DragGesture(minimumDistance: 2,
+                                         coordinateSpace: .named(BoardPageSpace.name))
+            .onChanged { value in
+                if editingCellTableID == table.id { finishCellEditing() }
+                let clamped = cornerResizedTableRect(table: table, page: page,
+                                                     writable: writable,
+                                                     translation: value.translation,
+                                                     guides: true)
+                objectResizeOffsets[table.id] = CGSize(width: clamped.width - table.w,
+                                                       height: clamped.height - table.h)
+            }
+            .onEnded { value in
+                let clamped = cornerResizedTableRect(table: table, page: page,
+                                                     writable: writable,
+                                                     translation: value.translation,
+                                                     guides: false)
+                objectResizeOffsets[table.id] = nil
+                currentAlignmentGuides = []
+                showMarginGuides = false
+                var updated = table
+                updated.x = clamped.minX; updated.y = clamped.minY
+                updated.w = clamped.width; updated.h = clamped.height
+                if updated != table {
+                    session.updateTable(updated, documentID: documentID, pageIndex: pageIndex)
+                }
+            })
+    }
+
+    private func cornerResizedTableRect(table: BoardTableObject, page: BoardPageData,
+                                        writable: CGRect, translation: CGSize,
+                                        guides: Bool) -> CGRect {
+        let raw = CGRect(x: table.x, y: table.y,
+                         width: max(table.w + translation.width, 80),
+                         height: max(table.h + translation.height, 50))
+        let (snapped, alignmentGuides) = snapRect(raw, page: page, excludeID: table.id,
+                                                  movingEdges: [.right, .bottom],
+                                                  minimumSize: CGSize(width: 80, height: 50))
+        let clamped = constrainedTableRect(snapped, writable: writable, resizing: true)
+        if guides {
+            currentAlignmentGuides = clamped == snapped ? alignmentGuides : []
+        }
+        return clamped
+    }
+
+    /// زر حذف الجدول داخل زاويته العلوية بمنطقة لمس 44×44 (قابل للتراجع).
+    private func tableDeleteHandle(table: BoardTableObject) -> some View {
+        Button {
+            if editingCellTableID == table.id { finishCellEditing() }
+            tableLivePreviews[table.id] = nil
+            tableRowBadges[table.id] = nil
+            tableColumnBadges[table.id] = nil
+            session.deleteTable(id: table.id, documentID: documentID, pageIndex: pageIndex)
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Color.clear
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 20))
+                    .foregroundStyle(Color.white, Color.red)
+                    .background(Circle().fill(Color.white))
+                    .padding(2)
+            }
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("حذف الجدول")
+    }
+
+    /// سحب جسم الجدول باللمس: إيماءة عادية لا highPriority حتى تفوز
+    /// مقابض الصفوف/الأعمدة/التحجيم ونقر الخلايا عليها. الحفظ عند
+    /// الإفلات يحدّث مرساة التدفق فتبقى الأسطر قادرة على دفعه.
+    private func tableBodyDragGesture(table: BoardTableObject, page: BoardPageData,
+                                      writable: CGRect) -> some Gesture {
+        DragGesture(minimumDistance: 10, coordinateSpace: .named(BoardPageSpace.name))
+            .onChanged { value in
+                if editingCellTableID == table.id { finishCellEditing() }
+                let clamped = draggedTableRect(table: table, page: page,
+                                               writable: writable,
+                                               translation: value.translation,
+                                               guides: true)
+                objectDragOffsets[table.id] = CGSize(width: clamped.minX - table.x,
+                                                     height: clamped.minY - table.y)
+            }
+            .onEnded { value in
+                let clamped = draggedTableRect(table: table, page: page,
+                                               writable: writable,
+                                               translation: value.translation,
+                                               guides: false)
+                objectDragOffsets[table.id] = nil
+                currentAlignmentGuides = []
+                showMarginGuides = false
+                var updated = table
+                updated.x = clamped.minX; updated.y = clamped.minY
+                updated.w = clamped.width; updated.h = clamped.height
+                if updated != table {
+                    session.updateTable(updated, documentID: documentID, pageIndex: pageIndex)
+                }
+            }
+    }
+
+    private func draggedTableRect(table: BoardTableObject, page: BoardPageData,
+                                  writable: CGRect, translation: CGSize,
+                                  guides: Bool) -> CGRect {
+        let raw = table.rect.offsetBy(dx: translation.width, dy: translation.height)
+        let (snapped, alignmentGuides) = snapRect(raw, page: page, excludeID: table.id)
+        let clamped = constrainedTableRect(snapped, writable: writable, resizing: false)
+        if guides {
+            currentAlignmentGuides = clamped == snapped ? alignmentGuides : []
+        }
+        return clamped
     }
 
     @ViewBuilder
@@ -1476,22 +1584,35 @@ struct BoardPageEditor: View {
         return CGRect(x: x, y: y, width: w, height: h)
     }
 
-    /// آخر صف فيه محتوى: النقصان بالمقبض لا يحذف خانات فيها محتوى بصمت.
+    /// محتوى الخلية نص أو صورة (بنصيها فوقها وتحتها): النقصان
+    /// بالمقبض أو المحرر لا يحذف خانات فيها محتوى بصمت أبداً.
+    private func tableCellHasContent(_ table: BoardTableObject, row: Int, col: Int) -> Bool {
+        if row < table.cells.count, col < table.cells[row].count,
+           !table.cells[row][col].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return table.cellImage(row: row, col: col) != nil
+    }
+
+    /// آخر صف فيه محتوى، وحد أدنى صف واحد دائماً.
     private func minimumTableRows(_ table: BoardTableObject) -> Int {
         var last = 0
-        for (index, row) in table.cells.enumerated()
-        where row.contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
-            last = index + 1
+        for row in 0..<table.rowCount {
+            for col in 0..<table.columnCount
+            where tableCellHasContent(table, row: row, col: col) {
+                last = max(last, row + 1)
+            }
         }
         return max(last, 1)
     }
 
+    /// آخر عمود فيه محتوى، وحد أدنى عمود واحد دائماً.
     private func minimumTableColumns(_ table: BoardTableObject) -> Int {
         var last = 0
-        for row in table.cells {
-            for (index, cell) in row.enumerated()
-            where !cell.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                last = max(last, index + 1)
+        for row in 0..<table.rowCount {
+            for col in 0..<table.columnCount
+            where tableCellHasContent(table, row: row, col: col) {
+                last = max(last, col + 1)
             }
         }
         return max(last, 1)
@@ -1550,19 +1671,6 @@ struct BoardPageEditor: View {
                         max(writable.maxX - base.minX, 1))
         let rect = CGRect(x: base.minX, y: base.minY, width: width, height: base.height)
         return adjustedTable(table, rowCount: nil, columnCount: desiredCount, rect: rect)
-    }
-
-    private func tableCountHandle(systemName: String, label: String) -> some View {
-        ZStack {
-            Circle().fill(PagesTheme.selection)
-            Image(systemName: systemName)
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(Color.white)
-        }
-        .frame(width: 26, height: 26)
-        .frame(width: 38, height: 38)
-        .contentShape(Rectangle())
-        .accessibilityLabel(label)
     }
 
     private func tableCountBadge(_ text: String) -> some View {
@@ -2175,12 +2283,12 @@ struct BoardTableView: View {
                 if onCommitFractions != nil {
                     // مقابض حدود الأعمدة على الحافة العلوية، والصفوف على الحافة الجانبية.
                     ForEach(0..<max(cols - 1, 0), id: \.self) { col in
-                        // المقبض مرئي على الحافة لكن منطقة لمسه داخل الجدول
-                        // (اللمس خارج إطار الجدول لا يصل في SwiftUI).
+                        // المقبض مرئي على الحافة العلوية لكن منطقة لمسه
+                        // 44×44 داخل الجدول (اللمس خارج إطاره لا يصل).
                         Capsule().fill(PagesTheme.selection).frame(width: 6, height: 26)
-                            .offset(y: -10)
-                            .frame(width: 30, height: 40).contentShape(Rectangle())
-                            .position(x: colX[col + 1], y: 10)
+                            .offset(y: -16)
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                            .position(x: colX[col + 1], y: 22)
                             .highPriorityGesture(DragGesture(minimumDistance: 1)
                                 .onChanged { value in
                                     let sign: CGFloat = layoutDirection == .rightToLeft ? -1 : 1
@@ -2193,10 +2301,12 @@ struct BoardTableView: View {
                                 })
                     }
                     ForEach(0..<max(rows - 1, 0), id: \.self) { row in
+                        // على الحافة اليسرى حتى لا تتنازع مع مقبض عدد
+                        // الأعمدة على الحافة اليمنى، ولمسها 44×44 داخلاً.
                         Capsule().fill(PagesTheme.selection).frame(width: 26, height: 6)
-                            .offset(x: 10)
-                            .frame(width: 40, height: 30).contentShape(Rectangle())
-                            .position(x: size.width - 10, y: rowY[row + 1])
+                            .offset(x: -16)
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                            .position(x: 22, y: rowY[row + 1])
                             .highPriorityGesture(DragGesture(minimumDistance: 1)
                                 .onChanged { value in
                                     previewRows = adjusted(table.resolvedRowFractions, at: row,
@@ -2634,6 +2744,15 @@ struct BoardTableEditorView: View {
         table.h += max(table.fontSize * table.lineSpacing * 1.6, 24)
     }
     private func removeRow() {
+        // لا حذف صامت: الصف الأخير يُحذف فقط إن كان فارغاً تماماً
+        // (نصاً وصوراً)، وحد أدنى صف واحد.
+        table.normalizeCells()
+        let lastRow = table.cells.count - 1
+        let lastRowHasContent = (0..<table.columnCount).contains { col in
+            !table.cells[lastRow][col].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || table.cellImage(row: lastRow, col: col) != nil
+        }
+        guard table.cells.count > 1, !lastRowHasContent else { return }
         table.rowFractions = nil
         if table.cells.count > 1 {
             // الارتفاع ينقص بنفس نسبة الصف المحذوف حتى لا تتمدد بقية الصفوف.
@@ -2654,8 +2773,16 @@ struct BoardTableEditorView: View {
         table.normalizeCells()
     }
     private func removeColumn() {
-        table.columnFractions = nil
+        // لا حذف صامت: العمود الأخير يُحذف فقط إن كان فارغاً تماماً
+        // (نصاً وصوراً)، وحد أدنى عمود واحد.
         table.normalizeCells()
+        let lastCol = table.columnCount - 1
+        let lastColHasContent = (0..<table.rowCount).contains { row in
+            !table.cells[row][lastCol].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || table.cellImage(row: row, col: lastCol) != nil
+        }
+        guard table.columnCount > 1, !lastColHasContent else { return }
+        table.columnFractions = nil
         if table.columnCount > 1 {
             for i in table.cells.indices { table.cells[i].removeLast() }
             selectedCol = min(selectedCol, max(table.columnCount - 1, 0))
@@ -2707,72 +2834,6 @@ struct BoardShapeGalleryView: View {
         }
     }
 }
-
-struct BoardTableGalleryView: View {
-    @Environment(\.dismiss) private var dismiss
-    let onPick: (Int, Int, Int) -> Void
-    @State private var customRows = 4
-    @State private var customColumns = 4
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text("جدول بمقاسك").font(.headline)
-                    HStack(spacing: 18) {
-                        Stepper("الصفوف: \(customRows)", value: $customRows, in: 1...20)
-                        Stepper("الأعمدة: \(customColumns)", value: $customColumns, in: 1...10)
-                    }
-                    BoardTableView(table: BoardTableObject(rect: CGRect(x: 0, y: 0, width: 320, height: 150), rows: customRows, columns: customColumns))
-                        .frame(height: 150)
-                    Button {
-                        onPick(customRows, customColumns, 3)
-                        dismiss()
-                    } label: {
-                        Label("إدراج الجدول في الصفحة", systemImage: "tablecells")
-                            .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 12)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(PagesTheme.accent)
-                    Text("أو قالب جاهز بنقرة واحدة").font(.headline)
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 14)], spacing: 14) {
-                        preset(title: "٤×٥", rows: 5, cols: 4)
-                        preset(title: "٤×٤", rows: 4, cols: 4)
-                        preset(title: "٣×٣", rows: 3, cols: 3)
-                        preset(title: "٥×٦", rows: 6, cols: 5)
-                        preset(title: "٣×٦", rows: 6, cols: 3)
-                        preset(title: "٢×٤", rows: 4, cols: 2)
-                    }
-                    Text("شكل موحد واحد: أبيض بحدود رمادية وبلا صفوف متناوبة، بخط Apple وآخر حجم نص وتباعد عدّلتهما. الجدول يُدرج بعرض الهوامش ولا يخرج عنها أبداً. انقر أي خلية للكتابة فيها مباشرة، واسحب مقابض الحدود الزرقاء لتغيير عرض عمود أو ارتفاع صف، واضغط مطولاً للإعدادات ومنها إدراج صورة داخل خلية، وزر X لحذفه.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                .padding()
-            }
-            .background(PagesTheme.groupedBackground)
-            .navigationTitle("إدراج جدول")
-            .navigationBarTitleDisplayMode(.inline)
-            .pagesBottomDone(title: "إغلاق") { dismiss() }
-        }
-        .environment(\.layoutDirection, .rightToLeft)
-    }
-
-    private func preset(title: String, rows: Int, cols: Int) -> some View {
-        Button {
-            onPick(rows, cols, 3)
-            dismiss()
-        } label: {
-            VStack(spacing: 8) {
-                BoardTableView(table: BoardTableObject(rect: CGRect(x: 0, y: 0, width: 140, height: 86), rows: rows, columns: cols))
-                    .frame(width: 140, height: 86)
-                Text(title).font(.caption).foregroundStyle(.primary)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 10)
-            .background(RoundedRectangle(cornerRadius: 12).fill(PagesTheme.card))
-        }
-        .buttonStyle(.plain)
-    }
-}
-
 
 /// يشغّل ترجمة آبل على الجهاز (iPadOS 18+) للنص المحدد بالإصبع.
 @available(iOS 18.0, *)

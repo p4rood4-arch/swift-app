@@ -285,6 +285,14 @@ final class EditorSession: ObservableObject {
             let x = min(max(t.x, writable.minX), max(writable.maxX - w, writable.minX))
             let y = min(max(t.y, writable.minY), max(writable.maxY - h, writable.minY))
             t.setRect(CGRect(x: x, y: y, width: w, height: h))
+            // نقل خارجي للجدول (تحديد شامل مثلاً) يحدّث إزاحة مرساته
+            // حتى لا يقفز عند تعديل النص التالي؛ التعديلات التي لا
+            // تحرّكه لا تمسّ مرساته.
+            if t.anchorOffset != nil,
+               let beforeY = beforeExtras.tables.first(where: { $0.id == t.id })?.y,
+               abs(beforeY - t.y) > 0.01 {
+                refreshTableAnchor(&t, page: &documents[di].pages[pageIndex])
+            }
             documents[di].pages[pageIndex].extras.tables[ti] = t
         }
         documents[di].pages[pageIndex].extras.pageNumber = pageIndex + 1
@@ -677,7 +685,16 @@ final class EditorSession: ObservableObject {
     func updateText(id: UUID, text: String, documentID: UUID, pageIndex: Int) {
         guard let di = documentIndex(documentID), documents[di].pages.indices.contains(pageIndex) else { return }
         if let ti = documents[di].pages[pageIndex].extras.texts.firstIndex(where: { $0.id == id }) {
+            let page = documents[di].pages[pageIndex]
+            let oldText = page.extras.texts[ti].text
+            let isBodyText = pageBodyTextIndex(page) == ti
             documents[di].pages[pageIndex].extras.texts[ti].text = text
+            // الجدول داخل تدفق النص: أسطر فارغة قبل مرساته تدفعه لأسفل
+            // وحذفها يرفعه، حياً مع كل ضغطة Enter في محرر نص الصفحة.
+            if isBodyText, !page.extras.tables.isEmpty {
+                repositionTablesForBodyTextChange(page: &documents[di].pages[pageIndex],
+                                                  oldText: oldText, newText: text)
+            }
         } else {
             let newText = BoardText(id: id, text: text, rect: CGRect(x: 50, y: 50, width: 200, height: 40), languageCode: "en-US", fontSize: 12)
             documents[di].pages[pageIndex].extras.texts.append(newText)
@@ -1487,6 +1504,146 @@ extension EditorSession {
         }
     }
 
+    // MARK: مرساة الجدول داخل تدفق نص الصفحة (مثل Pages)
+
+    /// نص الصفحة الأساسي الذي تُرسى فيه الجداول (نفس تعريف محرر الصفحة).
+    func pageBodyTextIndex(_ page: BoardPageData) -> Int? {
+        if let index = page.extras.texts.firstIndex(where: { $0.id == page.id }) {
+            return index
+        }
+        let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
+        return page.extras.texts.firstIndex(where: { $0.rect == writable })
+    }
+
+    /// ارتفاع الأسطر المرئية في نص الجسم قبل موضع المرساة: كل فقرة
+    /// فارغة سطر، والفقرة الطويلة تُقاس ملفوفة بعرض الهامش. ارتفاع
+    /// السطر ثابت (حجم الخط × تباعد الصفحة) كما في TextFlow، فكل
+    /// Enter قبل الجدول يدفعه بمقدار سطر واحد بالضبط.
+    func tableAnchorPrefixHeight(page: BoardPageData, body: BoardText, offset: Int) -> CGFloat {
+        let characters = Array(body.text)
+        let clampedOffset = min(max(offset, 0), characters.count)
+        guard clampedOffset > 0 else { return 0 }
+        let prefix = String(characters[..<clampedOffset])
+        let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
+        let lineHeight = max(body.fontSize * page.lineSpacing, 1)
+        var paragraphs = prefix.components(separatedBy: "\n")
+        // سطر أخير فارغ بعد \n أخيرة هو موضع الجدول نفسه لا سطر فوقه.
+        if prefix.hasSuffix("\n") { paragraphs.removeLast() }
+        var lines = 0
+        for paragraph in paragraphs {
+            if paragraph.isEmpty {
+                lines += 1
+                continue
+            }
+            let attributes = TextFlow.attributes(paragraph, font: body.font,
+                                                 spacing: page.lineSpacing,
+                                                 color: .black, arabic: body.isArabic)
+            let measured = (paragraph as NSString).boundingRect(
+                with: CGSize(width: writable.width, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin], attributes: attributes, context: nil).height
+            lines += max(Int(ceil(measured / lineHeight - 0.01)), 1)
+        }
+        return CGFloat(lines) * lineHeight
+    }
+
+    /// بعد تعديل نص الجسم: تُزاح مرساة كل جدول بمقدار التعديل إن وقع
+    /// قبلها، ثم يُعاد حساب موضعه من الأسطر قبل المرساة + إزاحته
+    /// الثابتة، مقيَّداً داخل الهامش (يتوقف عند حده ولا يخرج عنه).
+    func repositionTablesForBodyTextChange(page: inout BoardPageData,
+                                                   oldText: String, newText: String) {
+        guard oldText != newText, let bodyIndex = pageBodyTextIndex(page) else { return }
+        let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
+        let oldCharacters = Array(oldText)
+        let newCharacters = Array(newText)
+        // لاحقة مشتركة أولاً: عند تكرار الأسطر الفارغة يُنسب التعديل
+        // لأبكر موضع ممكن، فEnter قبل الجدول يُحسب قبل مرساته فعلاً.
+        var suffix = 0
+        while suffix < min(oldCharacters.count, newCharacters.count),
+              oldCharacters[oldCharacters.count - 1 - suffix]
+                == newCharacters[newCharacters.count - 1 - suffix] {
+            suffix += 1
+        }
+        var prefix = 0
+        while prefix < min(oldCharacters.count, newCharacters.count) - suffix,
+              oldCharacters[prefix] == newCharacters[prefix] {
+            prefix += 1
+        }
+        let editOldEnd = oldCharacters.count - suffix
+        let delta = newCharacters.count - oldCharacters.count
+        let insertedCount = newCharacters.count - prefix - suffix
+        for tableIndex in page.extras.tables.indices {
+            var table = page.extras.tables[tableIndex]
+            if table.anchorOffset == nil {
+                // جدول قديم بلا مرساة: تُشتق من موضعه قبل التعديل حتى
+                // لا يقفز، ثم يعمل مع الأسطر من هذا التعديل نفسه.
+                var oldBody = page.extras.texts[bodyIndex]
+                oldBody.text = oldText
+                table.anchorOffset = oldCharacters.count
+                table.anchorYOffset = table.y - writable.minY
+                    - tableAnchorPrefixHeight(page: page, body: oldBody,
+                                              offset: oldCharacters.count)
+            }
+            var anchor = table.anchorOffset ?? newCharacters.count
+            if editOldEnd <= anchor {
+                anchor += delta
+            } else if prefix < anchor {
+                anchor = prefix + insertedCount
+            }
+            anchor = min(max(anchor, 0), newCharacters.count)
+            table.anchorOffset = anchor
+            let body = page.extras.texts[bodyIndex]
+            let targetY = writable.minY
+                + tableAnchorPrefixHeight(page: page, body: body, offset: anchor)
+                + (table.anchorYOffset ?? 0)
+            table.y = min(max(targetY, writable.minY),
+                          max(writable.maxY - table.h, writable.minY))
+            page.extras.tables[tableIndex] = table
+        }
+    }
+
+    /// نقطة مرساة جديدة عند نهاية نص الجسم: بعد نهاية آخر سطر نصي
+    /// (حتى يدفع Enter قبل الجدول فعلاً) ومع سطر فارغ بعدها للكتابة
+    /// أسفل الجدول دون دفعه. يعيد موضع المرساة أو nil بلا نص جسم.
+    func ensureTableAnchorPoint(page: inout BoardPageData) -> Int? {
+        guard let bodyIndex = pageBodyTextIndex(page) else { return nil }
+        if page.extras.texts[bodyIndex].text.isEmpty {
+            page.extras.texts[bodyIndex].text = "\n"
+            return 0
+        }
+        if !page.extras.texts[bodyIndex].text.hasSuffix("\n") {
+            page.extras.texts[bodyIndex].text += "\n"
+        }
+        let anchor = page.extras.texts[bodyIndex].text.count
+        page.extras.texts[bodyIndex].text += "\n"
+        return anchor
+    }
+
+    /// يثبّت مرساة جدول على موضعه الحالي (بعد سحب/تحجيم/حفظ محرر):
+    /// السحب باللمس يحدّث الإزاحة الثابتة، والأسطر قبل المرساة تبقى
+    /// قادرة على دفعه ورفعه بعدها.
+    func refreshTableAnchor(_ table: inout BoardTableObject,
+                                    page: inout BoardPageData) {
+        let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
+        if table.anchorOffset == nil {
+            table.anchorOffset = ensureTableAnchorPoint(page: &page) ?? 0
+        }
+        if let bodyIndex = pageBodyTextIndex(page) {
+            let body = page.extras.texts[bodyIndex]
+            table.anchorYOffset = table.y - writable.minY
+                - tableAnchorPrefixHeight(page: page, body: body,
+                                          offset: table.anchorOffset ?? 0)
+        } else {
+            table.anchorYOffset = table.y - writable.minY
+        }
+    }
+
+    /// إدراج فوري بنقرة واحدة مثل Pages: جدول ٤×٤ بالشكل الموحد
+    /// وآخر حجم نص/تباعد، بلا معرض ولا خيارات ولا مقاسات. تغيير عدد
+    /// الصفوف/الأعمدة بعدها بالمقابض على الجدول نفسه.
+    func insertTable(documentID: UUID, pageIndex: Int) {
+        addTable(rows: 4, columns: 4, style: 3, documentID: documentID, pageIndex: pageIndex)
+    }
+
     func addTable(rows: Int, columns: Int, style: Int, documentID: UUID, pageIndex: Int,
                   cells: [[String]] = [], fontSize: CGFloat? = nil,
                   lineSpacing: CGFloat? = nil, textColorHex: String? = nil) {
@@ -1496,7 +1653,22 @@ extension EditorSession {
             let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
             let wanted = min(max(CGFloat(rows) * BoardTableFormatPreferences.fontSize * BoardTableFormatPreferences.lineSpacing * 1.6, 70), writable.height)
             var obstacles: [CGRect] = []
-            obstacles += page.extras.texts.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.map(\.rect)
+            // نص الجسم صندوقه بعرض/ارتفاع الهامش كله، لكن المشغول منه
+            // فعلياً أسطره فقط: الجدول يُدرج أسفل النص كما في Pages،
+            // لا في أسفل الصفحة لمجرد وجود كلمة في الأعلى.
+            for textItem in page.extras.texts
+            where textItem.id == page.id
+                ? !textItem.text.isEmpty
+                : !textItem.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if textItem.id == page.id {
+                    let usedHeight = self.tableAnchorPrefixHeight(
+                        page: page, body: textItem, offset: textItem.text.count)
+                    obstacles.append(CGRect(x: writable.minX, y: writable.minY,
+                                            width: writable.width, height: usedHeight))
+                } else {
+                    obstacles.append(textItem.rect)
+                }
+            }
             obstacles += page.extras.images.map(\.rect)
             obstacles += page.extras.shapes.map(\.rect)
             obstacles += page.extras.tables.map(\.rect)
@@ -1534,6 +1706,24 @@ extension EditorSession {
             if let fontSize { table.fontSize = fontSize }
             if let lineSpacing { table.lineSpacing = lineSpacing }
             table.textColorHex = textColorHex
+            // مرساة في تدفق النص عند نهاية نص الجسم: Enter قبل الجدول
+            // يدفعه لأسفل وحذف الأسطر يرفعه. سطر فارغ بعد المرساة حتى
+            // توجد كتابة أسفل الجدول لا تدفعه.
+            if self.pageBodyTextIndex(page) == nil {
+                let isArabic = UserDefaults.standard.object(forKey: "CivilBoard.KeyboardArabic") as? Bool ?? true
+                page.extras.texts.append(BoardText(
+                    id: page.id, text: "", rect: writable,
+                    languageCode: isArabic ? "ar" : "en-US",
+                    fontSize: PageMetrics.fontSize))
+            }
+            if let anchor = self.ensureTableAnchorPoint(page: &page),
+               let bodyIndex = self.pageBodyTextIndex(page) {
+                table.anchorOffset = anchor
+                table.anchorYOffset = chosenY - writable.minY
+                    - self.tableAnchorPrefixHeight(
+                        page: page, body: page.extras.texts[bodyIndex],
+                        offset: anchor)
+            }
             page.extras.tables.append(table)
         }
     }
@@ -1585,6 +1775,9 @@ extension EditorSession {
                 rect.origin.x = min(max(rect.minX, writable.minX), max(writable.maxX - rect.width, writable.minX))
                 rect.origin.y = min(max(rect.minY, writable.minY), max(writable.maxY - rect.height, writable.minY))
                 updated.setRect(rect)
+                // السحب/الحفظ يثبّت المرساة على الموضع الجديد حتى لا
+                // يقفز الجدول عند أول تعديل نص بعده.
+                self.refreshTableAnchor(&updated, page: &page)
                 page.extras.tables[i] = updated
             }
         }

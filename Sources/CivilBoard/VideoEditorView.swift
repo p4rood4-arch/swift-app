@@ -8,8 +8,9 @@ import CoreImage
 // النافذة العائمة تبقى مشغَّلة أثناء التمرير في الصفحات، ولا تتوقف
 // إلا إذا أوقفها المستخدم بنفسه.
 //
-// خط زمني سفلي بمصغرات المقاطع ومؤشر تشغيل قابل للسحب، معاينة فوقه،
-// وكل الأدوات في الأسفل فقط (لا أي زر علوي). القص بمقابض على المقطع
+// واجهة داكنة مثل CapCut: معاينة كبيرة تملأ العرض، وخط زمني سفلي
+// بمصغرات متصلة ومؤشر أبيض ثابت في المنتصف يُسحب الخط تحته، وكل
+// الأدوات في الأسفل فقط (لا أي زر علوي). القص بمقابض بيضاء على المقطع
 // المحدد، تقسيم عند المؤشر، حذف، نسخ، إعادة ترتيب، إضافة فيديو/صورة
 // من الصور أو الملفات (المنتقيات الموجودة في MediaSupport كما هي)،
 // والصورة مقطع بمدة قابلة للضبط. التصدير AVMutableComposition إلى
@@ -30,6 +31,9 @@ struct VideoEditorClip: Identifiable {
     var trimStart: Double
     var trimEnd: Double
     var thumbnail: UIImage?
+    /// إطارات موزعة على مدة المصدر لشريط المصغرات مثل CapCut؛
+    /// تُملأ بعد الإضافة حتى لا تتأخر إضافة المقطع.
+    var thumbnails: [UIImage] = []
 
     var isImage: Bool { sourceURL == nil }
     var duration: Double { max(trimEnd - trimStart, 0) }
@@ -76,6 +80,9 @@ final class VideoEditorModel: ObservableObject {
 
     private var timeObserver: Any?
     private var isScrubbing = false
+    /// كان التشغيل يعمل قبل بدء سحب الخط الزمني فيُستأنف بعده.
+    private var scrubWasPlaying = false
+    private var lastScrubSeekAt: Date = .distantPast
     private var rebuildTask: Task<Void, Never>?
     private var exportSession: AVAssetExportSession?
     /// يُضبط عند طلب إلغاء التصدير لتمييز الإلغاء عن الفشل.
@@ -91,7 +98,7 @@ final class VideoEditorModel: ObservableObject {
     init() {
         player.actionAtItemEnd = .pause
         timeObserver = player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.1, preferredTimescale: 600),
+            forInterval: CMTime(seconds: 0.05, preferredTimescale: 600),
             queue: .main
         ) { [weak self] time in
             MainActor.assumeIsolated {
@@ -146,8 +153,31 @@ final class VideoEditorModel: ObservableObject {
             selectedID = clip.id
             invalidateExport()
             scheduleRebuild()
+            loadThumbnails(forClipID: clip.id, url: url, duration: duration)
         } catch {
             errorMessage = VideoEditorError.unreadableClip(title).localizedDescription
+        }
+    }
+
+    /// يولّد إطارات الشريط الفيلمي في الخلفية ويحدّث المقطع عند جهوزها.
+    private func loadThumbnails(forClipID id: UUID, url: URL, duration: Double) {
+        Task { [weak self] in
+            let asset = AVURLAsset(url: url)
+            let count = 10
+            var frames: [UIImage] = []
+            for index in 0..<count {
+                let at = duration * (Double(index) + 0.5) / Double(count)
+                if let frame = await Self.thumbnail(for: asset, at: at) {
+                    frames.append(frame)
+                }
+            }
+            guard let self, !frames.isEmpty,
+                  let clipIndex = self.clips.firstIndex(where: { $0.id == id })
+            else { return }
+            self.clips[clipIndex].thumbnails = frames
+            if self.clips[clipIndex].thumbnail == nil {
+                self.clips[clipIndex].thumbnail = frames.first
+            }
         }
     }
 
@@ -289,6 +319,18 @@ final class VideoEditorModel: ObservableObject {
         scheduleRebuild()
     }
 
+    /// نقل مقطع إلى موضع نهائي جديد (سحب الترتيب على الخط الزمني).
+    func moveClip(id: UUID, toIndex target: Int) {
+        guard let index = clips.firstIndex(where: { $0.id == id }) else { return }
+        let clamped = min(max(target, 0), clips.count - 1)
+        guard clamped != index else { return }
+        let clip = clips.remove(at: index)
+        clips.insert(clip, at: clamped)
+        selectedID = id
+        invalidateExport()
+        scheduleRebuild()
+    }
+
     /// قص بداية/نهاية المقطع المحدد عند مؤشر التشغيل (حذف الجزء المقطوع).
     func trimSelectedToPlayhead(keepAfter: Bool) {
         guard let index = clips.firstIndex(where: { $0.id == selectedID }) else { return }
@@ -354,15 +396,43 @@ final class VideoEditorModel: ObservableObject {
                     completionHandler: { _ in })
     }
 
-    /// سحب مؤشر التشغيل على المسطرة.
+    /// سحب الخط الزمني تحت مؤشر ثابت في المنتصف: المعاينة تتبع
+    /// السحب مباشرة (seek مخنوق زمنياً حتى لا يختنق المشغّل)،
+    /// والتشغيل يتوقف أثناء السحب ويُستأنف بعده إن كان يعمل.
     func scrub(to seconds: Double) {
+        if !isScrubbing {
+            scrubWasPlaying = isPlaying
+            if isPlaying {
+                player.pause()
+                isPlaying = false
+            }
+        }
         isScrubbing = true
         playhead = min(max(seconds, 0), totalDuration)
+        let now = Date()
+        if now.timeIntervalSince(lastScrubSeekAt) > 0.07 {
+            lastScrubSeekAt = now
+            player.seek(to: CMTime(seconds: playhead, preferredTimescale: 600),
+                        toleranceBefore: CMTime(seconds: 0.1, preferredTimescale: 600),
+                        toleranceAfter: CMTime(seconds: 0.1, preferredTimescale: 600),
+                        completionHandler: { _ in })
+        }
     }
 
     func endScrub() {
+        guard isScrubbing else { return }
         isScrubbing = false
         seek(to: playhead)
+        if scrubWasPlaying, playhead < totalDuration - 0.05 {
+            player.play()
+            isPlaying = true
+        }
+        scrubWasPlaying = false
+    }
+
+    /// تراجع/تقدم زمني من أزرار النقل قرب الخط الزمني.
+    func skip(by seconds: Double) {
+        seek(to: playhead + seconds)
     }
 
     // MARK: بناء التركيب (معاينة وتصدير بنفس الطريقة)
@@ -801,10 +871,14 @@ final class VideoEditorModel: ObservableObject {
     }
 }
 
-// MARK: - واجهة المحرر
+// MARK: - واجهة المحرر (تصميم CapCut الداكن)
 
-/// ورقة محرر الفيديو: معاينة أعلى الخط الزمني (ليست أزراراً)، خط زمني
-/// سفلي بمصغرات ومؤشر سحب، وكل الأدوات والإغلاق والتصدير في الأسفل.
+/// ورقة محرر فيديو بمظهر CapCut: خلفية سوداء، معاينة كبيرة تملأ
+/// العرض في الأعلى (بلا أي زر علوي)، شريط نقل قرب الخط الزمني،
+/// خط زمني داكن بمصغرات متصلة ومؤشر تشغيل أبيض ثابت في المنتصف
+/// يُسحب الخط نفسه تحته، تحديد بإطار أبيض سميك ومقابض قص بيضاء،
+/// زر + في نهاية الخط، وشريط أدوات سفلي بأيقونات وعناوين عربية.
+/// الإغلاق والتصدير والمشاركة كلها في الأسفل فقط.
 struct VideoEditorView: View {
 
     /// فيديو يُفتح به المحرر (مضمّن/تسجيل)؛ nil لبدء مشروع فارغ.
@@ -819,36 +893,61 @@ struct VideoEditorView: View {
     @State private var showAddMenu = false
     @State private var showPhotoPicker = false
     @State private var showFilePicker = false
-    @State private var pixelsPerSecond: CGFloat = 28
+    @State private var pixelsPerSecond: CGFloat = 30
     @State private var trimDragOrigin: (id: UUID, start: Double, end: Double)?
     @State private var didLoadInitial = false
+    /// موضع تمرير الخط الزمني؛ إزاحته الأفقية هي موضع المؤشر نفسه
+    /// لأن محتوى المقاطع يبدأ بعد نصف عرض الشاشة.
+    @State private var scrollPosition = ScrollPosition()
+    /// المستخدم يسحب الخط الزمني بيده الآن (لا تمرير برمجي).
+    @State private var isTimelineScrubbing = false
+    @State private var draggingClipID: UUID?
+    @State private var dragTranslationX: CGFloat = 0
+    @State private var dropTargetIndex: Int?
+    @State private var zoomStartPPS: CGFloat?
+    @State private var showImageDuration = false
+    @State private var imageDurationDraft: Double = 3
 
-    private let clipHeight: CGFloat = 64
-    private let rulerHeight: CGFloat = 22
-    private let timelineSpace = "videoEditorTimeline"
+    // ألوان CapCut الداكنة.
+    private let editorBackground = Color(red: 0.04, green: 0.04, blue: 0.045)
+    private let panelBackground = Color(red: 0.09, green: 0.09, blue: 0.10)
+    private let timelineBackground = Color(red: 0.07, green: 0.07, blue: 0.075)
+    private let toolbarBackground = Color(red: 0.10, green: 0.10, blue: 0.11)
+    private let capCutYellow = Color(red: 1.0, green: 0.84, blue: 0.04)
+    private let hairline = Color.white.opacity(0.09)
+
+    private let clipSpacing: CGFloat = 2
+    private let addButtonWidth: CGFloat = 46
+    private let rulerHeight: CGFloat = 24
 
     var body: some View {
         GeometryReader { geometry in
-            VStack(spacing: 10) {
-                header
-                preview(maxHeight: min(380, max(geometry.size.height * 0.38, 140)))
-                timeline
-                selectedClipInfo
-                toolsRow
-                statusArea
-                if model.exportedURL != nil {
-                    exportedActions
+            let compact = geometry.size.height < 540
+            VStack(spacing: 0) {
+                preview
+                transportRow(width: geometry.size.width)
+                if !compact {
+                    contextRow
                 }
-                bottomBar
+                timeline(width: geometry.size.width,
+                         clipHeight: compact ? 46 : 58)
+                if showImageDuration, let clip = model.selectedClip, clip.isImage {
+                    imageDurationPanel(clip: clip)
+                }
+                statusStrip
+                if model.exportedURL != nil {
+                    exportedRow
+                }
+                toolsRow
+                actionBar
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 16)
-            .padding(.bottom, 12)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(PagesTheme.groupedBackground)
+        .background(editorBackground)
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
+        .presentationBackground(editorBackground)
+        .preferredColorScheme(.dark)
         .environment(\.layoutDirection, .rightToLeft)
         .task {
             guard !didLoadInitial else { return }
@@ -860,6 +959,28 @@ struct VideoEditorView: View {
         .onDisappear {
             model.pausePreview()
             model.cleanupTempFiles()
+        }
+        .onChange(of: model.playhead) { _, _ in
+            // أثناء التشغيل/التنقل البرمجي يتحرك الخط تحت المؤشر الثابت.
+            if !isTimelineScrubbing, draggingClipID == nil {
+                syncScrollToPlayhead(animated: !model.isPlaying)
+            }
+        }
+        .onChange(of: model.clips.count) { oldCount, newCount in
+            // مقطع جديد/منسوخ/مقسوم: انتقل بالمؤشر إلى بدايته.
+            if newCount > oldCount, let selected = model.selectedClip {
+                model.seek(to: model.startTime(ofClipID: selected.id))
+            }
+        }
+        .onChange(of: model.selectedID) { _, _ in
+            if let clip = model.selectedClip, clip.isImage {
+                imageDurationDraft = clip.duration
+            } else {
+                showImageDuration = false
+            }
+        }
+        .onChange(of: pixelsPerSecond) { _, _ in
+            DispatchQueue.main.async { syncScrollToPlayhead() }
         }
         .confirmationDialog("إضافة مقطع", isPresented: $showAddMenu,
                             titleVisibility: .visible) {
@@ -912,33 +1033,21 @@ struct VideoEditorView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { open() }
     }
 
-    // MARK: العنوان والمعاينة (بلا أزرار)
+    // MARK: المعاينة (بلا أزرار)
 
-    private var header: some View {
-        HStack(spacing: 8) {
-            Text("تحرير فيديو")
-                .font(.title3.bold())
-                .foregroundStyle(Color.primary)
-            Spacer(minLength: 0)
-            Text("\(Self.formatTime(model.playhead)) / \(Self.formatTime(model.totalDuration))")
-                .font(.subheadline.monospacedDigit())
-                .foregroundStyle(Color.secondary)
-        }
-    }
-
-    private func preview(maxHeight: CGFloat) -> some View {
+    private var preview: some View {
         ZStack {
             Color.black
             if model.clips.isEmpty {
-                VStack(spacing: 8) {
+                VStack(spacing: 10) {
                     Image(systemName: "film.stack")
-                        .font(.system(size: 34))
-                        .foregroundStyle(Color.white.opacity(0.7))
-                    Text("أضف فيديو أو صورة من زر «إضافة مقطع» في الأسفل")
+                        .font(.system(size: 40, weight: .light))
+                        .foregroundStyle(Color.white.opacity(0.45))
+                    Text("أضف فيديو أو صورة من زر + في نهاية الخط الزمني")
                         .font(.subheadline)
-                        .foregroundStyle(Color.white.opacity(0.85))
+                        .foregroundStyle(Color.white.opacity(0.75))
                         .multilineTextAlignment(.center)
-                        .padding(.horizontal, 20)
+                        .padding(.horizontal, 24)
                 }
             } else {
                 BoardVideoPlayerLayerView(player: model.player,
@@ -949,136 +1058,169 @@ struct VideoEditorView: View {
                     .tint(Color.white)
             }
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: maxHeight)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityLabel("معاينة الفيديو")
     }
 
-    // MARK: الخط الزمني
+    // MARK: شريط النقل قرب الخط الزمني
+
+    private func transportRow(width: CGFloat) -> some View {
+        let narrow = width < 560
+        return HStack(spacing: 4) {
+            Text("\(Self.formatTime(model.playhead)) / \(Self.formatTime(model.totalDuration))")
+                .font(.system(size: narrow ? 11 : 13, weight: .medium).monospacedDigit())
+                .foregroundStyle(Color.white.opacity(0.9))
+                .environment(\.layoutDirection, .leftToRight)
+                .frame(width: narrow ? 100 : 132, alignment: .leading)
+            Spacer(minLength: 0)
+            VideoEditorTransportButton(systemImage: "backward.end.fill",
+                                       label: "إلى البداية",
+                                       enabled: !model.clips.isEmpty) {
+                model.seek(to: 0)
+            }
+            VideoEditorTransportButton(systemImage: "gobackward.5",
+                                       label: "تراجع ٥ ثوانٍ",
+                                       enabled: !model.clips.isEmpty) {
+                model.skip(by: -5)
+            }
+            Button {
+                model.togglePlay()
+            } label: {
+                Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 19, weight: .bold))
+                    .foregroundStyle(Color.black)
+                    .frame(width: 46, height: 46)
+                    .background(Color.white, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(model.clips.isEmpty)
+            .opacity(model.clips.isEmpty ? 0.35 : 1)
+            .accessibilityLabel(model.isPlaying ? "إيقاف مؤقت" : "تشغيل المعاينة")
+            VideoEditorTransportButton(systemImage: "goforward.5",
+                                       label: "تقدم ٥ ثوانٍ",
+                                       enabled: !model.clips.isEmpty) {
+                model.skip(by: 5)
+            }
+            VideoEditorTransportButton(systemImage: "forward.end.fill",
+                                       label: "إلى النهاية",
+                                       enabled: !model.clips.isEmpty) {
+                model.seek(to: model.totalDuration)
+            }
+            Spacer(minLength: 0)
+            if !narrow {
+                VideoEditorTransportButton(systemImage: "minus.magnifyingglass",
+                                           label: "تصغير الخط الزمني",
+                                           enabled: pixelsPerSecond > 6) {
+                    pixelsPerSecond = max(pixelsPerSecond / 1.4, 6)
+                }
+                VideoEditorTransportButton(systemImage: "plus.magnifyingglass",
+                                           label: "تكبير الخط الزمني",
+                                           enabled: pixelsPerSecond < 90) {
+                    pixelsPerSecond = min(pixelsPerSecond * 1.4, 90)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(panelBackground)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(hairline).frame(height: 0.5)
+        }
+    }
+
+    // MARK: شريط سياق المقطع المحدد (أصفر مثل CapCut)
+
+    private var contextRow: some View {
+        HStack(spacing: 10) {
+            selectedClipInfoText
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if model.selectedClip != nil {
+                quickActionsBar
+            }
+            Color.clear
+                .frame(maxWidth: .infinity)
+                .frame(height: 1)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 40)
+        .background(editorBackground)
+    }
+
+    @ViewBuilder
+    private var selectedClipInfoText: some View {
+        if let clip = model.selectedClip {
+            Text(clip.isImage
+                 ? "\(clip.title) · مدة \(Self.formatTime(clip.duration))"
+                 : "\(clip.title) · \(Self.formatTime(clip.duration)) (قص \(Self.formatTime(clip.trimStart)) – \(Self.formatTime(clip.trimEnd)))")
+                .font(.system(size: 11))
+                .foregroundStyle(Color.white.opacity(0.55))
+                .lineLimit(1)
+        } else if model.clips.isEmpty {
+            Text("الخط الزمني فارغ")
+                .font(.system(size: 11))
+                .foregroundStyle(Color.white.opacity(0.4))
+        } else {
+            Text("اختر مقطعاً، واسحب الخط الزمني للتنقل، واضغط مطولاً على مقطع لترتيبه")
+                .font(.system(size: 11))
+                .foregroundStyle(Color.white.opacity(0.4))
+                .lineLimit(1)
+        }
+    }
+
+    /// شريط الإجراءات السريعة الأصفر فوق المقطع المحدد كما في الفيديو.
+    private var quickActionsBar: some View {
+        HStack(spacing: 0) {
+            VideoEditorQuickButton(systemImage: "scissors", label: "تقسيم عند المؤشر") {
+                model.splitAtPlayhead()
+            }
+            VideoEditorQuickButton(systemImage: "arrow.right.to.line",
+                                   label: "قص البداية عند المؤشر") {
+                model.trimSelectedToPlayhead(keepAfter: true)
+            }
+            VideoEditorQuickButton(systemImage: "arrow.left.to.line",
+                                   label: "قص النهاية عند المؤشر") {
+                model.trimSelectedToPlayhead(keepAfter: false)
+            }
+            VideoEditorQuickButton(systemImage: "doc.on.doc", label: "نسخ المقطع") {
+                model.copySelected()
+            }
+            VideoEditorQuickButton(systemImage: "trash", label: "حذف المقطع") {
+                model.deleteSelected()
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+        .background(capCutYellow, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+
+    // MARK: هندسة الخط الزمني
 
     /// عرض كل مقطع بالنقاط حسب مدته ومقياس الخط الزمني.
     private func clipWidth(_ clip: VideoEditorClip) -> CGFloat {
-        min(max(CGFloat(clip.duration) * pixelsPerSecond, 56), 420)
+        max(CGFloat(clip.duration) * pixelsPerSecond, 44)
     }
 
     private var timelineContentWidth: CGFloat {
-        model.clips.reduce(0) { $0 + clipWidth($1) }
-            + CGFloat(max(model.clips.count - 1, 0)) * 4
+        guard !model.clips.isEmpty else { return 200 }
+        return model.clips.reduce(0) { $0 + clipWidth($1) }
+            + CGFloat(model.clips.count - 1) * clipSpacing
     }
 
-    /// موضع مؤشر التشغيل بالنقاط داخل محتوى الخط الزمني.
-    private var playheadX: CGFloat {
+    /// مواضع المقاطع داخل محتوى الخط (0 = بداية أول مقطع).
+    private var clipFrames: [(id: UUID, x: CGFloat, width: CGFloat)] {
+        var frames: [(id: UUID, x: CGFloat, width: CGFloat)] = []
         var x: CGFloat = 0
-        var cursor: Double = 0
         for clip in model.clips {
             let width = clipWidth(clip)
-            if model.playhead <= cursor + clip.duration {
-                let fraction = clip.duration > 0
-                    ? (model.playhead - cursor) / clip.duration : 0
-                return x + width * CGFloat(min(max(fraction, 0), 1))
-            }
-            x += width + 4
-            cursor += clip.duration
+            frames.append((id: clip.id, x: x, width: width))
+            x += width + clipSpacing
         }
-        return max(timelineContentWidth, 0)
+        return frames
     }
 
-    /// تحويل موضع أفقي على المسطرة إلى زمن على الخط الزمني.
-    private func time(atX x: CGFloat) -> Double {
-        var cursorX: CGFloat = 0
-        var cursor: Double = 0
-        for clip in model.clips {
-            let width = clipWidth(clip)
-            if x <= cursorX + width {
-                let fraction = width > 0 ? Double((x - cursorX) / width) : 0
-                return cursor + min(max(fraction, 0), 1) * clip.duration
-            }
-            cursorX += width + 4
-            cursor += clip.duration
-        }
-        return model.totalDuration
-    }
-
-    private var timeline: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            ZStack(alignment: .topLeading) {
-                VStack(alignment: .leading, spacing: 4) {
-                    ruler
-                    HStack(spacing: 4) {
-                        ForEach(model.clips) { clip in
-                            clipView(clip)
-                        }
-                        if model.clips.isEmpty {
-                            RoundedRectangle(cornerRadius: 10)
-                                .strokeBorder(Color.secondary.opacity(0.4),
-                                              style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
-                                .frame(width: 220, height: clipHeight)
-                        }
-                    }
-                }
-                // مؤشر التشغيل فوق المسطرة والمقاطع.
-                Rectangle()
-                    .fill(PagesTheme.accent)
-                    .frame(width: 2, height: rulerHeight + 4 + clipHeight)
-                    .offset(x: playheadX - 1)
-                    .allowsHitTesting(false)
-                Circle()
-                    .fill(PagesTheme.accent)
-                    .frame(width: 12, height: 12)
-                    .offset(x: playheadX - 6, y: -2)
-                    .allowsHitTesting(false)
-            }
-            .frame(width: max(timelineContentWidth, 220),
-                   alignment: .topLeading)
-            .coordinateSpace(name: timelineSpace)
-            .padding(.vertical, 4)
-        }
-        // الخط الزمني يسير يساراً لليمين مثل CapCut حتى مع واجهة عربية.
-        .environment(\.layoutDirection, .leftToRight)
-        .padding(.horizontal, 4)
-        .padding(.vertical, 6)
-        .background(PagesTheme.card, in: RoundedRectangle(cornerRadius: 14))
-        .accessibilityLabel("الخط الزمني")
-    }
-
-    private var ruler: some View {
-        ZStack(alignment: .topLeading) {
-            Color.clear
-            ForEach(rulerMarks, id: \.self) { second in
-                VStack(spacing: 1) {
-                    Rectangle()
-                        .fill(Color.secondary.opacity(0.6))
-                        .frame(width: 1, height: second % 5 == 0 ? 8 : 5)
-                    if second % 5 == 0 || model.totalDuration > 30 {
-                        Text(Self.formatTime(Double(second)))
-                            .font(.system(size: 9).monospacedDigit())
-                            .foregroundStyle(Color.secondary)
-                            .fixedSize()
-                    }
-                }
-                .offset(x: xPosition(forTime: Double(second)))
-            }
-        }
-        .frame(width: max(timelineContentWidth, 220), height: rulerHeight,
-               alignment: .topLeading)
-        .contentShape(Rectangle())
-        // سحب المسطرة يحرّك مؤشر التشغيل؛ تمرير المقاطع نفسها يمرّر الخط.
-        .highPriorityGesture(
-            DragGesture(minimumDistance: 0, coordinateSpace: .named(timelineSpace))
-                .onChanged { value in
-                    model.scrub(to: time(atX: value.location.x))
-                }
-                .onEnded { _ in model.endScrub() }
-        )
-        .accessibilityLabel("مسطرة الزمن، اسحب لتحريك مؤشر التشغيل")
-    }
-
-    private var rulerMarks: [Int] {
-        let total = Int(model.totalDuration.rounded(.up))
-        guard total > 0 else { return [0] }
-        let step = total > 180 ? 30 : (total > 60 ? 10 : (total > 30 ? 5 : 1))
-        return Array(stride(from: 0, through: total, by: step))
+    /// موضع مؤشر التشغيل بالنقاط من بداية أول مقطع.
+    private var playheadX: CGFloat {
+        xPosition(forTime: model.playhead)
     }
 
     private func xPosition(forTime seconds: Double) -> CGFloat {
@@ -1091,76 +1233,366 @@ struct VideoEditorView: View {
                     ? (seconds - cursor) / clip.duration : 0
                 return x + width * CGFloat(min(max(fraction, 0), 1))
             }
-            x += width + 4
+            x += width + clipSpacing
             cursor += clip.duration
         }
-        return timelineContentWidth
+        return model.clips.isEmpty ? 0 : timelineContentWidth
     }
 
-    private func clipView(_ clip: VideoEditorClip) -> some View {
-        let width = clipWidth(clip)
-        let selected = model.selectedID == clip.id
-        return ZStack(alignment: .bottomLeading) {
-            if let thumbnail = clip.thumbnail {
-                Image(uiImage: thumbnail)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: width, height: clipHeight)
-                    .clipped()
-            } else {
-                Color(uiColor: .tertiarySystemFill)
-                    .frame(width: width, height: clipHeight)
-                Image(systemName: clip.isImage ? "photo" : "film")
-                    .foregroundStyle(Color.secondary)
-                    .frame(width: width, height: clipHeight)
+    /// تحويل موضع أفقي (إزاحة تمرير الخط) إلى زمن على الخط الزمني.
+    private func time(atX x: CGFloat) -> Double {
+        var cursorX: CGFloat = 0
+        var cursor: Double = 0
+        for clip in model.clips {
+            let width = clipWidth(clip)
+            if x <= cursorX + width {
+                let fraction = width > 0 ? Double((x - cursorX) / width) : 0
+                return cursor + min(max(fraction, 0), 1) * clip.duration
             }
-            HStack(spacing: 4) {
-                Image(systemName: clip.isImage ? "photo" : "film")
-                    .font(.system(size: 9, weight: .semibold))
-                Text("\(clip.title) · \(Self.formatTime(clip.duration))")
-                    .font(.system(size: 10, weight: .semibold))
-                    .lineLimit(1)
+            cursorX += width + clipSpacing
+            cursor += clip.duration
+        }
+        return model.totalDuration
+    }
+
+    private func syncScrollToPlayhead(animated: Bool = false) {
+        if animated {
+            withAnimation(.easeOut(duration: 0.25)) {
+                scrollPosition.scrollTo(x: playheadX)
+            }
+        } else {
+            scrollPosition.scrollTo(x: playheadX)
+        }
+    }
+
+    // MARK: الخط الزمني
+
+    private func timeline(width: CGFloat, clipHeight: CGFloat) -> some View {
+        ZStack {
+            ScrollView(.horizontal, showsIndicators: false) {
+                timelineContent(width: width, clipHeight: clipHeight)
+            }
+            .scrollPosition($scrollPosition)
+            .scrollDisabled(draggingClipID != nil)
+            .onScrollPhaseChange { _, newPhase, _ in
+                let userDriven = newPhase == .tracking
+                    || newPhase == .interacting
+                    || newPhase == .decelerating
+                if userDriven {
+                    isTimelineScrubbing = true
+                } else if newPhase == .idle, isTimelineScrubbing {
+                    isTimelineScrubbing = false
+                    model.endScrub()
+                    syncScrollToPlayhead()
+                }
+            }
+            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                geometry.contentOffset.x
+            } action: { _, newOffset in
+                guard isTimelineScrubbing, draggingClipID == nil,
+                      !model.clips.isEmpty else { return }
+                model.scrub(to: time(atX: newOffset))
+            }
+            centerPlayhead(clipHeight: clipHeight)
+        }
+        // الخط الزمني يسير يساراً لليمين مثل CapCut حتى مع واجهة عربية.
+        .environment(\.layoutDirection, .leftToRight)
+        .frame(height: rulerHeight + clipHeight + 14)
+        .background(timelineBackground)
+        .overlay(alignment: .top) {
+            Rectangle().fill(hairline).frame(height: 0.5)
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(hairline).frame(height: 0.5)
+        }
+        .simultaneousGesture(timelineZoomGesture)
+        .accessibilityLabel("الخط الزمني، اسحبه للتنقل تحت المؤشر الأبيض")
+    }
+
+    /// مؤشر التشغيل الأبيض الثابت في منتصف الشاشة.
+    private func centerPlayhead(clipHeight: CGFloat) -> some View {
+        ZStack(alignment: .top) {
+            Rectangle()
+                .fill(Color.white)
+                .frame(width: 2, height: rulerHeight + clipHeight + 14)
+                .shadow(color: Color.black.opacity(0.6), radius: 2)
+            Circle()
+                .fill(Color.white)
+                .frame(width: 11, height: 11)
+                .overlay {
+                    Circle().stroke(Color.black.opacity(0.35), lineWidth: 1)
+                }
+                .offset(y: 2)
+        }
+        .frame(maxWidth: .infinity, alignment: .center)
+        .allowsHitTesting(false)
+    }
+
+    private var timelineZoomGesture: some Gesture {
+        MagnifyGesture()
+            .onChanged { value in
+                if zoomStartPPS == nil {
+                    zoomStartPPS = pixelsPerSecond
+                }
+                guard let start = zoomStartPPS else { return }
+                pixelsPerSecond = min(max(start * value.magnification, 6), 90)
+            }
+            .onEnded { _ in
+                zoomStartPPS = nil
+                DispatchQueue.main.async { syncScrollToPlayhead() }
+            }
+    }
+
+    private func timelineContent(width: CGFloat, clipHeight: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ruler
+            clipsRow(clipHeight: clipHeight)
+        }
+        .padding(.leading, width / 2)
+        .padding(.trailing, width / 2)
+        .padding(.vertical, 6)
+    }
+
+    // MARK: مسطرة الزمن
+
+    /// خطوة علامات المسطرة بالثواني بحيث لا تتزاحم عند أي تكبير.
+    private var rulerStep: Int {
+        for step in [1, 2, 5, 10, 15, 30, 60, 120, 300]
+        where CGFloat(step) * pixelsPerSecond >= 30 {
+            return step
+        }
+        return 300
+    }
+
+    private var rulerLabelStep: Int {
+        for multiplier in [1, 2, 3, 5, 10, 20]
+        where CGFloat(rulerStep * multiplier) * pixelsPerSecond >= 64 {
+            return rulerStep * multiplier
+        }
+        return rulerStep * 20
+    }
+
+    private var rulerMarks: [Int] {
+        let total = Int(model.totalDuration.rounded(.up))
+        guard total > 0 else { return [0] }
+        return Array(stride(from: 0, through: total, by: rulerStep))
+    }
+
+    private var ruler: some View {
+        ZStack(alignment: .topLeading) {
+            Color.clear
+            ForEach(rulerMarks, id: \.self) { second in
+                rulerMark(second: second)
+            }
+        }
+        .frame(width: timelineContentWidth, height: rulerHeight,
+               alignment: .topLeading)
+    }
+
+    private func rulerMark(second: Int) -> some View {
+        let isLabel = second % rulerLabelStep == 0
+        return VStack(spacing: 1) {
+            if isLabel {
+                Text(Self.formatRulerTime(second))
+                    .font(.system(size: 9).monospacedDigit())
+                    .foregroundStyle(Color.white.opacity(0.55))
+                    .fixedSize()
+            } else {
+                Color.clear.frame(height: 11)
+            }
+            Rectangle()
+                .fill(Color.white.opacity(isLabel ? 0.55 : 0.3))
+                .frame(width: 1, height: isLabel ? 7 : 5)
+        }
+        .frame(width: 44, alignment: .center)
+        .offset(x: xPosition(forTime: Double(second)) - 22)
+    }
+
+    // MARK: صف المقاطع
+
+    private func clipsRow(clipHeight: CGFloat) -> some View {
+        ZStack(alignment: .topLeading) {
+            HStack(spacing: clipSpacing) {
+                if model.clips.isEmpty {
+                    emptyTimelineStrip(clipHeight: clipHeight)
+                } else {
+                    ForEach(model.clips) { clip in
+                        clipView(clip, height: clipHeight)
+                    }
+                }
+                addClipButton(clipHeight: clipHeight)
+                    .padding(.leading, 6)
+            }
+            if let dropTargetIndex, draggingClipID != nil {
+                Rectangle()
+                    .fill(capCutYellow)
+                    .frame(width: 3, height: clipHeight + 6)
+                    .offset(x: dropBoundaryX(index: dropTargetIndex) - 1.5, y: -3)
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(height: clipHeight)
+    }
+
+    private func emptyTimelineStrip(clipHeight: CGFloat) -> some View {
+        RoundedRectangle(cornerRadius: 6, style: .continuous)
+            .strokeBorder(Color.white.opacity(0.25),
+                          style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+            .background(Color.white.opacity(0.04),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .frame(width: 200, height: clipHeight)
+    }
+
+    /// زر + الواضح في نهاية الخط الزمني كما في CapCut.
+    private func addClipButton(clipHeight: CGFloat) -> some View {
+        Button {
+            showAddMenu = true
+        } label: {
+            VStack(spacing: 2) {
+                Image(systemName: "plus")
+                    .font(.system(size: 20, weight: .semibold))
+                Text("إضافة")
+                    .font(.system(size: 9, weight: .medium))
             }
             .foregroundStyle(Color.white)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
-            .background(Color.black.opacity(0.55), in: Capsule())
-            .padding(4)
+            .frame(width: addButtonWidth, height: clipHeight)
+            .background(Color.white.opacity(0.13),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(Color.white.opacity(0.35), lineWidth: 1)
+            }
         }
-        .frame(width: width, height: clipHeight)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .buttonStyle(.plain)
+        .accessibilityLabel("إضافة فيديو أو صورة")
+    }
+
+    /// موضع خط الإفلات عند ترتيب المقاطع بالسحب.
+    private func dropBoundaryX(index: Int) -> CGFloat {
+        let frames = clipFrames
+        if index <= 0 { return 0 }
+        if index >= frames.count { return timelineContentWidth }
+        return frames[index].x - clipSpacing / 2
+    }
+
+    // MARK: المقطع الواحد
+
+    private func clipView(_ clip: VideoEditorClip, height: CGFloat) -> some View {
+        let width = clipWidth(clip)
+        let selected = model.selectedID == clip.id
+        let isDragging = draggingClipID == clip.id
+        return ZStack(alignment: .bottomLeading) {
+            filmstrip(clip: clip, width: width, height: height)
+            clipDurationChip(clip: clip)
+                .padding(4)
+        }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(selected ? PagesTheme.accent : Color.black.opacity(0.12),
-                        lineWidth: selected ? 3 : 1)
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(selected || isDragging ? Color.white : Color.black.opacity(0.4),
+                        lineWidth: selected || isDragging ? 3 : 1)
         }
         .overlay(alignment: .leading) {
-            if selected && !clip.isImage {
-                trimHandle(clip: clip, isStart: true)
+            if selected {
+                trimHandle(clip: clip, isStart: true, height: height)
             }
         }
         .overlay(alignment: .trailing) {
             if selected {
-                trimHandle(clip: clip, isStart: false)
+                trimHandle(clip: clip, isStart: false, height: height)
             }
         }
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .scaleEffect(isDragging ? 1.06 : 1)
+        .shadow(color: Color.black.opacity(isDragging ? 0.55 : 0),
+                radius: isDragging ? 8 : 0, y: isDragging ? 4 : 0)
+        .offset(x: isDragging ? dragTranslationX : 0)
+        .zIndex(isDragging ? 2 : 0)
+        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         .onTapGesture { model.select(clip) }
+        .simultaneousGesture(reorderGesture(clip: clip))
         .accessibilityLabel("مقطع \(clip.title)، مدته \(Self.formatTime(clip.duration))")
         .accessibilityAddTraits(selected ? [.isSelected, .isButton] : [.isButton])
     }
 
-    /// مقبض قص على حافة المقطع المحدد؛ السحب يقص من تلك الجهة بحدود.
-    private func trimHandle(clip: VideoEditorClip, isStart: Bool) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 6)
-                .fill(PagesTheme.accent)
-            Image(systemName: "chevron.compact.left")
-                .font(.system(size: 12, weight: .bold))
-                .foregroundStyle(Color.white)
-                .rotationEffect(.degrees(isStart ? 0 : 180))
+    /// شريط مصغرات متصلة على طول المقطع مثل CapCut.
+    private func filmstrip(clip: VideoEditorClip, width: CGFloat,
+                           height: CGFloat) -> some View {
+        let tileWidth = height * 0.92
+        let tileCount = max(1, Int((width / tileWidth).rounded(.up)))
+        return HStack(spacing: 0) {
+            ForEach(0..<tileCount, id: \.self) { index in
+                filmstripTile(clip: clip,
+                              fraction: (Double(index) + 0.5) / Double(tileCount),
+                              width: tileWidth, height: height)
+            }
         }
-        .frame(width: 20, height: clipHeight)
+        .frame(width: width, height: height, alignment: .leading)
+        .clipped()
+        .background(Color.white.opacity(0.08))
+    }
+
+    @ViewBuilder
+    private func filmstripTile(clip: VideoEditorClip, fraction: Double,
+                               width: CGFloat, height: CGFloat) -> some View {
+        if let image = tileImage(clip: clip, fraction: fraction) {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: width, height: height)
+                .clipped()
+        } else {
+            ZStack {
+                Color.white.opacity(0.10)
+                Image(systemName: clip.isImage ? "photo" : "film")
+                    .font(.system(size: 14))
+                    .foregroundStyle(Color.white.opacity(0.5))
+            }
+            .frame(width: width, height: height)
+        }
+    }
+
+    /// إطار المصغرة المناسب لموضع البلاطة داخل المجال المقصوص.
+    private func tileImage(clip: VideoEditorClip, fraction: Double) -> UIImage? {
+        if clip.isImage {
+            return clip.thumbnail
+        }
+        if !clip.thumbnails.isEmpty, clip.sourceDuration > 0 {
+            let sourceTime = clip.trimStart + fraction * clip.duration
+            let index = Int(sourceTime / clip.sourceDuration
+                            * Double(clip.thumbnails.count))
+            return clip.thumbnails[min(max(index, 0), clip.thumbnails.count - 1)]
+        }
+        return clip.thumbnail
+    }
+
+    private func clipDurationChip(clip: VideoEditorClip) -> some View {
+        HStack(spacing: 3) {
+            if clip.isImage {
+                Image(systemName: "photo")
+                    .font(.system(size: 8, weight: .semibold))
+            }
+            Text(Self.formatTime(clip.duration))
+                .font(.system(size: 9, weight: .semibold).monospacedDigit())
+        }
+        .foregroundStyle(Color.white)
+        .padding(.horizontal, 5)
+        .padding(.vertical, 2)
+        .background(Color.black.opacity(0.55), in: Capsule())
+        .environment(\.layoutDirection, .leftToRight)
+    }
+
+    /// مقبض قص أبيض على حافة المقطع المحدد؛ السحب يقص من تلك الجهة.
+    private func trimHandle(clip: VideoEditorClip, isStart: Bool,
+                            height: CGFloat) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(Color.white)
+            Image(systemName: isStart ? "chevron.left" : "chevron.right")
+                .font(.system(size: 11, weight: .heavy))
+                .foregroundStyle(Color.black)
+        }
+        .frame(width: 18, height: height)
         .contentShape(Rectangle())
         .highPriorityGesture(
             DragGesture(minimumDistance: 1)
@@ -1169,11 +1601,16 @@ struct VideoEditorView: View {
                         trimDragOrigin = (clip.id, clip.trimStart, clip.trimEnd)
                     }
                     guard let origin = trimDragOrigin else { return }
-                    // نقاط لكل ثانية داخل هذا المقطع بعرضه الحالي.
                     let pointsPerSecond = max(
                         clipWidth(clip) / CGFloat(max(clip.duration, 0.1)), 1)
                     let delta = Double(value.translation.width / pointsPerSecond)
-                    if isStart {
+                    if clip.isImage {
+                        // الصورة: المقبضان يغيّران المدة.
+                        model.updateTrim(id: clip.id, start: 0,
+                                         end: isStart ? origin.end - delta
+                                                      : origin.end + delta,
+                                         rebuild: false)
+                    } else if isStart {
                         model.updateTrim(id: clip.id,
                                          start: origin.start + delta,
                                          end: origin.end, rebuild: false)
@@ -1196,174 +1633,174 @@ struct VideoEditorView: View {
         .accessibilityLabel(isStart ? "مقبض قص بداية المقطع" : "مقبض قص نهاية المقطع")
     }
 
-    // MARK: معلومات المقطع المحدد
-
-    @ViewBuilder
-    private var selectedClipInfo: some View {
-        if let clip = model.selectedClip {
-            HStack(spacing: 10) {
-                Text(clip.isImage
-                     ? "مقطع صورة"
-                     : "قص: \(Self.formatTime(clip.trimStart)) – \(Self.formatTime(clip.trimEnd)) من \(Self.formatTime(clip.sourceDuration))")
-                    .font(.footnote)
-                    .foregroundStyle(Color.secondary)
-                Spacer(minLength: 0)
-                if clip.isImage {
-                    Stepper(value: Binding(
-                        get: { clip.duration },
-                        set: { model.setImageDuration(id: clip.id, seconds: $0) }),
-                            in: 0.5...VideoEditorModel.maximumImageDuration,
-                            step: 0.5) {
-                        Text("المدة \(Self.formatTime(clip.duration))")
-                            .font(.footnote.weight(.semibold))
+    /// ضغط مطوّل ثم سحب لترتيب المقطع على الخط الزمني.
+    private func reorderGesture(clip: VideoEditorClip) -> some Gesture {
+        LongPressGesture(minimumDuration: 0.35)
+            .sequenced(before: DragGesture(minimumDistance: 0))
+            .onChanged { value in
+                switch value {
+                case .first(true):
+                    beginReorder(clip: clip)
+                case .second(true, let drag):
+                    beginReorder(clip: clip)
+                    if let drag {
+                        dragTranslationX = drag.translation.width
+                        dropTargetIndex = reorderTargetIndex(
+                            clip: clip, translationX: drag.translation.width)
                     }
-                    .fixedSize()
+                default:
+                    break
                 }
             }
-            .frame(minHeight: 28)
-        } else {
-            Text("اختر مقطعاً من الخط الزمني لقصّه أو تقسيمه أو حذفه")
-                .font(.footnote)
-                .foregroundStyle(Color.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(minHeight: 28)
-        }
-    }
-
-    // MARK: أدوات سفلية
-
-    private var toolsRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                toolButton(title: "تقسيم عند المؤشر", systemImage: "scissors",
-                           enabled: !model.clips.isEmpty) {
-                    model.splitAtPlayhead()
+            .onEnded { _ in
+                guard draggingClipID == clip.id else { return }
+                if let dropTargetIndex {
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        model.moveClip(id: clip.id, toIndex: dropTargetIndex)
+                    }
                 }
-                toolButton(title: "قص البداية عند المؤشر",
-                           systemImage: "arrow.right.to.line",
-                           enabled: model.selectedClip != nil) {
-                    model.trimSelectedToPlayhead(keepAfter: true)
-                }
-                toolButton(title: "قص النهاية عند المؤشر",
-                           systemImage: "arrow.left.to.line",
-                           enabled: model.selectedClip != nil) {
-                    model.trimSelectedToPlayhead(keepAfter: false)
-                }
-                toolButton(title: "نسخ المقطع", systemImage: "doc.on.doc",
-                           enabled: model.selectedClip != nil) {
-                    model.copySelected()
-                }
-                toolButton(title: "حذف المقطع", systemImage: "trash",
-                           enabled: model.selectedClip != nil,
-                           destructive: true) {
-                    model.deleteSelected()
-                }
-                toolButton(title: "تقديم", systemImage: "chevron.left",
-                           enabled: model.selectedClip != nil) {
-                    model.moveSelected(by: -1)
-                }
-                toolButton(title: "تأخير", systemImage: "chevron.right",
-                           enabled: model.selectedClip != nil) {
-                    model.moveSelected(by: 1)
-                }
-                toolButton(title: "تكبير الخط الزمني",
-                           systemImage: "plus.magnifyingglass",
-                           enabled: pixelsPerSecond < 80) {
-                    pixelsPerSecond = min(pixelsPerSecond * 1.4, 80)
-                }
-                toolButton(title: "تصغير الخط الزمني",
-                           systemImage: "minus.magnifyingglass",
-                           enabled: pixelsPerSecond > 8) {
-                    pixelsPerSecond = max(pixelsPerSecond / 1.4, 8)
-                }
+                draggingClipID = nil
+                dragTranslationX = 0
+                dropTargetIndex = nil
+                DispatchQueue.main.async { syncScrollToPlayhead() }
             }
-            .padding(.vertical, 2)
-        }
     }
 
-    private func toolButton(title: String,
-                            systemImage: String,
-                            enabled: Bool,
-                            destructive: Bool = false,
-                            action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: systemImage)
+    private func beginReorder(clip: VideoEditorClip) {
+        guard draggingClipID != clip.id else { return }
+        draggingClipID = clip.id
+        dragTranslationX = 0
+        dropTargetIndex = model.clips.firstIndex(where: { $0.id == clip.id })
+        model.selectedID = clip.id
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    /// الموضع النهائي للمقطع المسحوب حسب مركزِه أثناء السحب.
+    private func reorderTargetIndex(clip: VideoEditorClip,
+                                    translationX: CGFloat) -> Int {
+        let frames = clipFrames
+        guard let own = frames.first(where: { $0.id == clip.id }) else { return 0 }
+        let draggedCenter = own.x + own.width / 2 + translationX
+        var target = 0
+        for frame in frames where frame.id != clip.id {
+            if frame.x + frame.width / 2 < draggedCenter {
+                target += 1
+            }
+        }
+        return target
+    }
+
+    // MARK: مدة الصورة
+
+    private func imageDurationPanel(clip: VideoEditorClip) -> some View {
+        HStack(spacing: 12) {
+            Text("مدة الصورة")
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(destructive ? Color.red : Color.primary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(PagesTheme.card, in: Capsule())
+                .foregroundStyle(Color.white)
+            Slider(value: $imageDurationDraft,
+                   in: 0.5...VideoEditorModel.maximumImageDuration,
+                   step: 0.5) { editing in
+                if !editing {
+                    model.setImageDuration(id: clip.id, seconds: imageDurationDraft)
+                }
+            }
+            .tint(capCutYellow)
+            Text(Self.formatTime(imageDurationDraft))
+                .font(.subheadline.monospacedDigit())
+                .foregroundStyle(Color.white.opacity(0.85))
+                .frame(width: 56)
+            Button("تم") { showImageDuration = false }
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(capCutYellow)
         }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
-        .opacity(enabled ? 1 : 0.4)
-        .accessibilityLabel(title)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(panelBackground)
+        .overlay(alignment: .top) {
+            Rectangle().fill(hairline).frame(height: 0.5)
+        }
     }
 
     // MARK: الحالة والتقدم
 
     @ViewBuilder
-    private var statusArea: some View {
+    private var statusStrip: some View {
         if let progress = model.exportProgress {
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 ProgressView(value: progress)
-                    .tint(PagesTheme.accent)
+                    .tint(capCutYellow)
                 Text("\(Int((progress * 100).rounded()))٪")
                     .font(.footnote.monospacedDigit())
-                    .foregroundStyle(Color.secondary)
+                    .foregroundStyle(Color.white)
                 Button("إلغاء التصدير", role: .destructive) {
                     model.cancelExport()
                 }
                 .font(.footnote.weight(.semibold))
             }
-        }
-        if let error = model.errorMessage {
-            Text(error)
-                .font(.footnote)
-                .foregroundStyle(Color.red)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(panelBackground)
+        } else if let error = model.errorMessage {
+            statusText(error, color: Color.red.opacity(0.95))
         } else if let status = model.statusMessage {
-            Text(status)
-                .font(.footnote)
-                .foregroundStyle(Color.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            statusText(status, color: Color.white.opacity(0.65))
         }
     }
 
-    // MARK: إجراءات ما بعد التصدير (سفلية)
+    private func statusText(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.footnote)
+            .foregroundStyle(color)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+            .background(panelBackground)
+    }
 
-    private var exportedActions: some View {
+    // MARK: إجراءات ما بعد التصدير
+
+    private var exportedRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 if let exportedURL = model.exportedURL {
                     ShareLink(item: exportedURL) {
-                        Label("مشاركة", systemImage: "square.and.arrow.up")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Color.primary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(PagesTheme.card, in: Capsule())
+                        VideoEditorChipLabel(title: "مشاركة",
+                                             systemImage: "square.and.arrow.up")
                     }
                     .accessibilityLabel("مشاركة الفيديو المصدَّر")
                 }
-                toolButton(title: "حفظ في الصور", systemImage: "photo.badge.plus",
-                           enabled: true) {
+                Button {
                     Task { await model.saveExportedToPhotos() }
+                } label: {
+                    VideoEditorChipLabel(title: "حفظ في الصور",
+                                         systemImage: "photo.badge.plus")
                 }
-                toolButton(title: "إدراج في الصفحة", systemImage: "plus.rectangle.on.rectangle",
-                           enabled: true) {
+                .buttonStyle(.plain)
+                Button {
                     insertExported()
+                } label: {
+                    VideoEditorChipLabel(title: "إدراج في الصفحة",
+                                         systemImage: "plus.rectangle.on.rectangle")
                 }
-                toolButton(title: "نافذة عائمة", systemImage: "rectangle.on.rectangle",
-                           enabled: true) {
+                .buttonStyle(.plain)
+                Button {
                     if let exportedURL = model.exportedURL {
                         BoardVideoPlaybackCenter.shared.playFloating(
                             url: exportedURL, title: "فيديو محرَّر")
                         onClose()
                     }
+                } label: {
+                    VideoEditorChipLabel(title: "نافذة عائمة",
+                                         systemImage: "rectangle.on.rectangle")
                 }
+                .buttonStyle(.plain)
             }
-            .padding(.vertical, 2)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+        .background(panelBackground)
+        .overlay(alignment: .top) {
+            Rectangle().fill(hairline).frame(height: 0.5)
         }
     }
 
@@ -1375,67 +1812,122 @@ struct VideoEditorView: View {
         }
     }
 
-    // MARK: الشريط السفلي الرئيسي
+    // MARK: شريط الأدوات السفلي (أيقونة وعنوان صغير تحتها)
 
-    private var bottomBar: some View {
-        HStack(spacing: 10) {
+    private var selectedIndex: Int? {
+        model.clips.firstIndex(where: { $0.id == model.selectedID })
+    }
+
+    private var toolsRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 2) {
+                VideoEditorToolButton(title: "إضافة", systemImage: "plus",
+                                      enabled: true) {
+                    showAddMenu = true
+                }
+                VideoEditorToolButton(title: "تقسيم", systemImage: "scissors",
+                                      enabled: !model.clips.isEmpty) {
+                    model.splitAtPlayhead()
+                }
+                VideoEditorToolButton(title: "قص البداية",
+                                      systemImage: "arrow.right.to.line",
+                                      enabled: model.selectedClip != nil) {
+                    model.trimSelectedToPlayhead(keepAfter: true)
+                }
+                VideoEditorToolButton(title: "قص النهاية",
+                                      systemImage: "arrow.left.to.line",
+                                      enabled: model.selectedClip != nil) {
+                    model.trimSelectedToPlayhead(keepAfter: false)
+                }
+                VideoEditorToolButton(title: "نسخ", systemImage: "doc.on.doc",
+                                      enabled: model.selectedClip != nil) {
+                    model.copySelected()
+                }
+                VideoEditorToolButton(title: "حذف", systemImage: "trash",
+                                      enabled: model.selectedClip != nil) {
+                    model.deleteSelected()
+                }
+                VideoEditorToolButton(title: "تقديم", systemImage: "arrow.left",
+                                      enabled: (selectedIndex ?? 0) > 0) {
+                    model.moveSelected(by: -1)
+                }
+                VideoEditorToolButton(title: "تأخير", systemImage: "arrow.right",
+                                      enabled: selectedIndex != nil
+                                          && (selectedIndex ?? 0) < model.clips.count - 1) {
+                    model.moveSelected(by: 1)
+                }
+                if let clip = model.selectedClip, clip.isImage {
+                    VideoEditorToolButton(title: "مدة الصورة", systemImage: "timer",
+                                          enabled: true) {
+                        imageDurationDraft = clip.duration
+                        showImageDuration.toggle()
+                    }
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+        }
+        .background(toolbarBackground)
+        .overlay(alignment: .top) {
+            Rectangle().fill(hairline).frame(height: 0.5)
+        }
+    }
+
+    // MARK: الشريط السفلي الرئيسي (إغلاق + تصدير)
+
+    private var actionBar: some View {
+        HStack(spacing: 12) {
             Button(action: onClose) {
-                Text("إغلاق")
-                    .font(.headline)
-                    .foregroundStyle(Color.primary)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 14)
-                    .background(PagesTheme.card, in: RoundedRectangle(cornerRadius: 14))
+                HStack(spacing: 6) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .bold))
+                    Text("إغلاق")
+                        .font(.headline)
+                }
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .background(Color.white.opacity(0.12),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .buttonStyle(.plain)
             .accessibilityLabel("إغلاق المحرر")
 
-            Button {
-                showAddMenu = true
-            } label: {
-                Label("إضافة مقطع", systemImage: "plus")
-                    .font(.headline)
-                    .foregroundStyle(Color.primary)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 14)
-                    .background(PagesTheme.card, in: RoundedRectangle(cornerRadius: 14))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("إضافة مقطع فيديو أو صورة")
-
             Spacer(minLength: 0)
 
-            Button {
-                model.togglePlay()
-            } label: {
-                Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(Color.white)
-                    .frame(width: 52, height: 52)
-                    .background(PagesTheme.accent, in: Circle())
+            if model.exportedURL != nil {
+                HStack(spacing: 4) {
+                    Image(systemName: "checkmark.circle.fill")
+                    Text("تم التصدير")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .foregroundStyle(Color.green)
             }
-            .buttonStyle(.plain)
-            .disabled(model.clips.isEmpty)
-            .opacity(model.clips.isEmpty ? 0.4 : 1)
-            .accessibilityLabel(model.isPlaying ? "إيقاف مؤقت" : "تشغيل المعاينة")
-
-            Spacer(minLength: 0)
 
             Button {
                 model.export()
             } label: {
-                Label("تصدير", systemImage: "square.and.arrow.down")
-                    .font(.headline)
-                    .foregroundStyle(Color.white)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 14)
-                    .background(PagesTheme.accent, in: RoundedRectangle(cornerRadius: 14))
+                HStack(spacing: 7) {
+                    Image(systemName: "square.and.arrow.down")
+                        .font(.system(size: 15, weight: .bold))
+                    Text(model.isExporting ? "جارٍ التصدير…" : "تصدير")
+                        .font(.headline)
+                }
+                .foregroundStyle(Color.black)
+                .padding(.horizontal, 28)
+                .padding(.vertical, 12)
+                .background(capCutYellow,
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .buttonStyle(.plain)
             .disabled(model.clips.isEmpty || model.isExporting)
             .opacity(model.clips.isEmpty || model.isExporting ? 0.4 : 1)
-            .accessibilityLabel("تصدير الفيديو MP4")
+            .accessibilityLabel("دمج المقاطع وتصدير الفيديو MP4")
         }
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 12)
+        .background(toolbarBackground)
     }
 
     private static func formatTime(_ seconds: Double) -> String {
@@ -1443,5 +1935,97 @@ struct VideoEditorView: View {
         let minutes = Int(clamped) / 60
         let rest = clamped - Double(minutes * 60)
         return String(format: "%d:%04.1f", minutes, rest)
+    }
+
+    private static func formatRulerTime(_ seconds: Int) -> String {
+        String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+}
+
+// MARK: - عناصر صغيرة
+
+/// زر أداة سفلي: أيقونة وعنوان عربي صغير تحتها مثل CapCut.
+private struct VideoEditorToolButton: View {
+    let title: String
+    let systemImage: String
+    let enabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 20, weight: .regular))
+                    .frame(height: 24)
+                Text(title)
+                    .font(.system(size: 10, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(Color.white.opacity(enabled ? 0.92 : 0.28))
+            .frame(width: 64, height: 54)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityLabel(title)
+    }
+}
+
+/// زر نقل أيقوني قرب الخط الزمني.
+private struct VideoEditorTransportButton: View {
+    let systemImage: String
+    let label: String
+    let enabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(Color.white.opacity(enabled ? 0.9 : 0.28))
+                .frame(width: 40, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityLabel(label)
+    }
+}
+
+/// زر أيقوني أسود داخل الشريط الأصفر السريع.
+private struct VideoEditorQuickButton: View {
+    let systemImage: String
+    let label: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Color.black)
+                .frame(width: 40, height: 32)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+}
+
+/// عنوان شريحة داكنة لإجراءات ما بعد التصدير.
+private struct VideoEditorChipLabel: View {
+    let title: String
+    let systemImage: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: systemImage)
+                .font(.system(size: 13, weight: .semibold))
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+        }
+        .foregroundStyle(Color.white)
+        .padding(.horizontal, 13)
+        .padding(.vertical, 9)
+        .background(Color.white.opacity(0.12), in: Capsule())
     }
 }
