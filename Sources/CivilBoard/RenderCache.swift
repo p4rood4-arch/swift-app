@@ -2,6 +2,8 @@ import UIKit
 
 // MARK: - Render cache
 
+/// Bounded in-memory cache; entries are dropped on memory warnings.
+
 /// Cache for decoded images and thumbnails so they are not decoded or redrawn on every frame.
 /// الحدّ مقصود صغيراً: حدّ ٦٠٠MB السابق مع معاينات صفحات كاملة كان
 /// يدفع النظام لقتل التطبيق بضغط الذاكرة (كراش مجهول عند عمر).
