@@ -1,5 +1,7 @@
 import SwiftUI
 
+// Board icons are drawn with SwiftUI shapes so they match the Pages-style theme.
+
 // MARK: - Split screen icon
 
 struct SplitScreenIconShape: View {
