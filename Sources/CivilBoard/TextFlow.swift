@@ -76,25 +76,25 @@ enum TextFlow {
         }
     }
 
-    static func attributes(_ line: String, font: UIFont, spacing: CGFloat, color: UIColor, arabic: Bool) -> [NSAttributedString.Key: Any] {
+    static func attributes(_ line: String, font: UIFont, spacing: CGFloat, color: UIColor, arabic: Bool, alignment: NSTextAlignment? = nil) -> [NSAttributedString.Key: Any] {
         let letter = line.unicodeScalars.first { $0.properties.isAlphabetic }
         let rightToLeft = letter.map { (0x0590...0x08FF).contains($0.value) } ?? arabic
         let style = NSMutableParagraphStyle()
         style.baseWritingDirection = rightToLeft ? .rightToLeft : .leftToRight
-        style.alignment = rightToLeft ? .right : .left
+        style.alignment = alignment ?? (rightToLeft ? .right : .left)
         style.minimumLineHeight = font.pointSize * spacing
         style.maximumLineHeight = font.pointSize * spacing
         let scaledFont: UIFont = font.withSize(font.pointSize * spacing / 1.5)
         return [.font: scaledFont, .foregroundColor: color, .paragraphStyle: style]
     }
 
-    static func attributed(_ text: String, font: UIFont, spacing: CGFloat, color: UIColor, arabic: Bool) -> NSMutableAttributedString {
+    static func attributed(_ text: String, font: UIFont, spacing: CGFloat, color: UIColor, arabic: Bool, alignment: NSTextAlignment? = nil) -> NSMutableAttributedString {
         let result = NSMutableAttributedString(string: text)
         let source = text as NSString
         var location = 0
         while location < source.length {
             let range = source.paragraphRange(for: NSRange(location: location, length: 0))
-            result.setAttributes(attributes(source.substring(with: range), font: font, spacing: spacing, color: color, arabic: arabic), range: range)
+            result.setAttributes(attributes(source.substring(with: range), font: font, spacing: spacing, color: color, arabic: arabic, alignment: alignment), range: range)
             location = NSMaxRange(range)
         }
         applyEquations(to: result, source: source, font: font.withSize(font.pointSize * spacing / 1.5), color: color)

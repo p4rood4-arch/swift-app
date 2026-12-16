@@ -16,6 +16,16 @@ private enum AlignmentGuide: Equatable, Identifiable {
 
 private enum MarginEdge { case top, bottom, left, right }
 
+/// الحواف المتحركة أثناء التحجيم؛ فارغة تعني تحريك المستطيل كله.
+/// عند التحجيم تلتصق الحافة المتحركة فقط ويبقى الأصل المثبّت مكانه.
+private struct SnapEdges: OptionSet {
+    let rawValue: Int
+    static let left = SnapEdges(rawValue: 1 << 0)
+    static let right = SnapEdges(rawValue: 1 << 1)
+    static let top = SnapEdges(rawValue: 1 << 2)
+    static let bottom = SnapEdges(rawValue: 1 << 3)
+}
+
 enum BoardPageSpace { static let name = "boardPage" }
 
 struct BoardEmptyState: View {
@@ -80,6 +90,11 @@ struct BoardPageEditor: View {
     @State private var objectDragOffsets: [UUID: CGSize] = [:]
     @State private var objectResizeOffsets: [UUID: CGSize] = [:]
     @State private var selectedShapeID: UUID?
+    @State private var selectedVideoID: UUID?
+    /// معاينة حية للجدول أثناء سحب مقبضي زيادة الصفوف/الأعمدة (تُحفظ عند الإفلات فقط).
+    @State private var tableLivePreviews: [UUID: BoardTableObject] = [:]
+    @State private var tableRowBadges: [UUID: String] = [:]
+    @State private var tableColumnBadges: [UUID: String] = [:]
     @State private var shapeLiveRects: [UUID: CGRect] = [:]
     @State private var editingTable: BoardTableObject?
     // تحرير خلية مباشرة داخل الجدول (بدون نافذة): الخلية + المسودة + لقطة ما قبل الكتابة.
@@ -126,12 +141,14 @@ struct BoardPageEditor: View {
             if !imagesInteractive { selectedImageIDs.removeAll() }
             if tool != .select { committedSelectionRect = nil; selectionRectStart = nil; selectionRectCurrent = nil }
             selectedShapeID = nil; shapeLiveRects = [:]
+            selectedVideoID = nil
+            tableLivePreviews = [:]; tableRowBadges = [:]; tableColumnBadges = [:]
             currentAlignmentGuides = []
             if activeTextId != nil { onDoneEditing?() }
             showMarginGuides = false
         }
-        .onChange(of: pageIndex) { finishCellEditing(); normalizePageIndex(); selectedImageIDs.removeAll(); committedSelectionRect = nil; currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false; prefetchAdjacentPages() }
-        .onChange(of: documentID) { normalizePageIndex(); selectedImageIDs.removeAll(); committedSelectionRect = nil; currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false }
+        .onChange(of: pageIndex) { finishCellEditing(); normalizePageIndex(); selectedImageIDs.removeAll(); selectedVideoID = nil; tableLivePreviews = [:]; tableRowBadges = [:]; tableColumnBadges = [:]; committedSelectionRect = nil; currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false; prefetchAdjacentPages() }
+        .onChange(of: documentID) { normalizePageIndex(); selectedImageIDs.removeAll(); selectedVideoID = nil; tableLivePreviews = [:]; tableRowBadges = [:]; tableColumnBadges = [:]; committedSelectionRect = nil; currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false }
         .onChange(of: deleteSelectionRequest) { handleDeleteSelectionRequest() }
         .sheet(isPresented: $showPhotoPicker) {
             BoardPhotoImporter(onPick: { image in
@@ -181,6 +198,7 @@ struct BoardPageEditor: View {
         if activeTextId != nil { onDoneEditing?() }
         if editingCellTableID == table.id && editingCellRow == row && editingCellCol == col { return }
         finishCellEditing()
+        selectedVideoID = nil
         cellEditBeforeExtras = page.extras
         editingCellTableID = table.id
         editingCellRow = row
@@ -275,38 +293,47 @@ struct BoardPageEditor: View {
 
     private var translationSheet: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text("ترجمة النص المحدد").font(.headline)
-                Spacer()
-                Button("إغلاق") { translateSourceText = nil; translatedText = nil }
-            }
-            if let translatedText {
-                Text(translatedText)
-                    .font(.title3)
-                    .environment(\.layoutDirection, .rightToLeft)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .textSelection(.enabled)
-            } else {
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text("جارٍ الترجمة…").foregroundStyle(.secondary)
+            Text("ترجمة النص المحدد").font(.headline)
+            Group {
+                if let translatedText {
+                    Text(translatedText)
+                        .font(.title3)
+                        .environment(\.layoutDirection, .rightToLeft)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .textSelection(.enabled)
+                } else {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("جارٍ الترجمة…").foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            Divider()
-            Text("النص الأصلي").font(.subheadline).foregroundStyle(.secondary)
-            Text(translateSourceText ?? "")
-                .environment(\.layoutDirection, .leftToRight)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
+            .padding(16)
+            .background(PagesTheme.card, in: RoundedRectangle(cornerRadius: 14))
+            VStack(alignment: .leading, spacing: 8) {
+                Text("النص الأصلي").font(.subheadline).foregroundStyle(.secondary)
+                Text(translateSourceText ?? "")
+                    .environment(\.layoutDirection, .leftToRight)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+            }
+            .padding(16)
+            .background(PagesTheme.card, in: RoundedRectangle(cornerRadius: 14))
             Button {
                 UIPasteboard.general.string = translatedText ?? translateSourceText
                 reportMessage("نُسخ النص.")
             } label: {
                 Label("نسخ", systemImage: "doc.on.doc")
             }
+            .buttonStyle(.bordered)
+            .tint(PagesTheme.accent)
             Spacer()
         }
         .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(PagesTheme.groupedBackground)
+        .pagesBottomDone(title: "إغلاق") { translateSourceText = nil; translatedText = nil }
         .presentationDetents([.medium, .large])
     }
 
@@ -409,7 +436,7 @@ struct BoardPageEditor: View {
                 activeTextId = textItem.id
                 activeTextString = textItem.text
                 onTextTap?(textItem.rect, textItem.id)
-                selectedImageIDs.removeAll(); committedSelectionRect = nil; currentAlignmentGuides = []; showMarginGuides = false
+                selectedImageIDs.removeAll(); selectedVideoID = nil; committedSelectionRect = nil; currentAlignmentGuides = []; showMarginGuides = false
                 return
             }
         }
@@ -434,7 +461,7 @@ struct BoardPageEditor: View {
         activeTextString = body.text
         onTextTap?(writable, body.id)
         
-        selectedImageIDs.removeAll(); committedSelectionRect = nil; currentAlignmentGuides = []; showMarginGuides = false
+        selectedImageIDs.removeAll(); selectedVideoID = nil; committedSelectionRect = nil; currentAlignmentGuides = []; showMarginGuides = false
     }
     
     private func pageLayers(page: BoardPageData, displayScale: CGFloat) -> some View {
@@ -442,6 +469,7 @@ struct BoardPageEditor: View {
             canvasLayer(page: page, displayScale: displayScale)
             textsLayer(page: page)
             imagesLayer(page: page)
+            videosLayer(page: page)
             selectionLayer(page: page)
             shapesLayer(page: page).allowsHitTesting(tool != .select)
             tablesLayer(page: page).allowsHitTesting(tool != .select)
@@ -460,6 +488,7 @@ struct BoardPageEditor: View {
                 pageBackground: page.background, showsWritingGuides: page.showsWritingGuides,
                 margins: page.margins, guides: page.guides, lineSpacing: page.lineSpacing,
                 showsMarginGuides: showMarginGuides, displayScale: displayScale, template: page.template,
+                pageNumberLabel: session.document(documentID)?.pageNumbering.label(pageIndex: pageIndex),
                 tool: tool, inkColor: penColor, highlighterColor: highlighterColor,
                 highlighterWidth: highlighterWidth, eraserSide: max(highlighterWidth, 18),
                 eraseHighlighterWithEraser: eraseHighlighterWithEraser, fingerDrawing: fingerDrawing,
@@ -495,7 +524,7 @@ struct BoardPageEditor: View {
     private func textsLayer(page: BoardPageData) -> some View {
             ForEach(page.extras.texts) { textItem in
                 if activeTextId == textItem.id {
-                    CustomUITextView(text: $activeTextString, font: textItem.font, alignment: textItem.textAlignment, isFirstResponder: true, lineSpacing: page.lineSpacing, passPencil: handwritingEnabled, onBlankLongPress: blankLongPressHandler(for: textItem), styleRuns: textItem.styleRuns, onStyleRunsChange: { runs in session.updateTextStyleRuns(id: textItem.id, runs: runs, documentID: documentID, pageIndex: pageIndex) })
+                    CustomUITextView(text: $activeTextString, font: textItem.font, alignment: textItem.textAlignment, isFirstResponder: true, lineSpacing: page.lineSpacing, passPencil: handwritingEnabled, onBlankLongPress: blankLongPressHandler(for: textItem), styleRuns: textItem.styleRuns, onStyleRunsChange: { runs in session.updateTextStyleRuns(id: textItem.id, runs: runs, documentID: documentID, pageIndex: pageIndex) }, onAlignmentChange: { alignment in session.updateTextAlignment(id: textItem.id, alignment: BoardTextAlignment(nstextAlignment: alignment), documentID: documentID, pageIndex: pageIndex) })
                         .frame(width: textItem.rect.width, height: textItem.rect.height)
                         .position(x: textItem.rect.midX, y: textItem.rect.midY)
                         .onChange(of: activeTextString) { _, newValue in session.updateText(id: textItem.id, text: newValue, documentID: documentID, pageIndex: pageIndex) }
@@ -518,16 +547,26 @@ struct BoardPageEditor: View {
     @ViewBuilder
     private func imagesLayer(page: BoardPageData) -> some View {
             ForEach(page.extras.images) { boardImage in
-                InteractiveBoardImageView(image: boardImage, selected: selectedImageIDs.contains(boardImage.id), editable: imagesInteractive, onSelect: { guard imagesInteractive else { return }; selectedImageIDs = [boardImage.id]; committedSelectionRect = nil }, onCommit: { rect, committing in
+                InteractiveBoardImageView(image: boardImage, selected: selectedImageIDs.contains(boardImage.id), editable: imagesInteractive, onSelect: { guard imagesInteractive else { return }; selectedImageIDs = [boardImage.id]; selectedVideoID = nil; committedSelectionRect = nil }, onCommit: { rect, committing in
                     let area = page.writableRect
-                    let offsetsX: [CGFloat] = [rect.minX - area.minX, rect.maxX - area.maxX, rect.midX - area.midX]
-                    let nearX: Bool = offsetsX.contains { abs($0) < 8 }
-                    let offsetsY: [CGFloat] = [rect.minY - area.minY, rect.maxY - area.maxY, rect.midY - area.midY]
-                    let nearY: Bool = offsetsY.contains { abs($0) < 8 }
-                    showMarginGuides = !committing && (nearX || nearY)
-                    let (snapped, guides) = snapRect(rect, pageSize: page.pageSize, excludeID: boardImage.id)
-                    currentAlignmentGuides = committing ? [] : guides
+                    // التحجيم من مقبض الزاوية السفلية: تغيّر الحجم يعني أن
+                    // الحافتين اليمنى والسفلى وحدهما تلتصقان، والأصل ثابت.
+                    let resizing = abs(rect.width - boardImage.rect.width) > 0.01
+                        || abs(rect.height - boardImage.rect.height) > 0.01
+                    let (snapped, guides) = snapRect(rect, page: page, excludeID: boardImage.id,
+                                                     movingEdges: resizing ? [.right, .bottom] : [],
+                                                     minimumSize: CGSize(width: minimumImageSide, height: minimumImageSide))
                     let constrained = constrainedImageRect(snapped, area: area)
+                    // خطوط الهوامش/الإرشاد تظهر فقط أثناء السحب والقرب، وتختفي عند الإفلات.
+                    let nearMargin = [constrained.minX - area.minX, constrained.maxX - area.maxX,
+                                      constrained.minY - area.minY, constrained.maxY - area.maxY]
+                        .contains { abs($0) < 8 }
+                    showMarginGuides = !committing && nearMargin && page.guides.showEdgeGuides
+                    let keptSnap = abs(constrained.minX - snapped.minX) < 0.5
+                        && abs(constrained.minY - snapped.minY) < 0.5
+                        && abs(constrained.width - snapped.width) < 0.5
+                        && abs(constrained.height - snapped.height) < 0.5
+                    currentAlignmentGuides = (committing || !keptSnap) ? [] : guides
                     session.updateImage(boardImage.id, rect: constrained, documentID: documentID, pageIndex: pageIndex, committing: committing)
                 }, onRotationChange: { rotation, committing in session.updateImageRotation(boardImage.id, rotation: rotation, documentID: documentID, pageIndex: pageIndex, committing: committing) })
                 .zIndex(Double(page.extras.images.firstIndex(where: { $0.id == boardImage.id }) ?? 0))
@@ -537,16 +576,56 @@ struct BoardPageEditor: View {
     }
 
     @ViewBuilder
+    private func videosLayer(page: BoardPageData) -> some View {
+            // فيديو مضمّن مثل Pages: المشغّل وإدارته (بما فيها بقاؤه مشغَّلاً
+            // عند التمرير والمشغّل المصغّر) داخل InteractiveBoardVideoView؛
+            // هنا التحديد والالتصاق والحفظ والحذف فقط، ولا إيقاف عند الاختفاء.
+            ForEach(page.extras.videos) { video in
+                InteractiveBoardVideoView(
+                    video: video,
+                    selected: selectedVideoID == video.id,
+                    editable: imagesInteractive,
+                    onSelect: {
+                        guard imagesInteractive else { return }
+                        selectedVideoID = video.id
+                        selectedImageIDs.removeAll()
+                        selectedShapeID = nil
+                        committedSelectionRect = nil
+                    },
+                    onCommit: { rect, committing in
+                        let resizing = abs(rect.width - video.rect.width) > 0.01
+                            || abs(rect.height - video.rect.height) > 0.01
+                        let (snapped, guides) = snapRect(rect, page: page, excludeID: video.id,
+                                                         movingEdges: resizing ? [.right, .bottom] : [],
+                                                         minimumSize: CGSize(width: 48, height: 36))
+                        currentAlignmentGuides = committing ? [] : guides
+                        if committing { showMarginGuides = false }
+                        session.updateVideo(id: video.id, rect: snapped,
+                                            documentID: documentID, pageIndex: pageIndex,
+                                            committing: committing)
+                    },
+                    onDelete: {
+                        BoardVideoPlaybackCenter.shared.stop(videoID: video.id)
+                        if selectedVideoID == video.id { selectedVideoID = nil }
+                        currentAlignmentGuides = []
+                        session.deleteVideo(id: video.id, documentID: documentID, pageIndex: pageIndex)
+                    })
+                .zIndex(selectedVideoID == video.id ? 936 : 935)
+            }
+
+    }
+
+    @ViewBuilder
     private func selectionLayer(page: BoardPageData) -> some View {
             if let rect = liveSelectionRect {
-                Rectangle().fill(Color.accentColor.opacity(0.12)).overlay(Rectangle().stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))).frame(width: rect.width, height: rect.height).position(x: rect.midX, y: rect.midY).allowsHitTesting(false)
+                Rectangle().fill(PagesTheme.selection.opacity(0.12)).overlay(Rectangle().stroke(PagesTheme.selection, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))).frame(width: rect.width, height: rect.height).position(x: rect.midX, y: rect.midY).allowsHitTesting(false)
             }
             
             if let rect = committedSelectionRect, tool == .select, liveSelectionRect == nil {
                 // سحب داخل التحديد ينقل نص خط اليد المكتوب بالقلم فقط،
                 // ويتحرك الحبر نفسه مباشرة مع الإصبع لا عند الإفلات فقط.
-                Rectangle().fill(Color.accentColor.opacity(0.10))
-                    .overlay(Rectangle().stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])))
+                Rectangle().fill(PagesTheme.selection.opacity(0.10))
+                    .overlay(Rectangle().stroke(PagesTheme.selection, style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])))
                     .frame(width: rect.width, height: rect.height)
                     .position(x: rect.midX + selectionMoveOffset.width, y: rect.midY + selectionMoveOffset.height)
                     .contentShape(Rectangle())
@@ -591,12 +670,12 @@ struct BoardPageEditor: View {
                         if isSelected {
                             GeometryReader { geo in
                                 ZStack {
-                                    Rectangle().stroke(Color.accentColor,
+                                    Rectangle().stroke(PagesTheme.selection,
                                                        style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
                                     ForEach(0..<8, id: \.self) { handle in
                                         let fraction = Self.shapeHandleFractions[handle]
                                         Circle().fill(Color.white)
-                                            .overlay(Circle().stroke(Color.accentColor, lineWidth: 2))
+                                            .overlay(Circle().stroke(PagesTheme.selection, lineWidth: 2))
                                             .frame(width: 20, height: 20)
                                             .frame(width: 36, height: 36)
                                             .contentShape(Rectangle())
@@ -606,16 +685,32 @@ struct BoardPageEditor: View {
                                                 DragGesture(minimumDistance: 1,
                                                             coordinateSpace: .named(BoardPageSpace.name))
                                                     .onChanged { value in
-                                                        shapeLiveRects[shape.id] = resizedShapeRect(
+                                                        let raw = resizedShapeRect(
                                                             shape.rect, handle: handle,
                                                             translation: value.translation)
+                                                        let (snapped, guides) = snapRect(
+                                                            raw, page: page, excludeID: shape.id,
+                                                            movingEdges: shapeSnapEdges(handle: handle,
+                                                                                        original: shape.rect,
+                                                                                        translation: value.translation),
+                                                            minimumSize: CGSize(width: 24, height: 24))
+                                                        shapeLiveRects[shape.id] = snapped
+                                                        currentAlignmentGuides = guides
                                                     }
                                                     .onEnded { value in
-                                                        let finalRect = resizedShapeRect(
+                                                        let raw = resizedShapeRect(
                                                             shape.rect, handle: handle,
                                                             translation: value.translation)
+                                                        let (snapped, _) = snapRect(
+                                                            raw, page: page, excludeID: shape.id,
+                                                            movingEdges: shapeSnapEdges(handle: handle,
+                                                                                        original: shape.rect,
+                                                                                        translation: value.translation),
+                                                            minimumSize: CGSize(width: 24, height: 24))
                                                         shapeLiveRects[shape.id] = nil
-                                                        session.updateShape(id: shape.id, rect: finalRect,
+                                                        currentAlignmentGuides = []
+                                                        showMarginGuides = false
+                                                        session.updateShape(id: shape.id, rect: snapped,
                                                                             documentID: documentID,
                                                                             pageIndex: pageIndex)
                                                     })
@@ -632,15 +727,23 @@ struct BoardPageEditor: View {
                     }
                     .contentShape(Rectangle())
                     .position(x: liveRect.midX, y: liveRect.midY)
-                    .onTapGesture { selectedShapeID = shape.id }
+                    .onTapGesture { selectedShapeID = shape.id; selectedVideoID = nil }
                     .highPriorityGesture(DragGesture(minimumDistance: 4, coordinateSpace: .named(BoardPageSpace.name))
                         .onChanged { value in
                             selectedShapeID = shape.id
-                            objectDragOffsets[shape.id] = value.translation
+                            let raw = shape.rect.offsetBy(dx: value.translation.width, dy: value.translation.height)
+                            let (snapped, guides) = snapRect(raw, page: page, excludeID: shape.id)
+                            objectDragOffsets[shape.id] = CGSize(width: snapped.minX - shape.rect.minX,
+                                                                 height: snapped.minY - shape.rect.minY)
+                            currentAlignmentGuides = guides
                         }
                         .onEnded { value in
+                            let raw = shape.rect.offsetBy(dx: value.translation.width, dy: value.translation.height)
+                            let (snapped, _) = snapRect(raw, page: page, excludeID: shape.id)
                             objectDragOffsets[shape.id] = nil
-                            session.updateShape(id: shape.id, rect: shape.rect.offsetBy(dx: value.translation.width, dy: value.translation.height), documentID: documentID, pageIndex: pageIndex)
+                            currentAlignmentGuides = []
+                            showMarginGuides = false
+                            session.updateShape(id: shape.id, rect: snapped, documentID: documentID, pageIndex: pageIndex)
                         })
                     .contextMenu {
                         Button(role: .destructive) { session.deleteShape(id: shape.id, documentID: documentID, pageIndex: pageIndex) } label: { Label("حذف الشكل", systemImage: "trash") }
@@ -652,12 +755,21 @@ struct BoardPageEditor: View {
 
     @ViewBuilder
     private func tablesLayer(page: BoardPageData) -> some View {
+            // جدول Pages: يُسحب من جسمه وينزل ثابتاً داخل الهامش ولا يخرج
+            // عنه أبداً (تقييد حي أثناء السحب لا عند الحفظ فقط)، مقبض سفلي
+            // لزيادة/إنقاص الصفوف، مقبض جانبي للأعمدة، ومقبض زاوية للتحجيم.
             ForEach(page.extras.tables) { table in
                 let drag = objectDragOffsets[table.id] ?? .zero
                 let resize = objectResizeOffsets[table.id] ?? .zero
-                let liveRect = CGRect(x: table.x + drag.width, y: table.y + drag.height,
-                                      width: max(table.w + resize.width, 80), height: max(table.h + resize.height, 50))
-                BoardTableView(table: table,
+                let preview = tableLivePreviews[table.id]
+                let liveTable = preview ?? table
+                let writable = page.writableRect
+                let liveRect = preview.map { constrainedTableRect($0.rect, writable: writable, resizing: true) }
+                    ?? constrainedTableRect(CGRect(x: table.x + drag.width, y: table.y + drag.height,
+                                                   width: table.w + resize.width,
+                                                   height: table.h + resize.height),
+                                            writable: writable, resizing: resize != .zero)
+                BoardTableView(table: liveTable,
                                editingRow: editingCellTableID == table.id ? editingCellRow : nil,
                                editingCol: editingCellTableID == table.id ? editingCellCol : nil,
                                editingDraft: cellDraft,
@@ -670,20 +782,107 @@ struct BoardPageEditor: View {
                                })
                     .frame(width: liveRect.width, height: liveRect.height)
                     .overlay(alignment: .bottomTrailing) {
-                        Circle().fill(Color.white).overlay(Circle().stroke(Color.accentColor, lineWidth: 2))
+                        // مقبض زاوية التحجيم: الحافتان اليمنى والسفلى تلتصقان
+                        // بخطوط الإرشاد، ولا يتجاوز الجدول الهامش أبداً.
+                        Circle().fill(Color.white).overlay(Circle().stroke(PagesTheme.selection, lineWidth: 2))
                             .frame(width: 22, height: 22).offset(x: 8, y: 8)
-                            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named(BoardPageSpace.name))
-                                .onChanged { objectResizeOffsets[table.id] = $0.translation }
+                            .contentShape(Circle())
+                            .accessibilityLabel("تغيير حجم الجدول")
+                            .highPriorityGesture(DragGesture(minimumDistance: 1, coordinateSpace: .named(BoardPageSpace.name))
+                                .onChanged { value in
+                                    if editingCellTableID == table.id { finishCellEditing() }
+                                    let raw = CGRect(x: table.x, y: table.y,
+                                                     width: max(table.w + value.translation.width, 80),
+                                                     height: max(table.h + value.translation.height, 50))
+                                    let (snapped, guides) = snapRect(raw, page: page, excludeID: table.id,
+                                                                     movingEdges: [.right, .bottom],
+                                                                     minimumSize: CGSize(width: 80, height: 50))
+                                    let clamped = constrainedTableRect(snapped, writable: writable, resizing: true)
+                                    objectResizeOffsets[table.id] = CGSize(width: clamped.width - table.w,
+                                                                           height: clamped.height - table.h)
+                                    currentAlignmentGuides = clamped == snapped ? guides : []
+                                }
                                 .onEnded { value in
+                                    let raw = CGRect(x: table.x, y: table.y,
+                                                     width: max(table.w + value.translation.width, 80),
+                                                     height: max(table.h + value.translation.height, 50))
+                                    let (snapped, _) = snapRect(raw, page: page, excludeID: table.id,
+                                                                movingEdges: [.right, .bottom],
+                                                                minimumSize: CGSize(width: 80, height: 50))
+                                    let clamped = constrainedTableRect(snapped, writable: writable, resizing: true)
                                     objectResizeOffsets[table.id] = nil
+                                    currentAlignmentGuides = []
+                                    showMarginGuides = false
                                     var updated = table
-                                    updated.setRect(CGRect(x: table.x, y: table.y, width: max(table.w + value.translation.width, 80), height: max(table.h + value.translation.height, 50)))
-                                    session.updateTable(updated, documentID: documentID, pageIndex: pageIndex)
+                                    updated.x = clamped.minX; updated.y = clamped.minY
+                                    updated.w = clamped.width; updated.h = clamped.height
+                                    if updated != table {
+                                        session.updateTable(updated, documentID: documentID, pageIndex: pageIndex)
+                                    }
                                 })
+                    }
+                    .overlay(alignment: .bottom) {
+                        // مقبض الصفوف: سحب لأسفل/لأعلى يزيد/ينقص الصفوف حياً.
+                        tableCountHandle(systemName: "chevron.up.chevron.down", label: "زيادة أو إنقاص الصفوف")
+                            .offset(y: 26)
+                            .highPriorityGesture(DragGesture(minimumDistance: 1, coordinateSpace: .named(BoardPageSpace.name))
+                                .onChanged { value in
+                                    if editingCellTableID == table.id { finishCellEditing() }
+                                    let live = tableCountPreview(table: table, page: page,
+                                                                 translation: value.translation, rows: true)
+                                    tableLivePreviews[table.id] = live
+                                    tableRowBadges[table.id] = "\(live.rowCount) صف"
+                                    currentAlignmentGuides = []
+                                }
+                                .onEnded { value in
+                                    let live = tableCountPreview(table: table, page: page,
+                                                                 translation: value.translation, rows: true)
+                                    tableLivePreviews[table.id] = nil
+                                    tableRowBadges[table.id] = nil
+                                    if live != table {
+                                        session.updateTable(live, documentID: documentID, pageIndex: pageIndex)
+                                    }
+                                })
+                    }
+                    .overlay(alignment: .trailing) {
+                        // مقبض الأعمدة: سحب لليمين/لليسار يزيد/ينقص الأعمدة حياً.
+                        tableCountHandle(systemName: "chevron.left.chevron.right", label: "زيادة أو إنقاص الأعمدة")
+                            .offset(x: 26)
+                            .highPriorityGesture(DragGesture(minimumDistance: 1, coordinateSpace: .named(BoardPageSpace.name))
+                                .onChanged { value in
+                                    if editingCellTableID == table.id { finishCellEditing() }
+                                    let live = tableCountPreview(table: table, page: page,
+                                                                 translation: value.translation, rows: false)
+                                    tableLivePreviews[table.id] = live
+                                    tableColumnBadges[table.id] = "\(live.columnCount) عمود"
+                                    currentAlignmentGuides = []
+                                }
+                                .onEnded { value in
+                                    let live = tableCountPreview(table: table, page: page,
+                                                                 translation: value.translation, rows: false)
+                                    tableLivePreviews[table.id] = nil
+                                    tableColumnBadges[table.id] = nil
+                                    if live != table {
+                                        session.updateTable(live, documentID: documentID, pageIndex: pageIndex)
+                                    }
+                                })
+                    }
+                    .overlay(alignment: .bottom) {
+                        if let badge = tableRowBadges[table.id] {
+                            tableCountBadge(badge).offset(y: 48)
+                        }
+                    }
+                    .overlay(alignment: .top) {
+                        if let badge = tableColumnBadges[table.id] {
+                            tableCountBadge(badge).offset(y: -34)
+                        }
                     }
                     .overlay(alignment: .topTrailing) {
                         deleteXButton {
                             if editingCellTableID == table.id { finishCellEditing() }
+                            tableLivePreviews[table.id] = nil
+                            tableRowBadges[table.id] = nil
+                            tableColumnBadges[table.id] = nil
                             session.deleteTable(id: table.id, documentID: documentID, pageIndex: pageIndex)
                         }
                         .offset(x: 10, y: -10)
@@ -691,12 +890,28 @@ struct BoardPageEditor: View {
                     .position(x: liveRect.midX, y: liveRect.midY)
                     .onLongPressGesture { finishCellEditing(); editingTable = table }
                     .highPriorityGesture(DragGesture(minimumDistance: 8, coordinateSpace: .named(BoardPageSpace.name))
-                        .onChanged { objectDragOffsets[table.id] = $0.translation }
+                        .onChanged { value in
+                            if editingCellTableID == table.id { finishCellEditing() }
+                            let raw = table.rect.offsetBy(dx: value.translation.width, dy: value.translation.height)
+                            let (snapped, guides) = snapRect(raw, page: page, excludeID: table.id)
+                            let clamped = constrainedTableRect(snapped, writable: writable, resizing: false)
+                            objectDragOffsets[table.id] = CGSize(width: clamped.minX - table.x,
+                                                                 height: clamped.minY - table.y)
+                            currentAlignmentGuides = clamped == snapped ? guides : []
+                        }
                         .onEnded { value in
+                            let raw = table.rect.offsetBy(dx: value.translation.width, dy: value.translation.height)
+                            let (snapped, _) = snapRect(raw, page: page, excludeID: table.id)
+                            let clamped = constrainedTableRect(snapped, writable: writable, resizing: false)
                             objectDragOffsets[table.id] = nil
+                            currentAlignmentGuides = []
+                            showMarginGuides = false
                             var updated = table
-                            updated.setRect(table.rect.offsetBy(dx: value.translation.width, dy: value.translation.height))
-                            session.updateTable(updated, documentID: documentID, pageIndex: pageIndex)
+                            updated.x = clamped.minX; updated.y = clamped.minY
+                            updated.w = clamped.width; updated.h = clamped.height
+                            if updated != table {
+                                session.updateTable(updated, documentID: documentID, pageIndex: pageIndex)
+                            }
                         })
                     .contextMenu {
                         Button { finishCellEditing(); editingTable = table } label: { Label("إعدادات الجدول (صفوف/أعمدة/نمط)", systemImage: "tablecells") }
@@ -716,7 +931,7 @@ struct BoardPageEditor: View {
                 let playing = audioAnchors.playingFileName == anchor.fileName
                 Image(systemName: playing ? "stop.circle.fill" : AudioAnchorIcon.systemName)
                     .font(.system(size: 26))
-                    .foregroundStyle(playing ? Color.red : Color.accentColor)
+                    .foregroundStyle(playing ? Color.red : PagesTheme.accent)
                     .background(Circle().fill(Color.white.opacity(0.9)))
                     .frame(width: 48, height: 48)
                     .contentShape(Circle())
@@ -752,8 +967,8 @@ struct BoardPageEditor: View {
             if !currentAlignmentGuides.isEmpty {
                 ForEach(currentAlignmentGuides) { guide in
                     switch guide {
-                    case .vertical(let x): Rectangle().fill(Color.accentColor.opacity(0.65)).frame(width: 1, height: page.pageSize.height).position(x: x, y: page.pageSize.height / 2).allowsHitTesting(false)
-                    case .horizontal(let y): Rectangle().fill(Color.accentColor.opacity(0.65)).frame(width: page.pageSize.width, height: 1).position(x: page.pageSize.width / 2, y: y).allowsHitTesting(false)
+                    case .vertical(let x): Rectangle().fill(PagesTheme.guide.opacity(0.95)).frame(width: 1.5, height: page.pageSize.height).position(x: x, y: page.pageSize.height / 2).allowsHitTesting(false)
+                    case .horizontal(let y): Rectangle().fill(PagesTheme.guide.opacity(0.95)).frame(width: page.pageSize.width, height: 1.5).position(x: page.pageSize.width / 2, y: y).allowsHitTesting(false)
                     }
                 }
             }
@@ -829,7 +1044,367 @@ struct BoardPageEditor: View {
         return rect.width >= 4 || rect.height >= 4 ? rect : nil
     }
     
-    private func snapRect(_ input: CGRect, pageSize: BoardPageSize, excludeID: UUID?) -> (CGRect, [AlignmentGuide]) { return (input, []) }
+    /// التصاق Pages الحقيقي ضمن عتبة ٨ نقاط بإحداثيات الصفحة، ولا يحدث
+    /// إلا عند الاقتراب فعلاً: حواف العنصر بحواف الهوامش والعناصر الأخرى
+    /// (صور/أشكال/جداول/فيديوهات عدا نفسه)، ووسطه بوسط الصفحة/الهوامش
+    /// والعناصر الأخرى، وتباعد متساوٍ (فجوتان متساويتان على الجانبين أو
+    /// فجوة مساوية لفجوة مجاورة للهامش أو لعنصر آخر). يُحترم page.guides
+    /// في الالتصاق والإظهار معاً. movingEdges فارغة = تحريك (إزاحة الكل)؛
+    /// غير فارغة = تحجيم تلتصق فيه الحافة المتحركة فقط ولا ينزاح المثبّت.
+    /// تُرجع المستطيل الملتصق وخطوط الإرشاد الصفراء لعرضها أثناء السحب فقط.
+    private func snapRect(_ input: CGRect, page: BoardPageData, excludeID: UUID?,
+                          movingEdges: SnapEdges = [],
+                          minimumSize: CGSize = CGSize(width: 12, height: 12)) -> (CGRect, [AlignmentGuide]) {
+        let rect = input.standardized
+        let writable = page.writableRect
+        let pageRect = page.pageSize.rect
+        let threshold: CGFloat = 8
+        var others: [CGRect] = []
+        others += page.extras.images.filter { $0.id != excludeID }.map(\.rect)
+        others += page.extras.shapes.filter { $0.id != excludeID }.map(\.rect)
+        others += page.extras.tables.filter { $0.id != excludeID }.map(\.rect)
+        others += page.extras.videos.filter { $0.id != excludeID }.map(\.rect)
+
+        struct Candidate {
+            let delta: CGFloat
+            let priority: Int // حافة ٠، وسط ١، تباعد ٢ عند تساوي القرب
+            let guides: [AlignmentGuide]
+        }
+
+        func snapAxis(isX: Bool) -> Candidate? {
+            let minEdge: SnapEdges = isX ? .left : .top
+            let maxEdge: SnapEdges = isX ? .right : .bottom
+            let resizing = !movingEdges.isEmpty
+            let minMoving = movingEdges.contains(minEdge)
+            let maxMoving = movingEdges.contains(maxEdge)
+            // مقبض منتصف ضلع: المحور الآخر لا يتحرك ولا يلتصق أبداً.
+            if resizing && !minMoving && !maxMoving { return nil }
+
+            func lo(_ r: CGRect) -> CGFloat { isX ? r.minX : r.minY }
+            func hi(_ r: CGRect) -> CGFloat { isX ? r.maxX : r.maxY }
+            func mid(_ r: CGRect) -> CGFloat { isX ? r.midX : r.midY }
+            func size(_ r: CGRect) -> CGFloat { isX ? r.width : r.height }
+            func guide(_ v: CGFloat) -> AlignmentGuide { isX ? .vertical(x: v) : .horizontal(y: v) }
+            func crossOverlap(_ a: CGRect, _ b: CGRect) -> Bool {
+                isX ? (a.minY < b.maxY && b.minY < a.maxY)
+                    : (a.minX < b.maxX && b.minX < a.maxX)
+            }
+
+            let minSize = isX ? minimumSize.width : minimumSize.height
+            var candidates: [Candidate] = []
+            func add(delta: CGFloat, priority: Int, guides: [AlignmentGuide]) {
+                guard abs(delta) <= threshold else { return }
+                if resizing {
+                    let newSize = minMoving ? size(rect) - delta : size(rect) + delta
+                    guard newSize >= minSize - 0.001 else { return }
+                }
+                candidates.append(Candidate(delta: delta, priority: priority, guides: guides))
+            }
+
+            let anchors: [CGFloat] = resizing ? [minMoving ? lo(rect) : hi(rect)] : [lo(rect), hi(rect)]
+
+            if page.guides.showEdgeGuides {
+                var targets: [CGFloat] = [lo(writable), hi(writable)]
+                for other in others { targets.append(lo(other)); targets.append(hi(other)) }
+                for target in targets {
+                    for anchor in anchors {
+                        add(delta: target - anchor, priority: 0, guides: [guide(target)])
+                    }
+                }
+            }
+
+            if page.guides.showCenterGuides {
+                var targets: [CGFloat] = [mid(pageRect), mid(writable)]
+                for other in others { targets.append(mid(other)) }
+                let anchor = resizing ? anchors[0] : mid(rect)
+                for target in targets {
+                    add(delta: target - anchor, priority: 1, guides: [guide(target)])
+                }
+            }
+
+            if page.guides.showSpacingGuides {
+                let writableSize = size(writable)
+                func validGap(_ gap: CGFloat) -> Bool { gap > 0.5 && gap < writableSize }
+                // أقرب حدّين على الجانبين: هامش أو حافة عنصر متداخل عرضياً.
+                var leftBound = lo(writable)
+                var rightBound = hi(writable)
+                for other in others where crossOverlap(other, rect) {
+                    if hi(other) <= lo(rect) { leftBound = max(leftBound, hi(other)) }
+                    if lo(other) >= hi(rect) { rightBound = min(rightBound, lo(other)) }
+                }
+
+                if !resizing {
+                    // فجوتان متساويتان على الجانبين.
+                    let sideGap = (rightBound - leftBound - size(rect)) / 2
+                    if validGap(sideGap) {
+                        add(delta: (leftBound + rightBound) / 2 - mid(rect), priority: 2,
+                            guides: [guide(leftBound), guide(rightBound)])
+                    }
+                    for other in others where crossOverlap(other, rect) {
+                        // فجوة مساوية لفجوة الجار الذي قبله (للهامش أو لعنصر).
+                        if hi(other) <= lo(rect) + threshold {
+                            var refs: [CGFloat] = [lo(other) - lo(writable)]
+                            for p in others where p != other && crossOverlap(p, other) && hi(p) <= lo(other) {
+                                refs.append(lo(other) - hi(p))
+                            }
+                            for ref in refs where validGap(ref) {
+                                let desired = hi(other) + ref
+                                add(delta: desired - lo(rect), priority: 2,
+                                    guides: [guide(hi(other)), guide(desired)])
+                            }
+                        }
+                        if lo(other) >= hi(rect) - threshold {
+                            var refs: [CGFloat] = [hi(writable) - hi(other)]
+                            for p in others where p != other && crossOverlap(p, other) && lo(p) >= hi(other) {
+                                refs.append(lo(p) - hi(other))
+                            }
+                            for ref in refs where validGap(ref) {
+                                let desired = lo(other) - ref
+                                add(delta: desired - hi(rect), priority: 2,
+                                    guides: [guide(lo(other)), guide(desired)])
+                            }
+                        }
+                        // فجوة للهامش مساوية لفجوة عنصر آخر للهامش.
+                        let leftRef = lo(other) - lo(writable)
+                        if validGap(leftRef) {
+                            let desired = lo(writable) + leftRef
+                            add(delta: desired - lo(rect), priority: 2,
+                                guides: [guide(lo(writable)), guide(desired)])
+                        }
+                        let rightRef = hi(writable) - hi(other)
+                        if validGap(rightRef) {
+                            let desired = hi(writable) - rightRef
+                            add(delta: desired - hi(rect), priority: 2,
+                                guides: [guide(hi(writable)), guide(desired)])
+                        }
+                    }
+                } else if maxMoving {
+                    // الحافة المتحركة تترك يمينها فجوة مساوية لفجوة يسار العنصر.
+                    let leftGap = lo(rect) - leftBound
+                    if validGap(leftGap) {
+                        let desired = rightBound - leftGap
+                        add(delta: desired - hi(rect), priority: 2,
+                            guides: [guide(rightBound), guide(desired)])
+                    }
+                    for other in others where crossOverlap(other, rect) && lo(other) >= hi(rect) - threshold {
+                        var refs: [CGFloat] = [hi(writable) - hi(other)]
+                        for p in others where p != other && crossOverlap(p, other) && lo(p) >= hi(other) {
+                            refs.append(lo(p) - hi(other))
+                        }
+                        for ref in refs where validGap(ref) {
+                            let desired = lo(other) - ref
+                            add(delta: desired - hi(rect), priority: 2,
+                                guides: [guide(lo(other)), guide(desired)])
+                        }
+                    }
+                    for other in others where crossOverlap(other, rect) {
+                        let ref = lo(other) - lo(writable)
+                        if validGap(ref) {
+                            let desired = hi(writable) - ref
+                            add(delta: desired - hi(rect), priority: 2,
+                                guides: [guide(hi(writable)), guide(desired)])
+                        }
+                    }
+                } else if minMoving {
+                    let rightGap = rightBound - hi(rect)
+                    if validGap(rightGap) {
+                        let desired = leftBound + rightGap
+                        add(delta: desired - lo(rect), priority: 2,
+                            guides: [guide(leftBound), guide(desired)])
+                    }
+                    for other in others where crossOverlap(other, rect) && hi(other) <= lo(rect) + threshold {
+                        var refs: [CGFloat] = [lo(other) - lo(writable)]
+                        for p in others where p != other && crossOverlap(p, other) && hi(p) <= lo(other) {
+                            refs.append(lo(other) - hi(p))
+                        }
+                        for ref in refs where validGap(ref) {
+                            let desired = hi(other) + ref
+                            add(delta: desired - lo(rect), priority: 2,
+                                guides: [guide(hi(other)), guide(desired)])
+                        }
+                    }
+                    for other in others where crossOverlap(other, rect) {
+                        let ref = hi(writable) - hi(other)
+                        if validGap(ref) {
+                            let desired = lo(writable) + ref
+                            add(delta: desired - lo(rect), priority: 2,
+                                guides: [guide(lo(writable)), guide(desired)])
+                        }
+                    }
+                }
+            }
+
+            return candidates.min { a, b in
+                if abs(a.delta) != abs(b.delta) { return abs(a.delta) < abs(b.delta) }
+                return a.priority < b.priority
+            }
+        }
+
+        var result = rect
+        var guides: [AlignmentGuide] = []
+        if let x = snapAxis(isX: true) {
+            if movingEdges.isEmpty {
+                result.origin.x += x.delta
+            } else if movingEdges.contains(.left) {
+                result.origin.x += x.delta
+                result.size.width -= x.delta
+            } else if movingEdges.contains(.right) {
+                result.size.width += x.delta
+            }
+            guides += x.guides
+        }
+        if let y = snapAxis(isX: false) {
+            if movingEdges.isEmpty {
+                result.origin.y += y.delta
+            } else if movingEdges.contains(.top) {
+                result.origin.y += y.delta
+                result.size.height -= y.delta
+            } else if movingEdges.contains(.bottom) {
+                result.size.height += y.delta
+            }
+            guides += y.guides
+        }
+        var unique: [AlignmentGuide] = []
+        for guide in guides where !unique.contains(guide) { unique.append(guide) }
+        return (result, unique)
+    }
+
+    /// الحواف المتحركة فعلاً لمقبض شكل، مع مراعاة انعكاس الاتجاه عند
+    /// تجاوز السحب للضلع المقابل (عندها تصبح الحافة المتحركة هي الأخرى).
+    private func shapeSnapEdges(handle: Int, original: CGRect, translation: CGSize) -> SnapEdges {
+        let fraction = Self.shapeHandleFractions[handle]
+        var edges: SnapEdges = []
+        if fraction.0 == 0 {
+            edges.insert(original.minX + translation.width <= original.maxX ? .left : .right)
+        }
+        if fraction.0 == 1 {
+            edges.insert(original.maxX + translation.width >= original.minX ? .right : .left)
+        }
+        if fraction.1 == 0 {
+            edges.insert(original.minY + translation.height <= original.maxY ? .top : .bottom)
+        }
+        if fraction.1 == 1 {
+            edges.insert(original.maxY + translation.height >= original.minY ? .bottom : .top)
+        }
+        return edges
+    }
+
+    /// الجدول لا يخرج عن الهامش أبداً: عند التحريك يُقيَّد أصله وحجمه،
+    /// وعند التحجيم يثبت أصله ويتقلص حجمه عند حد الهامش.
+    private func constrainedTableRect(_ rect: CGRect, writable: CGRect, resizing: Bool) -> CGRect {
+        let r = rect.standardized
+        if resizing {
+            let x = min(max(r.minX, writable.minX), writable.maxX)
+            let y = min(max(r.minY, writable.minY), writable.maxY)
+            let w = min(max(r.width, min(80, writable.width)), max(writable.maxX - x, 1))
+            let h = min(max(r.height, min(50, writable.height)), max(writable.maxY - y, 1))
+            return CGRect(x: x, y: y, width: w, height: h)
+        }
+        let w = min(max(r.width, min(80, writable.width)), writable.width)
+        let h = min(max(r.height, min(50, writable.height)), writable.height)
+        let x = min(max(r.minX, writable.minX), max(writable.maxX - w, writable.minX))
+        let y = min(max(r.minY, writable.minY), max(writable.maxY - h, writable.minY))
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
+    /// آخر صف فيه محتوى: النقصان بالمقبض لا يحذف خانات فيها محتوى بصمت.
+    private func minimumTableRows(_ table: BoardTableObject) -> Int {
+        var last = 0
+        for (index, row) in table.cells.enumerated()
+        where row.contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+            last = index + 1
+        }
+        return max(last, 1)
+    }
+
+    private func minimumTableColumns(_ table: BoardTableObject) -> Int {
+        var last = 0
+        for row in table.cells {
+            for (index, cell) in row.enumerated()
+            where !cell.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                last = max(last, index + 1)
+            }
+        }
+        return max(last, 1)
+    }
+
+    /// نسخة جدول بعدد صفوف/أعمدة جديد: الزيادة خانات فارغة دون فقدان
+    /// محتوى، والنقصان من الأخير (والمقبض يوقفه قبل أي محتوى).
+    private func adjustedTable(_ table: BoardTableObject, rowCount: Int?, columnCount: Int?,
+                               rect: CGRect) -> BoardTableObject {
+        var updated = table
+        updated.normalizeCells()
+        if let rowCount, rowCount != updated.rowCount {
+            while updated.cells.count < rowCount {
+                updated.cells.append(Array(repeating: "", count: updated.columnCount))
+            }
+            while updated.cells.count > rowCount { updated.cells.removeLast() }
+            updated.rowFractions = nil
+        }
+        if let columnCount, columnCount != updated.columnCount {
+            for index in updated.cells.indices {
+                while updated.cells[index].count < columnCount { updated.cells[index].append("") }
+                while updated.cells[index].count > columnCount { updated.cells[index].removeLast() }
+            }
+            updated.columnFractions = nil
+        }
+        updated.normalizeCells()
+        // إسناد مباشر لا setRect: حدّا setRect الأدنيان قد يخرجان بالجدول
+        // عن هامش أضيق منهما، والمطلوب البقاء داخل الهامش دائماً.
+        updated.x = rect.minX; updated.y = rect.minY
+        updated.w = rect.width; updated.h = rect.height
+        return updated
+    }
+
+    /// معاينة حية لسحب مقبض الصفوف/الأعمدة: العدد يتبع مسافة السحب
+    /// مقسومة على حجم الخانة، والمستطيل مقيَّد بالهامش؛ إن لم يتسع
+    /// الهامش للزيادة تتقلص الخانات بدل خروج الجدول عنه.
+    private func tableCountPreview(table: BoardTableObject, page: BoardPageData,
+                                   translation: CGSize, rows: Bool) -> BoardTableObject {
+        let writable = page.writableRect
+        let base = constrainedTableRect(table.rect, writable: writable, resizing: false)
+        if rows {
+            let cellHeight = max(base.height / CGFloat(max(table.rowCount, 1)), 1)
+            let desiredHeight = base.height + translation.height
+            let desiredCount = min(max(Int((desiredHeight / cellHeight).rounded()),
+                                       minimumTableRows(table)), 60)
+            let height = min(max(desiredHeight, min(50, writable.height)),
+                             max(writable.maxY - base.minY, 1))
+            let rect = CGRect(x: base.minX, y: base.minY, width: base.width, height: height)
+            return adjustedTable(table, rowCount: desiredCount, columnCount: nil, rect: rect)
+        }
+        let cellWidth = max(base.width / CGFloat(max(table.columnCount, 1)), 1)
+        let desiredWidth = base.width + translation.width
+        let desiredCount = min(max(Int((desiredWidth / cellWidth).rounded()),
+                                   minimumTableColumns(table)), 30)
+        let width = min(max(desiredWidth, min(80, writable.width)),
+                        max(writable.maxX - base.minX, 1))
+        let rect = CGRect(x: base.minX, y: base.minY, width: width, height: base.height)
+        return adjustedTable(table, rowCount: nil, columnCount: desiredCount, rect: rect)
+    }
+
+    private func tableCountHandle(systemName: String, label: String) -> some View {
+        ZStack {
+            Circle().fill(PagesTheme.selection)
+            Image(systemName: systemName)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(Color.white)
+        }
+        .frame(width: 26, height: 26)
+        .frame(width: 38, height: 38)
+        .contentShape(Rectangle())
+        .accessibilityLabel(label)
+    }
+
+    private func tableCountBadge(_ text: String) -> some View {
+        Text(text)
+            .font(.caption.bold())
+            .foregroundStyle(Color.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(PagesTheme.selection))
+            .allowsHitTesting(false)
+    }
     private func constrainedImageRect(_ inputRect: CGRect, area: CGRect) -> CGRect {
         let pageRect = area
         var rect = inputRect.standardized
@@ -936,8 +1511,40 @@ struct BoardPageEditor: View {
 struct CapturedImage: Identifiable { let id = UUID(); let image: UIImage; let url: URL }
 struct ActivityView: UIViewControllerRepresentable { let items: [Any]; func makeUIViewController(context: Context) -> UIActivityViewController { UIActivityViewController(activityItems: items, applicationActivities: nil) }; func updateUIViewController(_ controller: UIActivityViewController, context: Context) {} }
 struct CapturedImageSheet: View {
-    let captured: CapturedImage; let onClose: () -> Void; @State private var showShare = false
-    var body: some View { NavigationStack { VStack(spacing: 16) { Image(uiImage: captured.image).resizable().interpolation(.high).aspectRatio(contentMode: .fit).background(Color.white).overlay(Rectangle().stroke(Color.secondary.opacity(0.3), lineWidth: 1)).padding(); Button { showShare = true } label: { Label("حفظ / مشاركة (PNG)", systemImage: "square.and.arrow.up").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 12) }.buttonStyle(.borderedProminent).padding(.horizontal); Spacer(minLength: 0) }.navigationTitle("صورة المنطقة").navigationBarTitleDisplayMode(.inline).toolbar { ToolbarItem(placement: .cancellationAction) { Button("إغلاق") { onClose() } } }.sheet(isPresented: $showShare) { ActivityView(items: [captured.url]) } }.environment(\.layoutDirection, .rightToLeft) }
+    let captured: CapturedImage
+    let onClose: () -> Void
+    @State private var showShare = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                Image(uiImage: captured.image)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .background(Color.white)
+                    .overlay(Rectangle().stroke(Color.secondary.opacity(0.3), lineWidth: 1))
+                    .padding()
+                Button { showShare = true } label: {
+                    Label("حفظ / مشاركة (PNG)", systemImage: "square.and.arrow.up")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(PagesTheme.accent)
+                .padding(.horizontal)
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(PagesTheme.groupedBackground)
+            .navigationTitle("صورة المنطقة")
+            .navigationBarTitleDisplayMode(.inline)
+            .pagesBottomDone(title: "إغلاق") { onClose() }
+            .sheet(isPresented: $showShare) { ActivityView(items: [captured.url]) }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
+    }
 }
 extension TextAlignment { init(_ alignment: BoardTextAlignment) { switch alignment { case .left, .natural: self = .leading; case .center: self = .center; case .right: self = .trailing; case .justified: self = .center } } }
 extension Alignment { init(_ alignment: BoardTextAlignment) { switch alignment { case .left, .natural: self = .leading; case .center: self = .center; case .right: self = .trailing; case .justified: self = .center } } }
@@ -1111,7 +1718,7 @@ struct BoardTableView: View {
                 tableHandles(rows: rows, cols: cols, colX: colX, rowY: rowY, size: geo.size)
             }
             .background(Color.white)
-            .overlay(Rectangle().stroke(Color.gray, lineWidth: 1.2))
+            .overlay(Rectangle().stroke(Color.gray.opacity(0.8), lineWidth: 1))
         }
     }
 
@@ -1130,8 +1737,8 @@ struct BoardTableView: View {
                             .padding(.horizontal, 4)
                             .frame(width: max(colX[col + 1] - colX[col], 1), height: max(rowY[row + 1] - rowY[row], 1))
                             .clipped()
-                            .background(isEditing ? Color.accentColor.opacity(0.14) : cellBackground(row: row, col: col))
-                            .overlay(Rectangle().stroke(isEditing ? Color.accentColor : Color.gray.opacity(0.65), lineWidth: isEditing ? 2 : 0.8))
+                            .background(isEditing ? PagesTheme.selection.opacity(0.14) : cellBackground(row: row, col: col))
+                            .overlay(Rectangle().stroke(isEditing ? PagesTheme.selection : Color.gray.opacity(0.55), lineWidth: isEditing ? 2 : 0.5))
                             .contentShape(Rectangle())
                             .onTapGesture { onTapCell?(row, col) }
                             .position(x: (colX[col] + colX[col + 1]) / 2, y: (rowY[row] + rowY[row + 1]) / 2)
@@ -1146,7 +1753,7 @@ struct BoardTableView: View {
                     ForEach(0..<max(cols - 1, 0), id: \.self) { col in
                         // المقبض مرئي على الحافة لكن منطقة لمسه داخل الجدول
                         // (اللمس خارج إطار الجدول لا يصل في SwiftUI).
-                        Capsule().fill(Color.accentColor).frame(width: 6, height: 26)
+                        Capsule().fill(PagesTheme.selection).frame(width: 6, height: 26)
                             .offset(y: -10)
                             .frame(width: 30, height: 40).contentShape(Rectangle())
                             .position(x: colX[col + 1], y: 10)
@@ -1162,7 +1769,7 @@ struct BoardTableView: View {
                                 })
                     }
                     ForEach(0..<max(rows - 1, 0), id: \.self) { row in
-                        Capsule().fill(Color.accentColor).frame(width: 26, height: 6)
+                        Capsule().fill(PagesTheme.selection).frame(width: 26, height: 6)
                             .offset(x: 10)
                             .frame(width: 40, height: 30).contentShape(Rectangle())
                             .position(x: size.width - 10, y: rowY[row + 1])
@@ -1287,14 +1894,28 @@ struct BoardTableEditorView: View {
                     }
                 }
                 .padding()
+                .background(PagesTheme.card, in: RoundedRectangle(cornerRadius: 16))
+                .padding()
             }
+            .background(PagesTheme.groupedBackground)
             .navigationTitle("تحرير الجدول")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("إلغاء") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                HStack(spacing: 12) {
+                    Button("إلغاء") { dismiss() }
+                        .buttonStyle(.bordered)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
                     Button("حفظ") { onSave(table); dismiss() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(PagesTheme.accent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 12)
+                .background(PagesTheme.groupedBackground)
             }
         }
         .environment(\.layoutDirection, .rightToLeft)
@@ -1467,9 +2088,10 @@ struct BoardShapeGalleryView: View {
                 }
                 .padding()
             }
+            .background(PagesTheme.groupedBackground)
             .navigationTitle("أشكال")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("إغلاق") { dismiss() } } }
+            .pagesBottomDone(title: "إغلاق") { dismiss() }
         }
         .environment(\.layoutDirection, .rightToLeft)
     }
@@ -1488,7 +2110,7 @@ struct BoardShapeGalleryView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 10)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(Color(uiColor: .secondarySystemBackground)))
+                    .background(RoundedRectangle(cornerRadius: 12).fill(PagesTheme.card))
                 }
                 .buttonStyle(.plain)
             }
@@ -1528,6 +2150,7 @@ struct BoardTableGalleryView: View {
                             .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 12)
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(PagesTheme.accent)
                     Text("أو قالب جاهز بنقرة واحدة").font(.headline)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 14)], spacing: 14) {
                         preset(title: "عنوان رمادي ٤×٥", rows: 5, cols: 4, style: 0)
@@ -1542,9 +2165,10 @@ struct BoardTableGalleryView: View {
                 }
                 .padding()
             }
+            .background(PagesTheme.groupedBackground)
             .navigationTitle("إدراج جدول")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("إغلاق") { dismiss() } } }
+            .pagesBottomDone(title: "إغلاق") { dismiss() }
         }
         .environment(\.layoutDirection, .rightToLeft)
     }
@@ -1561,7 +2185,7 @@ struct BoardTableGalleryView: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 10)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color(uiColor: .secondarySystemBackground)))
+            .background(RoundedRectangle(cornerRadius: 12).fill(PagesTheme.card))
         }
         .buttonStyle(.plain)
     }

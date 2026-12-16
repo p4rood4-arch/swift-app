@@ -14,18 +14,34 @@ struct PenSettingsView: View {
     let highlighterWidthReadOnly: CGFloat
     @Binding var toolbarOrderString: String
 
+    @Environment(\.dismiss) private var dismiss
+
     var body: some View {
-        Form {
-            ColorPicker("لون القلم", selection: colorBinding($penColor))
-            Toggle("الرسم بالإصبع", isOn: $fingerDrawing)
-            Toggle("التعرف على الأشكال", isOn: $shapeRecognitionEnabled)
-            Toggle("تحويل خط اليد", isOn: $handwritingEnabled)
-            Picker("لغة التعرف", selection: $recognitionLanguage) {
-                Text("تلقائي (عربي + English)").tag("auto")
-                Text("العربية").tag("ar-SA")
-                Text("English").tag("en-US")
+        VStack(spacing: 0) {
+            Text("إعدادات القلم")
+                .font(.headline)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+                .padding(.bottom, 4)
+            Form {
+                ColorPicker("لون القلم", selection: colorBinding($penColor))
+                Toggle("الرسم بالإصبع", isOn: $fingerDrawing)
+                    .tint(PagesTheme.accent)
+                Toggle("التعرف على الأشكال", isOn: $shapeRecognitionEnabled)
+                    .tint(PagesTheme.accent)
+                Toggle("تحويل خط اليد", isOn: $handwritingEnabled)
+                    .tint(PagesTheme.accent)
+                Picker("لغة التعرف", selection: $recognitionLanguage) {
+                    Text("تلقائي (عربي + English)").tag("auto")
+                    Text("العربية").tag("ar-SA")
+                    Text("English").tag("en-US")
+                }
             }
         }
+        .background(PagesTheme.groupedBackground)
+        .pagesBottomDone { dismiss() }
+        .environment(\.layoutDirection, .rightToLeft)
     }
 }
 
@@ -34,92 +50,278 @@ struct HighlighterSettingsView: View {
     @Binding var highlighterWidth: CGFloat
     @Binding var eraseHighlighterWithEraser: Bool
 
+    @Environment(\.dismiss) private var dismiss
+
     var body: some View {
-        Form {
-            ColorPicker("لون التظليل", selection: colorBinding($highlighterColor))
-            Slider(value: $highlighterWidth, in: 8...60)
-            Toggle("مسح التظليل بالممحاة", isOn: $eraseHighlighterWithEraser)
+        VStack(spacing: 0) {
+            Text("إعدادات الهايلايتر")
+                .font(.headline)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+                .padding(.bottom, 4)
+            Form {
+                ColorPicker("لون التظليل", selection: colorBinding($highlighterColor))
+                Slider(value: $highlighterWidth, in: 8...60)
+                Toggle("مسح التظليل بالممحاة", isOn: $eraseHighlighterWithEraser)
+                    .tint(PagesTheme.accent)
+            }
         }
+        .background(PagesTheme.groupedBackground)
+        .pagesBottomDone { dismiss() }
+        .environment(\.layoutDirection, .rightToLeft)
     }
 }
 
+/// إعدادات الصفحة بلا أي زر في شريط علوي: العنوان داخل المحتوى،
+/// و«تم» في الأسفل فقط، والحجم المخصص قسم داخلي، وMCP ورقة من زر داخل قسمه.
 struct PageSettingsView: View {
     @ObservedObject var session: EditorSession
     let documentID: UUID
     let pageIndex: Int
 
+    @Environment(\.dismiss) private var dismiss
+    @State private var showMCPSettings = false
+
     var body: some View {
-        NavigationStack {
+        Group {
             if let di = session.documents.firstIndex(where: { $0.id == documentID }),
                session.documents[di].pages.indices.contains(pageIndex) {
-                let page = $session.documents[di].pages[pageIndex]
-                let currentSize = page.wrappedValue.pageSize
-                Form {
-                    Section("حجم الورق") {
-                        paperRow("Letter", size: .letter, current: currentSize)
-                        paperRow("A4", size: .a4, current: currentSize)
-                        NavigationLink {
-                            CustomPageSizeView(session: session, documentID: documentID, initial: currentSize)
-                        } label: {
-                            Text("حجم مخصص")
-                        }
-                    }
-                    Section("الربط مع Muse") {
-                        NavigationLink {
-                            MCPSettingsView()
-                        } label: {
-                            Label("خادم MCP", systemImage: "network")
-                        }
-                    }
-                    Section("الهوامش (خاصة بهذا الملف)") {
-                        margin("الأعلى", page.wrappedValue.margins.top) { $0.top = $1 }
-                        margin("الأسفل", page.wrappedValue.margins.bottom) { $0.bottom = $1 }
-                        margin("اليمين", page.wrappedValue.margins.right) { $0.right = $1 }
-                        margin("اليسار", page.wrappedValue.margins.left) { $0.left = $1 }
-                    }
-                    Stepper("تباعد الأسطر: \(page.wrappedValue.lineSpacing, specifier: "%.2f")",
-                            value: page.lineSpacing, in: 1...3, step: 0.25)
-                    Toggle("إظهار خطوط الكتابة", isOn: page.showsWritingGuides)
-                    Section("قالب الصفحة") {
-                        ForEach(PageTemplate.allCases) { template in
-                            Button {
-                                session.applyTemplate(template, documentID: documentID, pageIndex: pageIndex)
-                            } label: {
-                                HStack {
-                                    Label(template.displayName, systemImage: template.systemImage)
-                                        .foregroundStyle(Color.primary)
-                                    Spacer()
-                                    if page.wrappedValue.template == template {
-                                        Image(systemName: "checkmark").foregroundStyle(Color.orange)
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
+                content(documentIndex: di)
+            } else {
+                VStack(spacing: 0) {
+                    Text("إعدادات الصفحة")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 16)
+                    Spacer()
                 }
-                .navigationTitle("إعدادات الصفحة")
-                .navigationBarTitleDisplayMode(.inline)
-                .onDisappear { session.scheduleSave() }
+                .background(PagesTheme.groupedBackground)
+                .pagesBottomDone { dismiss() }
             }
+        }
+        .sheet(isPresented: $showMCPSettings) {
+            MCPSettingsView()
+                .pagesBottomDone { showMCPSettings = false }
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
         }
         .environment(\.layoutDirection, .rightToLeft)
     }
 
+    private func content(documentIndex di: Int) -> some View {
+        let page = $session.documents[di].pages[pageIndex]
+        let currentSize = page.wrappedValue.pageSize
+        let isLandscape = currentSize.width > currentSize.height
+        let numbering = session.documents[di].pageNumbering
+        let guides = page.wrappedValue.guides
+        return VStack(spacing: 0) {
+            Text("إعدادات الصفحة")
+                .font(.headline)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+                .padding(.bottom, 4)
+            Form {
+                Section("حجم الورق") {
+                    paperRow("Letter", size: .letter, current: currentSize)
+                    paperRow("A4", size: .a4, current: currentSize)
+                }
+                Section("حجم مخصص") {
+                    customSizeStepper("العرض", centimetres: currentSize.width / PageMetrics.pointsPerCentimetre,
+                                      range: 8...100) { widthCm in
+                        session.setPageSize(
+                            BoardPageSize(width: widthCm * PageMetrics.pointsPerCentimetre,
+                                          height: currentSize.height),
+                            documentID: documentID)
+                    }
+                    customSizeStepper("الارتفاع", centimetres: currentSize.height / PageMetrics.pointsPerCentimetre,
+                                      range: 8...150) { heightCm in
+                        session.setPageSize(
+                            BoardPageSize(width: currentSize.width,
+                                          height: heightCm * PageMetrics.pointsPerCentimetre),
+                            documentID: documentID)
+                    }
+                }
+                Section("اتجاه المستند") {
+                    orientationRow(title: "عمودي", systemImage: "rectangle.portrait",
+                                   landscape: false, isLandscape: isLandscape)
+                    orientationRow(title: "أفقي", systemImage: "rectangle",
+                                   landscape: true, isLandscape: isLandscape)
+                }
+                Section("ترقيم الصفحات") {
+                    Toggle("إظهار ترقيم الصفحات",
+                           isOn: numberingBinding(\.isVisible, current: numbering))
+                        .tint(PagesTheme.accent)
+                    Picker("الصيغة",
+                           selection: numberingBinding(\.format, current: numbering)) {
+                        ForEach([PageNumberFormat.decimal, .lowerRoman, .upperLetter],
+                                id: \.self) { format in
+                            Text(format.displayName).tag(format)
+                        }
+                    }
+                    .tint(PagesTheme.accent)
+                    Stepper(value: numberingBinding(\.startAt, current: numbering),
+                            in: 1...999) {
+                        Text("البدء من: \(numbering.startAt)")
+                    }
+                    Toggle("إظهار على الصفحة الأولى",
+                           isOn: numberingBinding(\.showsOnFirstPage, current: numbering))
+                        .tint(PagesTheme.accent)
+                }
+                Section("خطوط الإرشاد") {
+                    Toggle("خطوط إرشاد الحافة",
+                           isOn: guidesBinding(\.showEdgeGuides, current: guides))
+                        .tint(PagesTheme.accent)
+                    Toggle("خطوط إرشاد الوسط",
+                           isOn: guidesBinding(\.showCenterGuides, current: guides))
+                        .tint(PagesTheme.accent)
+                    Toggle("خطوط إرشاد التباعد",
+                           isOn: guidesBinding(\.showSpacingGuides, current: guides))
+                        .tint(PagesTheme.accent)
+                }
+                Section("الهوامش (خاصة بهذا الملف)") {
+                    margin("الأعلى", page.wrappedValue.margins.top) { $0.top = $1 }
+                    margin("الأسفل", page.wrappedValue.margins.bottom) { $0.bottom = $1 }
+                    margin("اليمين", page.wrappedValue.margins.right) { $0.right = $1 }
+                    margin("اليسار", page.wrappedValue.margins.left) { $0.left = $1 }
+                }
+                Stepper("تباعد الأسطر: \(page.wrappedValue.lineSpacing, specifier: "%.2f")",
+                        value: page.lineSpacing, in: 1...3, step: 0.25)
+                Toggle("إظهار خطوط الكتابة", isOn: page.showsWritingGuides)
+                    .tint(PagesTheme.accent)
+                Section("قالب الصفحة") {
+                    ForEach(PageTemplate.allCases) { template in
+                        Button {
+                            session.applyTemplate(template, documentID: documentID, pageIndex: pageIndex)
+                        } label: {
+                            HStack {
+                                Label(template.displayName, systemImage: template.systemImage)
+                                    .foregroundStyle(Color.primary)
+                                Spacer()
+                                if page.wrappedValue.template == template {
+                                    Image(systemName: "checkmark").foregroundStyle(PagesTheme.accent)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                Section("الربط مع Muse") {
+                    Button {
+                        showMCPSettings = true
+                    } label: {
+                        HStack {
+                            Label("خادم MCP", systemImage: "network")
+                                .foregroundStyle(Color.primary)
+                            Spacer()
+                            Image(systemName: "chevron.backward")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(Color.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .background(PagesTheme.groupedBackground)
+        .pagesBottomDone { dismiss() }
+        .onDisappear { session.scheduleSave() }
+    }
+
+    // MARK: - صفوف الاختيار
+
+    /// اختيار Letter/A4 يحافظ على الاتجاه الحالي: تُبدَّل الأبعاد إن كان أفقياً.
     private func paperRow(_ name: String, size: BoardPageSize, current: BoardPageSize) -> some View {
-        let selected = abs(current.width - size.width) < 0.6 && abs(current.height - size.height) < 0.6
+        let isLandscape = current.width > current.height
+        let effective = isLandscape
+            ? BoardPageSize(width: size.height, height: size.width)
+            : size
+        let selected = abs(current.width - effective.width) < 0.6
+            && abs(current.height - effective.height) < 0.6
         return Button {
-            session.setPageSize(size, documentID: documentID)
+            session.setPageSize(effective, documentID: documentID)
         } label: {
             HStack {
                 Text(name).foregroundStyle(Color.primary)
                 Spacer()
-                if selected { Image(systemName: "checkmark").foregroundStyle(Color.orange).font(.system(size: 17, weight: .semibold)) }
+                if selected {
+                    Image(systemName: "checkmark")
+                        .foregroundStyle(PagesTheme.accent)
+                        .font(.system(size: 17, weight: .semibold))
+                }
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    private func orientationRow(title: String, systemImage: String,
+                                landscape: Bool, isLandscape: Bool) -> some View {
+        Button {
+            guard landscape != isLandscape else { return }
+            session.setPageOrientation(landscape: landscape, documentID: documentID)
+        } label: {
+            HStack {
+                Label(title, systemImage: systemImage)
+                    .foregroundStyle(Color.primary)
+                Spacer()
+                if landscape == isLandscape {
+                    Image(systemName: "checkmark")
+                        .foregroundStyle(PagesTheme.accent)
+                        .font(.system(size: 17, weight: .semibold))
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func customSizeStepper(_ name: String, centimetres: CGFloat,
+                                   range: ClosedRange<CGFloat>,
+                                   apply: @escaping (CGFloat) -> Void) -> some View {
+        let binding = Binding<CGFloat>(
+            get: { centimetres },
+            set: { apply(min(max($0, range.lowerBound), range.upperBound)) }
+        )
+        return Stepper(value: binding, in: range, step: 0.1) {
+            Text("\(name): \(centimetres, specifier: "%.1f") سم")
+        }
+    }
+
+    // MARK: - روابط ترقيم الصفحات وخطوط الإرشاد (تُطبَّق فوراً)
+
+    private func numberingBinding<Value>(
+        _ keyPath: WritableKeyPath<PageNumberingSettings, Value>,
+        current: PageNumberingSettings
+    ) -> Binding<Value> {
+        Binding(
+            get: { session.document(documentID)?.pageNumbering[keyPath: keyPath]
+                    ?? current[keyPath: keyPath] },
+            set: { newValue in
+                var updated = session.document(documentID)?.pageNumbering ?? current
+                updated[keyPath: keyPath] = newValue
+                session.setPageNumbering(updated, documentID: documentID)
+            }
+        )
+    }
+
+    private func guidesBinding(
+        _ keyPath: WritableKeyPath<PageGuides, Bool>,
+        current: PageGuides
+    ) -> Binding<Bool> {
+        Binding(
+            get: { session.document(documentID)?.pages[safe: pageIndex]?.guides[keyPath: keyPath]
+                    ?? current[keyPath: keyPath] },
+            set: { newValue in
+                var updated = session.document(documentID)?.pages[safe: pageIndex]?.guides ?? current
+                updated[keyPath: keyPath] = newValue
+                session.setGuides(updated, documentID: documentID)
+            }
+        )
     }
 
     private func margin(_ name: String, _ value: CGFloat, set: @escaping (inout PageMargins, CGFloat) -> Void) -> some View {
@@ -139,43 +341,4 @@ struct PageSettingsView: View {
 
 private extension Array {
     subscript(safe index: Int) -> Element? { indices.contains(index) ? self[index] : nil }
-}
-
-struct CustomPageSizeView: View {
-    @ObservedObject var session: EditorSession
-    let documentID: UUID
-    @State private var widthCm: CGFloat
-    @State private var heightCm: CGFloat
-
-    init(session: EditorSession, documentID: UUID, initial: BoardPageSize) {
-        self.session = session
-        self.documentID = documentID
-        _widthCm = State(initialValue: (initial.width / PageMetrics.pointsPerCentimetre * 10).rounded() / 10)
-        _heightCm = State(initialValue: (initial.height / PageMetrics.pointsPerCentimetre * 10).rounded() / 10)
-    }
-
-    var body: some View {
-        Form {
-            Section("الأبعاد") {
-                Stepper("العرض: \(widthCm, specifier: "%.1f") سم", value: $widthCm, in: 8...100, step: 0.1)
-                Stepper("الارتفاع: \(heightCm, specifier: "%.1f") سم", value: $heightCm, in: 8...150, step: 0.1)
-            }
-            Section {
-                Button("تدوير (تبديل العرض والارتفاع)") {
-                    let oldWidth = widthCm
-                    widthCm = heightCm
-                    heightCm = oldWidth
-                }
-            }
-        }
-        .navigationTitle("حجم مخصص")
-        .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: widthCm) { _, _ in apply() }
-        .onChange(of: heightCm) { _, _ in apply() }
-    }
-
-    private func apply() {
-        let size = BoardPageSize(width: widthCm * PageMetrics.pointsPerCentimetre, height: heightCm * PageMetrics.pointsPerCentimetre)
-        session.setPageSize(size, documentID: documentID)
-    }
 }

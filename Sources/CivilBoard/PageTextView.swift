@@ -10,6 +10,9 @@ class CustomTextView: UITextView {
     /// تنسيقات الأجزاء المحددة (ألوان/خطوط/عريض...) وتُحفظ مع النص.
     var styleRuns: [TextStyleRun] = []
     var onStyleRunsChange: (([TextStyleRun]) -> Void)?
+    /// محاذاة فقرة صندوق النص (من شريط تنسيق الكيبورد مثل Pages).
+    var paragraphAlignment: NSTextAlignment?
+    var onAlignmentChange: ((NSTextAlignment) -> Void)?
     /// ضغطة مطوّلة على سطر فارغ (بإحداثيات الحقل) أثناء أداة التحديد لإدراج صورة.
     var onBlankLongPress: ((CGPoint) -> Void)?
     var baseFont = UIFont.systemFont(ofSize: 16)
@@ -100,7 +103,7 @@ class CustomTextView: UITextView {
     private func measure(_ value: String) -> CGFloat {
         var padded: String = value
         if value.isEmpty || value.hasSuffix("\n") { padded.append(" ") }
-        let styled = TextFlow.attributed(padded, font: baseFont, spacing: spacing, color: .clear, arabic: arabic)
+        let styled = TextFlow.attributed(padded, font: baseFont, spacing: spacing, color: .clear, arabic: arabic, alignment: paragraphAlignment)
         return styled.boundingRect(with: CGSize(width: bounds.width, height: .greatestFiniteMagnitude), options: .usesLineFragmentOrigin, context: nil).height
     }
 
@@ -116,19 +119,19 @@ class CustomTextView: UITextView {
     func refreshTypingAttributes() {
         let source = (text ?? "") as NSString
         let line = source.substring(with: source.paragraphRange(for: NSRange(location: min(selectedRange.location, source.length), length: 0)))
-        typingAttributes = TextFlow.attributes(line, font: baseFont, spacing: spacing, color: .clear, arabic: arabic)
+        typingAttributes = TextFlow.attributes(line, font: baseFont, spacing: spacing, color: .clear, arabic: arabic, alignment: paragraphAlignment)
     }
 
     func restyle() {
         defer { appliedStyleKey = currentStyleKey() }
         textContainerInset = UIEdgeInsets(top: TextFlow.baselineShift(font: baseFont, spacing: spacing), left: 0, bottom: 0, right: 0)
         let selection = selectedRange
-        textStorage.setAttributedString(TextFlow.attributed(text, font: baseFont, spacing: spacing, color: .clear, arabic: arabic))
+        textStorage.setAttributedString(TextFlow.attributed(text, font: baseFont, spacing: spacing, color: .clear, arabic: arabic, alignment: paragraphAlignment))
         selectedRange = selection
         contentOffset = .zero
         let source = text as NSString
         let line = source.substring(with: source.paragraphRange(for: NSRange(location: min(selection.location, source.length), length: 0)))
-        typingAttributes = TextFlow.attributes(line, font: baseFont, spacing: spacing, color: .clear, arabic: arabic)
+        typingAttributes = TextFlow.attributes(line, font: baseFont, spacing: spacing, color: .clear, arabic: arabic, alignment: paragraphAlignment)
     }
 
     private func adjustedInput(_ value: String) -> String {
@@ -482,6 +485,14 @@ extension CustomTextView {
         styleRuns.append(run)
         restyle()
         onStyleRunsChange?(styleRuns)
+    }
+
+    /// محاذاة صندوق النص كله مثل Pages (يمين/وسط/يسار/ضبط)، تُحفظ مع النص.
+    func applyAlignment(_ alignment: NSTextAlignment) {
+        paragraphAlignment = alignment
+        textAlignment = alignment
+        restyle()
+        onAlignmentChange?(alignment)
     }
 
     func toggleBold() { mutateRuns { $0.isBold = !($0.isBold ?? false) } }

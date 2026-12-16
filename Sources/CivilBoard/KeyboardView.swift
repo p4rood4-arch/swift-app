@@ -40,7 +40,7 @@ struct ReactiveKeyButtonStyle: ButtonStyle {
             configuration.label
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius)
-                        .fill(Color.accentColor.opacity(active ? 0.45 : 0))
+                        .fill(PagesTheme.accent.opacity(active ? 0.45 : 0))
                         .allowsHitTesting(false)
                 )
                 .scaleEffect(active ? 1.08 : 1)
@@ -221,7 +221,7 @@ struct GlobalKeyboardView: View {
         .frame(width: fixedScreenSize ? UIScreen.main.bounds.width : nil,
                height: fixedScreenSize ? UIScreen.main.bounds.width * designHeight / 2576 : nil)
         .aspectRatio(fixedScreenSize ? nil : 2576.0 / designHeight, contentMode: .fit)
-        .background(Color(uiColor: .systemGray5))
+        .background(PagesTheme.keyboardBackground)
         .ignoresSafeArea(.container, edges: .horizontal)
         .environment(\.layoutDirection, .leftToRight)
         .layoutPriority(1)
@@ -268,6 +268,10 @@ struct GlobalKeyboardView: View {
                 .buttonStyle(ReactiveKeyButtonStyle())
                 formatButton("textformat.size.smaller", s) { CustomTextView.current?.adjustFontSize(by: -2) }
                 formatButton("textformat.size.larger", s) { CustomTextView.current?.adjustFontSize(by: 2) }
+                formatButton("text.alignright", s) { CustomTextView.current?.applyAlignment(.right) }
+                formatButton("text.aligncenter", s) { CustomTextView.current?.applyAlignment(.center) }
+                formatButton("text.alignleft", s) { CustomTextView.current?.applyAlignment(.left) }
+                formatButton("text.justify", s) { CustomTextView.current?.applyAlignment(.justified) }
                 formatButton("list.bullet", s) { CustomTextView.current?.toggleList(numbered: false) }
                 formatButton("list.number", s) { CustomTextView.current?.toggleList(numbered: true) }
                 formatButton("tablecells", s) { NotificationCenter.default.post(name: .civilBoardInsertTable, object: nil) }
@@ -306,7 +310,7 @@ struct GlobalKeyboardView: View {
                         .font(.system(size: 40 * s, weight: .semibold))
                         .foregroundStyle(Color.white)
                         .frame(width: 230 * s, height: 100 * s)
-                        .background(RoundedRectangle(cornerRadius: 18 * s).fill(canInsertEquation ? Color.orange : Color.orange.opacity(0.4)))
+                        .background(RoundedRectangle(cornerRadius: 18 * s).fill(canInsertEquation ? PagesTheme.accent : PagesTheme.accent.opacity(0.4)))
                 }
                 .buttonStyle(ReactiveKeyButtonStyle())
 
@@ -545,10 +549,10 @@ struct KeyCap: View {
         .clipShape(RoundedRectangle(cornerRadius: corner))
         .overlay(
             RoundedRectangle(cornerRadius: corner)
-                .stroke(isActive ? Color.accentColor : Color.clear, lineWidth: 3 * scale)
+                .stroke(isActive ? PagesTheme.accent : Color.clear, lineWidth: 3 * scale)
         )
         .scaleEffect(isActive ? 1.07 : 1)
-        .shadow(color: isActive ? Color.accentColor.opacity(0.45) : Color.clear, radius: 10 * scale, y: 3 * scale)
+        .shadow(color: isActive ? PagesTheme.accent.opacity(0.45) : Color.clear, radius: 10 * scale, y: 3 * scale)
         .animation(.easeOut(duration: 0.08), value: isActive)
         .overlay(alignment: .top) { popup }
         .zIndex(isActive ? 2 : 0)
@@ -560,7 +564,7 @@ struct KeyCap: View {
         return spec.width * scale
     }
 
-    private var fill: Color { isActive ? Color.accentColor : (highlighted ? Color.red.opacity(0.35) : Color.white) }
+    private var fill: Color { isActive ? PagesTheme.accent : (highlighted ? Color.red.opacity(0.35) : Color.white) }
 
     private var corner: CGFloat { scale * 16 }
 
@@ -587,7 +591,7 @@ struct KeyCap: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 28 * scale)
-                    .stroke(Color.accentColor, lineWidth: 3 * scale)
+                    .stroke(PagesTheme.accent, lineWidth: 3 * scale)
             )
             .fixedSize()
             .offset(y: -(height + 14 * scale))
@@ -604,7 +608,7 @@ struct KeyCap: View {
                 ForEach(alternates.indices, id: \.self) { i in
                     Text(alternates[i]).font(.system(size: 56 * scale))
                         .frame(width: 130 * scale, height: 140 * scale)
-                        .background(i == selection ? Color.accentColor : Color.white)
+                        .background(i == selection ? PagesTheme.accent : Color.white)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 20 * scale))

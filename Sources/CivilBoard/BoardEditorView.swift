@@ -2,10 +2,10 @@ import SwiftUI
 import UIKit
 
 enum ToolbarItemID: String, CaseIterable, Identifiable {
-    case pages, split, record, audioRecord, camera, shapes, tables, select, pen, handwriting, highlighter, pointer, prev, next, settings, search, muse
+    case pages, split, record, audioRecord, camera, insert, shapes, tables, select, pen, handwriting, highlighter, pointer, prev, next, settings, search, muse
     var id: String { rawValue }
-    var systemImage: String { switch self { case .pages: return "square.grid.2x2"; case .split: return "rectangle.split.1x2"; case .record: return "record.circle"; case .audioRecord: return AudioAnchorIcon.systemName; case .camera: return "camera"; case .shapes: return "square.on.circle"; case .tables: return "tablecells"; case .search: return "magnifyingglass"; case .select: return "cursorarrow.rays"; case .pen: return "pencil.tip"; case .handwriting: return "scribble.variable"; case .highlighter: return "highlighter"; case .pointer: return "cursorarrow"; case .prev: return "chevron.backward"; case .next: return "chevron.forward"; case .settings: return "slider.horizontal.3"; case .muse: return "sparkles" } }
-    var displayName: String { switch self { case .pages: return "قائمة الصفحات"; case .split: return "تقسيم الشاشة"; case .record: return "تسجيل فيديو وصوت"; case .audioRecord: return "تسجيل صوتي"; case .camera: return "الكاميرا"; case .shapes: return "الأشكال"; case .tables: return "الجداول"; case .search: return "بحث"; case .select: return "التحديد/الكتابة"; case .pen: return "القلم"; case .handwriting: return "خط اليد إلى نص"; case .highlighter: return "الهايلايتر"; case .pointer: return "الماوس"; case .prev: return "السابق"; case .next: return "التالي"; case .settings: return "إعدادات الصفحة"; case .muse: return "Muse (MCP)" } }
+    var systemImage: String { switch self { case .pages: return "square.grid.2x2"; case .split: return "rectangle.split.1x2"; case .record: return "record.circle"; case .audioRecord: return AudioAnchorIcon.systemName; case .camera: return "camera"; case .insert: return "plus"; case .shapes: return "square.on.circle"; case .tables: return "tablecells"; case .search: return "magnifyingglass"; case .select: return "cursorarrow.rays"; case .pen: return "pencil.tip"; case .handwriting: return "scribble.variable"; case .highlighter: return "highlighter"; case .pointer: return "cursorarrow"; case .prev: return "chevron.backward"; case .next: return "chevron.forward"; case .settings: return "slider.horizontal.3"; case .muse: return "sparkles" } }
+    var displayName: String { switch self { case .pages: return "قائمة الصفحات"; case .split: return "تقسيم الشاشة"; case .record: return "تسجيل فيديو وصوت"; case .audioRecord: return "تسجيل صوتي"; case .camera: return "الكاميرا"; case .insert: return "إدراج"; case .shapes: return "الأشكال"; case .tables: return "الجداول"; case .search: return "بحث"; case .select: return "التحديد/الكتابة"; case .pen: return "القلم"; case .handwriting: return "خط اليد إلى نص"; case .highlighter: return "الهايلايتر"; case .pointer: return "الماوس"; case .prev: return "السابق"; case .next: return "التالي"; case .settings: return "إعدادات الصفحة"; case .muse: return "Muse (MCP)" } }
 }
 
 private struct PendingCapturedPhoto: Identifiable {
@@ -54,13 +54,17 @@ struct BoardEditorView: View {
     @State private var showSearch = false
     @State private var showShapeGallery = false
     @State private var showTableGallery = false
+    @State private var showInsertMenu = false
+    @State private var showGalleryImporter = false
+    @State private var showFileImporter = false
+    @State private var showDrawingInsert = false
     @StateObject private var lessonRecorder = LessonVideoRecorder.shared
     /// حالة نافذة Muse المشتركة مع أدوات MCP: Muse يحرك نافذته بنفسه عبر الربط وعمر يتفرج.
     @ObservedObject private var museWindow = ClaudeWindowState.shared
     @StateObject private var mcpServer = MCPServerManager.shared
     @StateObject private var museRelay = MuseRelayManager.shared
     @StateObject private var audioRecorder = AudioAnchorRecorder.shared
-    @AppStorage("CivilBoard.ToolbarOrder") private var toolbarOrderString: String = "pages,split,record,audioRecord,camera,shapes,tables,select,pen,handwriting,highlighter,pointer,search,muse,settings"
+    @AppStorage("CivilBoard.ToolbarOrder") private var toolbarOrderString: String = "pages,split,record,audioRecord,camera,insert,shapes,tables,select,pen,handwriting,highlighter,pointer,search,muse,settings"
     @State private var deleteSelectionRequest = 0
     @State private var activePane = 0
     @State private var message: String?
@@ -76,13 +80,22 @@ struct BoardEditorView: View {
     private var toolbarOrder: [ToolbarItemID] {
         // الترتيب من الإعدادات/MCP (set_toolbar_order)؛ الناقص يُلحق بالافتراضي.
         // أسهم الصفحات والتراجع/الإعادة في مجموعة عمودية منفصلة أسفل الشريط.
-        let fallback: [ToolbarItemID] = [.pages, .split, .record, .audioRecord, .camera, .shapes, .tables, .select, .pen, .handwriting, .highlighter, .pointer, .search, .muse, .settings]
+        let fallback: [ToolbarItemID] = [.pages, .split, .record, .audioRecord, .camera, .insert, .shapes, .tables, .select, .pen, .handwriting, .highlighter, .pointer, .search, .muse, .settings]
         var result: [ToolbarItemID] = []
         for raw in toolbarOrderString.split(separator: ",") {
             let id = raw.trimmingCharacters(in: .whitespaces)
             if let item = ToolbarItemID(rawValue: id), item != .prev, item != .next,
                !result.contains(item) {
                 result.append(item)
+            }
+        }
+        // زر الإدراج جديد: إن غاب من الترتيب المحفوظ قديماً يُدرج بعد الكاميرا
+        // في موضع بارز، لا في آخر الشريط.
+        if !result.contains(.insert), !result.isEmpty {
+            if let cameraIndex = result.firstIndex(of: .camera) {
+                result.insert(.insert, at: cameraIndex + 1)
+            } else {
+                result.insert(.insert, at: min(4, result.count))
             }
         }
         for item in fallback where !result.contains(item) { result.append(item) }
@@ -125,10 +138,13 @@ struct BoardEditorView: View {
         editorWithSheets
         .alert("Board", isPresented: Binding(get: { audioRecorder.errorMessage != nil }, set: { if !$0 { audioRecorder.errorMessage = nil } })) { Button("حسناً", role: .cancel) {} } message: { Text(audioRecorder.errorMessage ?? "") }
         .sheet(isPresented: $showPhotos) {
-            BoardPhotoImporter(onPick: { image in
+            BoardPhotoVideoImporter(onPickImage: { image in
                 showPhotos = false
-                if let documentID = activeDocumentForPane { session.addImage(image, documentID: documentID, pageIndex: activeIndex) }
-            }, onReject: { showPhotos = false; message = "تعذّر تحميل الصورة المحددة." })
+                insertImage(image)
+            }, onPickVideo: { fileName, aspectRatio in
+                showPhotos = false
+                insertVideo(fileName: fileName, aspectRatio: aspectRatio)
+            }, onReject: { showPhotos = false; message = "تعذّر تحميل العنصر المحدد." })
         }
         .fullScreenCover(isPresented: $showCamera, onDismiss: {
             if let capturedPhotoAwaitingChoice {
@@ -136,7 +152,11 @@ struct BoardEditorView: View {
                 self.capturedPhotoAwaitingChoice = nil
             }
         }) {
-            BoardCameraCapture(onCapture: { image in prepareCapturedPhotoChoice(image) }, onCancel: {
+            BoardVideoCameraCapture(onCaptureImage: { image in prepareCapturedPhotoChoice(image) },
+                                    onCaptureVideo: { fileName, aspectRatio in
+                showCamera = false
+                insertVideo(fileName: fileName, aspectRatio: aspectRatio)
+            }, onCancel: {
                 capturedPhotoAwaitingChoice = nil
                 showCamera = false
             }).ignoresSafeArea()
@@ -260,6 +280,54 @@ struct BoardEditorView: View {
                 if let documentID = activeDocumentForPane { session.addTable(rows: rows, columns: cols, style: style, documentID: documentID, pageIndex: activeIndex) }
             }
         }
+        .sheet(isPresented: $showInsertMenu) {
+            InsertMenuView(
+                onShapes: { presentSheet { commitPageText(); showShapeGallery = true } },
+                onTables: { presentSheet { commitPageText(); showTableGallery = true } },
+                onTemplate: { template in
+                    showInsertMenu = false
+                    commitPageText()
+                    if let documentID = activeDocumentForPane {
+                        session.applyTemplate(template, documentID: documentID, pageIndex: activeIndex)
+                    }
+                },
+                onPhotoVideo: { presentSheet { commitPageText(); showPhotos = true } },
+                onCamera: { presentSheet { openCamera() } },
+                onRecordAudio: {
+                    showInsertMenu = false
+                    toggleAudioRecording()
+                },
+                onWebVideo: {
+                    showInsertMenu = false
+                    showYouTube = true
+                },
+                onGallery: { presentSheet { commitPageText(); showGalleryImporter = true } },
+                onFile: { presentSheet { commitPageText(); showFileImporter = true } },
+                onDrawing: { presentSheet { commitPageText(); showDrawingInsert = true } },
+                onClose: { showInsertMenu = false }
+            )
+        }
+        .sheet(isPresented: $showGalleryImporter) {
+            BoardGalleryImporter(onPickImages: { images in
+                showGalleryImporter = false
+                insertGalleryImages(images)
+            }, onReject: { showGalleryImporter = false; message = "تعذّر تحميل الصور المحددة." })
+        }
+        .sheet(isPresented: $showFileImporter) {
+            BoardFileImporter(onPickImage: { image in
+                showFileImporter = false
+                insertImage(image)
+            }, onPickVideo: { fileName, aspectRatio in
+                showFileImporter = false
+                insertVideo(fileName: fileName, aspectRatio: aspectRatio)
+            }, onReject: { showFileImporter = false; message = "تعذّر تحميل الملف المحدد." })
+        }
+        .sheet(isPresented: $showDrawingInsert) {
+            DrawingInsertView(onInsert: { image in
+                showDrawingInsert = false
+                insertImage(image)
+            }, onCancel: { showDrawingInsert = false })
+        }
         .sheet(isPresented: $showSearch) {
             LibrarySearchView(session: session) { documentID, pageIndex in
                 session.openDocument(documentID)
@@ -292,6 +360,13 @@ struct BoardEditorView: View {
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .overlay { museWindowOverlay }
+        // المشغّل المصغّر فوق الشريط السفلي وتحت الكيبورد (zIndex الكيبورد 300)،
+        // ويعرض نفسه فقط عند الحاجة.
+        .overlay(alignment: .bottom) {
+            BoardVideoMiniPlayerView()
+                .padding(.bottom, 64)
+                .zIndex(200)
+        }
         // الكيبورد ثابت أسفل الشاشة بحجم ثابت فوق النوافذ العائمة:
         // فتح نافذة أو تصغيرها لا يحرّكه ولا يصغّره أبداً.
         .overlay(alignment: .bottom) {
@@ -519,7 +594,7 @@ struct BoardEditorView: View {
             }
             Spacer(minLength: 0)
             if !showPageList { pageNavigationCluster }
-        }.padding(.horizontal, 16).frame(maxWidth: .infinity, minHeight: 50).background(.ultraThinMaterial).shadow(color: .black.opacity(0.08), radius: 10, y: -2).environment(\.layoutDirection, .leftToRight)
+        }.padding(.horizontal, 16).frame(maxWidth: .infinity, minHeight: 50).background(PagesTheme.groupedBackground).shadow(color: .black.opacity(0.08), radius: 10, y: -2).environment(\.layoutDirection, .leftToRight)
     }
 
     /// أُلغيت أزرار تقليب الصفحات؛ التقليب الآن بالتمرير العمودي الحر.
@@ -531,7 +606,7 @@ struct BoardEditorView: View {
         }
     }
     
-    private var pageListTrashButton: some View { Button { withAnimation { showDeletedPages.toggle() } } label: { Image(systemName: showDeletedPages ? "doc.text" : "trash").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40).background(showDeletedPages ? Color.accentColor : Color(uiColor: .secondarySystemBackground)).foregroundStyle(showDeletedPages ? Color.white : Color.primary).clipShape(Circle()) } }
+    private var pageListTrashButton: some View { Button { withAnimation { showDeletedPages.toggle() } } label: { Image(systemName: showDeletedPages ? "doc.text" : "trash").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40).background(showDeletedPages ? PagesTheme.accent : Color(uiColor: .secondarySystemBackground)).foregroundStyle(showDeletedPages ? Color.white : Color.primary).clipShape(Circle()) } }
     @ViewBuilder private func toolbarItemView(_ item: ToolbarItemID) -> some View {
         switch item {
         case .pages: editorToolbarButton(selected: showPageList, icon: "square.grid.2x2", action: { withAnimation { showPageList = true } }, longPress: { session.save(); library.syncDocuments(session.documents); onBackToLibrary() })
@@ -539,6 +614,7 @@ struct BoardEditorView: View {
         case .record: editorToolbarButton(selected: recorder.isRecording, icon: recorder.isRecording ? "stop.circle.fill" : "record.circle", action: { recorder.toggleRecording() }, longPress: { showRecordings = true })
         case .audioRecord: editorToolbarButton(selected: audioRecorder.isRecording, icon: audioRecorder.isRecording ? "stop.circle.fill" : AudioAnchorIcon.systemName, action: { toggleAudioRecording() }, longPress: { showAudioClips = true })
         case .camera: editorToolbarButton(selected: false, icon: "camera", action: { openCamera() }, longPress: { commitPageText(); showPhotos = true })
+        case .insert: editorToolbarButton(selected: showInsertMenu, icon: "plus", action: { commitPageText(); showInsertMenu = true }, longPress: nil)
         case .shapes: editorToolbarButton(selected: false, icon: "square.on.circle", action: { commitPageText(); showShapeGallery = true }, longPress: nil)
         case .tables: editorToolbarButton(selected: false, icon: "tablecells", action: { commitPageText(); showTableGallery = true }, longPress: nil)
         case .search: editorToolbarButton(selected: false, icon: "magnifyingglass", action: { commitPageText(); showSearch = true }, longPress: nil)
@@ -616,6 +692,38 @@ extension BoardEditorView {
         showCamera = true
     }
 
+    /// إدراج صورة في الصفحة النشطة (من المنتقيات أو الرسم).
+    private func insertImage(_ image: UIImage) {
+        commitPageText()
+        if let documentID = activeDocumentForPane {
+            session.addImage(image, documentID: documentID, pageIndex: activeIndex)
+        }
+    }
+
+    /// إدراج فيديو في الصفحة النشطة (من المنتقيات أو الكاميرا).
+    private func insertVideo(fileName: String, aspectRatio: CGFloat) {
+        commitPageText()
+        if let documentID = activeDocumentForPane {
+            session.addVideo(fileName: fileName, aspectRatio: aspectRatio,
+                             documentID: documentID, pageIndex: activeIndex)
+        }
+    }
+
+    /// معرض صور: كل صورة تُدرج بإزاحة متدرجة عن مركز الصفحة حتى لا تتطابق.
+    private func insertGalleryImages(_ images: [UIImage]) {
+        commitPageText()
+        guard let documentID = activeDocumentForPane,
+              let document = session.document(documentID),
+              document.pages.indices.contains(activeIndex) else { return }
+        let page = document.pages[activeIndex]
+        let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
+        for (index, image) in images.enumerated() {
+            let offset = CGFloat(index) * 28
+            let center = CGPoint(x: writable.midX + offset, y: writable.midY + offset)
+            session.addImage(image, documentID: documentID, pageIndex: activeIndex, center: center)
+        }
+    }
+
     /// بعد التصوير يختار مهندس: داخل الصفحة الحالية أو صفحة بعدها مباشرة.
     private func prepareCapturedPhotoChoice(_ image: UIImage) {
         guard let documentID = activeDocumentForPane else {
@@ -683,8 +791,8 @@ struct NavigationButtonView: View {
             .font(.system(size: compact ? 13 : 17, weight: .medium))
             .frame(width: 40, height: compact ? 23 : 40)
             .foregroundStyle(selected ? Color.white : Color.primary)
-            .background(selected ? Color.accentColor : Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
-            .shadow(color: selected ? Color.accentColor.opacity(0.35) : .clear, radius: 6, y: 2)
+            .background(selected ? PagesTheme.accent : Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+            .shadow(color: selected ? PagesTheme.accent.opacity(0.35) : .clear, radius: 6, y: 2)
             .scaleEffect(selected ? 1.06 : 1)
             .animation(.spring(response: 0.3, dampingFraction: 0.7), value: selected)
             .contentShape(Rectangle())
@@ -699,23 +807,29 @@ struct SecondDocumentPickerView: View {
     let onClose: () -> Void
 
     var body: some View {
-        NavigationStack {
+        VStack(spacing: 0) {
+            Text("اختر الملف الثاني")
+                .font(.headline)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+                .padding(.bottom, 8)
             List(session.documents) { document in
                 Button { onPick(document.id) } label: {
                     HStack {
                         Image(systemName: "doc.text").foregroundStyle(.secondary)
                         Text(document.name).foregroundStyle(Color.primary)
                         Spacer()
-                        if session.secondaryDocumentID == document.id { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+                        if session.secondaryDocumentID == document.id { Image(systemName: "checkmark").foregroundStyle(PagesTheme.accent) }
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
-            .navigationTitle("اختر الملف الثاني")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("إغلاق") { onClose() } } }
+            .scrollContentBackground(.hidden)
         }
+        .background(PagesTheme.groupedBackground)
+        .pagesBottomDone(title: "إغلاق") { onClose() }
         .environment(\.layoutDirection, .rightToLeft)
     }
 }
@@ -728,6 +842,8 @@ extension BoardEditorView {
             || showSplitOptions || showSecondDocPicker || showRecordings
             || showAudioClips || showShapeGallery || showTableGallery
             || showSearch || showPhotos || showCamera
+            || showInsertMenu || showGalleryImporter || showFileImporter
+            || showDrawingInsert
     }
 
     private func closeSheets() {
@@ -737,6 +853,8 @@ extension BoardEditorView {
         showAudioClips = false; showShapeGallery = false
         showTableGallery = false; showSearch = false
         showPhotos = false; showCamera = false
+        showInsertMenu = false; showGalleryImporter = false
+        showFileImporter = false; showDrawingInsert = false
     }
 
     /// يغلق أي نافذة مفتوحة أولاً حتى تظهر الجديدة فعلاً.
@@ -791,6 +909,7 @@ extension BoardEditorView {
             }
         case "recordings": presentSheet { showRecordings = true }
         case "audio_clips": presentSheet { showAudioClips = true }
+        case "insert": presentSheet { commitPageText(); showInsertMenu = true }
         case "shapes": presentSheet { commitPageText(); showShapeGallery = true }
         case "tables": presentSheet { commitPageText(); showTableGallery = true }
         case "search": presentSheet { commitPageText(); showSearch = true }

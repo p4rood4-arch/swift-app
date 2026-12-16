@@ -553,6 +553,62 @@ final class EditorSession: ObservableObject {
         scheduleSave()
     }
 
+    /// اتجاه الصفحة لكل صفحات plain: بدّل العرض/الارتفاع إن لزم للاتجاه
+    /// المطلوب وعدّل مستطيل نص جسم الصفحة للمنطقة القابلة للكتابة
+    /// الجديدة. الصفحات المستوردة لا تُلمس.
+    func setPageOrientation(landscape: Bool, documentID: UUID) {
+        guard let di = documentIndex(documentID) else { return }
+        var changed = false
+        for pi in documents[di].pages.indices {
+            guard documents[di].pages[pi].background.kind == .plain else { continue }
+            let size = documents[di].pages[pi].pageSize
+            let needsSwap = landscape ? size.width < size.height : size.width > size.height
+            guard needsSwap else { continue }
+            let swapped = BoardPageSize(width: size.height, height: size.width)
+            documents[di].pages[pi].pageSize = swapped
+            let page = documents[di].pages[pi]
+            let writable = PageMetrics.writableRect(for: swapped, margins: page.margins)
+            if let ti = page.extras.texts.firstIndex(where: { $0.id == page.id }) {
+                documents[di].pages[pi].extras.texts[ti].setRect(writable)
+            }
+            changed = true
+        }
+        guard changed else { return }
+        documents[di].modifiedAt = Date()
+        scheduleSave()
+    }
+
+    /// إعدادات ترقيم الصفحات على مستوى المستند كله.
+    func setPageNumbering(_ settings: PageNumberingSettings, documentID: UUID) {
+        guard let di = documentIndex(documentID) else { return }
+        guard documents[di].pageNumbering != settings else { return }
+        documents[di].pageNumbering = settings
+        documents[di].modifiedAt = Date()
+        scheduleSave()
+    }
+
+    /// خطوط الإرشاد تُطبَّق على كل صفحات المستند.
+    func setGuides(_ guides: PageGuides, documentID: UUID) {
+        guard let di = documentIndex(documentID) else { return }
+        var changed = false
+        for pi in documents[di].pages.indices where documents[di].pages[pi].guides != guides {
+            documents[di].pages[pi].guides = guides
+            changed = true
+        }
+        guard changed else { return }
+        documents[di].modifiedAt = Date()
+        scheduleSave()
+    }
+
+    /// محاذاة صندوق نص (من شريط تنسيق الكيبورد) قابلة للتراجع.
+    func updateTextAlignment(id: UUID, alignment: BoardTextAlignment, documentID: UUID, pageIndex: Int) {
+        performPageEdit(documentID: documentID, pageIndex: pageIndex, actionName: "محاذاة النص") { page in
+            if let ti = page.extras.texts.firstIndex(where: { $0.id == id }) {
+                page.extras.texts[ti].alignment = alignment
+            }
+        }
+    }
+
     func updateText(id: UUID, text: String, documentID: UUID, pageIndex: Int) {
         guard let di = documentIndex(documentID), documents[di].pages.indices.contains(pageIndex) else { return }
         if let ti = documents[di].pages[pageIndex].extras.texts.firstIndex(where: { $0.id == id }) {
@@ -611,6 +667,60 @@ final class EditorSession: ObservableObject {
         performImageEdit(documentID: documentID, pageIndex: pageIndex, actionName: "حذف صورة") { $0.removeAll { $0.id == id } }
     }
     
+    /// إضافة فيديو مضمّن (الملف في Documents/CivilBoard/Videos، وهنا
+    /// الاسم فقط): عرض ~٠٫٦٢ من القابل للكتابة، وارتفاع حسب نسبة
+    /// العرض/الارتفاع مقيَّداً بالصفحة، موسَّطاً — مثل addImage.
+    @discardableResult
+    func addVideo(fileName: String, aspectRatio: CGFloat, documentID: UUID, pageIndex: Int) -> UUID? {
+        guard let di = documentIndex(documentID), documents[di].pages.indices.contains(pageIndex) else { return nil }
+        let page = documents[di].pages[pageIndex]
+        let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
+        let ratio = (aspectRatio.isFinite && aspectRatio > 0) ? aspectRatio : 16.0 / 9.0
+        var width = writable.width * 0.62
+        var height = width / ratio
+        if height > writable.height {
+            height = writable.height
+            width = height * ratio
+        }
+        width = max(width, 30)
+        height = max(height, 30)
+        let rect = CGRect(x: writable.midX - width / 2,
+                          y: writable.midY - height / 2,
+                          width: width, height: height)
+        let video = BoardVideo(fileName: fileName, rect: rect)
+        performPageEdit(documentID: documentID, pageIndex: pageIndex, actionName: "إضافة فيديو") { page in
+            page.extras.videos.append(video)
+        }
+        return video.id
+    }
+
+    func updateVideo(id: UUID, rect: CGRect, documentID: UUID, pageIndex: Int, committing: Bool = true) {
+        guard let di = documentIndex(documentID), documents[di].pages.indices.contains(pageIndex),
+              let vi = documents[di].pages[pageIndex].extras.videos.firstIndex(where: { $0.id == id }) else { return }
+        if !committing {
+            if pendingGestureSnapshot?.documentID != documentID || pendingGestureSnapshot?.pageIndex != pageIndex {
+                pendingGestureSnapshot = (documentID, pageIndex, documents[di].pages[pageIndex].extras, documents[di].pages[pageIndex].drawingData)
+            }
+        }
+        documents[di].pages[pageIndex].extras.videos[vi].setRect(rect)
+        documents[di].modifiedAt = Date()
+        if committing {
+            if let snapshot = pendingGestureSnapshot, snapshot.documentID == documentID, snapshot.pageIndex == pageIndex {
+                pushUndoSnapshot(ImageEditSnapshot(documentID: documentID, pageIndex: pageIndex, before: snapshot.extras, after: documents[di].pages[pageIndex].extras, beforeDrawingData: snapshot.drawingData, afterDrawingData: documents[di].pages[pageIndex].drawingData, actionName: "تحريك فيديو"))
+            }
+            pendingGestureSnapshot = nil
+            scheduleSave()
+        }
+    }
+
+    /// حذف مرجع الفيديو من الصفحة فقط؛ حذف الملف وإيقاف التشغيل
+    /// مسؤولية الواجهة.
+    func deleteVideo(id: UUID, documentID: UUID, pageIndex: Int) {
+        performPageEdit(documentID: documentID, pageIndex: pageIndex, actionName: "حذف فيديو") { page in
+            page.extras.videos.removeAll { $0.id == id }
+        }
+    }
+
     func updateImageRotation(_ id: UUID, rotation: Double, documentID: UUID, pageIndex: Int, committing: Bool = true) {
         guard let di = documentIndex(documentID), documents[di].pages.indices.contains(pageIndex), let ii = documents[di].pages[pageIndex].extras.images.firstIndex(where: { $0.id == id }) else { return }
         if !committing {
@@ -766,9 +876,9 @@ final class EditorSession: ObservableObject {
         let renderer = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: firstPageSize.cgSize))
         
         try renderer.writePDF(to: destinationURL) { context in
-            for page in document.pages {
+            for (pageIndex, page) in document.pages.enumerated() {
                 context.beginPage(withBounds: page.pageSize.rect, pageInfo: [:])
-                drawPage(page, in: context.cgContext)
+                drawPage(page, in: context.cgContext, pageIndex: pageIndex, pageNumbering: document.pageNumbering)
             }
         }
     }
@@ -805,7 +915,7 @@ final class EditorSession: ObservableObject {
             let context = ctx.cgContext
             context.translateBy(x: -region.minX, y: -region.minY)
             context.clip(to: region)
-            drawPage(page, in: context, inkScale: scale, visibleRect: region)
+            drawPage(page, in: context, inkScale: scale, visibleRect: region, pageIndex: pageIndex, pageNumbering: document.pageNumbering)
         }
     }
     
@@ -819,7 +929,7 @@ final class EditorSession: ObservableObject {
         format.preferredRange = .standard
         let renderer = UIGraphicsImageRenderer(size: page.pageSize.rect.size, format: format)
         return renderer.image { ctx in
-            drawPage(page, in: ctx.cgContext, inkScale: scale)
+            drawPage(page, in: ctx.cgContext, inkScale: scale, pageIndex: pageIndex, pageNumbering: document.pageNumbering)
         }
     }
 
@@ -827,7 +937,7 @@ final class EditorSession: ObservableObject {
         max(pageSize.width, pageSize.height) > 1000 ? 8 : 12
     }
     
-    private func drawPage(_ page: BoardPageData, in context: CGContext, inkScale customScale: CGFloat? = nil, visibleRect: CGRect? = nil) {
+    private func drawPage(_ page: BoardPageData, in context: CGContext, inkScale customScale: CGFloat? = nil, visibleRect: CGRect? = nil, pageIndex: Int = 0, pageNumbering: PageNumberingSettings = PageNumberingSettings()) {
         context.saveGState()
         UIColor.white.setFill()
         context.fill(page.pageSize.rect)
@@ -839,10 +949,11 @@ final class EditorSession: ObservableObject {
         
         drawHighlights(page.extras.highlights, pageSize: page.pageSize, in: context)
         drawInsertedImages(page.extras.images, pageSize: page.pageSize, in: context)
+        drawVideos(page.extras.videos, pageSize: page.pageSize, in: context)
         drawShapesAndTables(page, in: context)
         drawStrokes(page.drawing, pageSize: page.pageSize, in: context, scale: customScale ?? inkScale(for: page.pageSize), visibleRect: visibleRect)
         drawTexts(page.extras.texts, lineSpacing: page.lineSpacing, pageSize: page.pageSize, in: context)
-        drawPageNumber(page.extras.pageNumber, pageSize: page.pageSize, in: context)
+        drawPageNumber(label: pageNumbering.label(pageIndex: pageIndex), pageSize: page.pageSize, margins: page.margins, in: context)
         
         context.restoreGState()
     }
@@ -1001,14 +1112,41 @@ final class EditorSession: ObservableObject {
         context.restoreGState()
     }
     
-    private func drawPageNumber(_ pageNumber: Int, pageSize: BoardPageSize, in context: CGContext) {
-        let numberRect = PageMetrics.pageNumberRect(for: pageSize)
+    /// الفيديو في التصدير/OCR: مستطيل داكن بمثلث تشغيل (آمن وسريع؛
+    /// مصغّرة AVAssetImageGenerator المتزامنة قد تبطئ التصدير كله).
+    private func drawVideos(_ videos: [BoardVideo], pageSize: BoardPageSize, in context: CGContext) {
+        guard !videos.isEmpty else { return }
+        context.saveGState()
+        context.clip(to: pageSize.rect)
+        for video in videos {
+            let rect = video.rect.standardized.intersection(pageSize.rect)
+            guard !rect.isNull, !rect.isEmpty else { continue }
+            let radius = min(10, rect.width / 8, rect.height / 8)
+            let body = UIBezierPath(roundedRect: rect, cornerRadius: radius)
+            UIColor(white: 0.12, alpha: 1).setFill()
+            body.fill()
+            let side = min(rect.width, rect.height) * 0.32
+            guard side >= 8 else { continue }
+            let triangle = UIBezierPath()
+            triangle.move(to: CGPoint(x: rect.midX - side * 0.38, y: rect.midY - side / 2))
+            triangle.addLine(to: CGPoint(x: rect.midX - side * 0.38, y: rect.midY + side / 2))
+            triangle.addLine(to: CGPoint(x: rect.midX + side * 0.55, y: rect.midY))
+            triangle.close()
+            UIColor.white.withAlphaComponent(0.92).setFill()
+            triangle.fill()
+        }
+        context.restoreGState()
+    }
+
+    private func drawPageNumber(label: String?, pageSize: BoardPageSize, margins: PageMargins, in context: CGContext) {
+        guard let label, !label.isEmpty else { return }
+        let numberRect = PageMetrics.pageNumberRect(for: pageSize, margins: margins)
         guard numberRect.minY < pageSize.height else { return }
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
         let font = UIFont(name: "Times New Roman", size: 10) ?? UIFont.systemFont(ofSize: 10)
         let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor.secondaryLabel, .paragraphStyle: paragraph]
-        NSString(string: "\(max(pageNumber, 1))").draw(in: numberRect, withAttributes: attributes)
+        NSString(string: label).draw(in: numberRect, withAttributes: attributes)
     }
     
     private func safeFileName(_ name: String) -> String {

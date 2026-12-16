@@ -767,3 +767,315 @@ final class AudioAnchorRecorder: ObservableObject {
         try? FileManager.default.removeItem(at: fileURL(for: fileName))
     }
 }
+
+// MARK: - منتقيات صورة/فيديو (إدراج داخل الصفحة)
+
+/// تحميل صورة من PHPicker بنفس منطق BoardPhotoImporter الحالي تماماً.
+/// completion قد يُستدعى على خيط خلفي؛ المستدعي مسؤول عن الرجوع للرئيسي.
+private func boardLoadPickedImage(from provider: NSItemProvider,
+                                  completion: @escaping (UIImage?) -> Void) {
+    let pngType = UTType.png.identifier
+    guard provider.hasItemConformingToTypeIdentifier(pngType) else {
+        guard provider.canLoadObject(ofClass: UIImage.self) else { completion(nil); return }
+        provider.loadObject(ofClass: UIImage.self) { object, _ in
+            completion(object as? UIImage)
+        }
+        return
+    }
+    provider.loadDataRepresentation(forTypeIdentifier: pngType) { data, _ in
+        guard let data, let image = UIImage(data: data) else { completion(nil); return }
+        completion(image)
+    }
+}
+
+/// نسخ فيديو إلى BoardVideoStore متزامناً على الخيط الحالي، ثم حساب النسبة
+/// واستدعاء callback على الرئيسي. يجب أن يُستدعى والملف المصدر ما زال
+/// صالحاً (داخل completion منتقي الصور مثلاً، قبل اختفاء المؤقت).
+private func boardImportVideoFile(from url: URL,
+                                  onPickVideo: @escaping (String, CGFloat) -> Void,
+                                  onReject: @escaping () -> Void) {
+    guard let fileName = BoardVideoStore.importCopy(from: url) else {
+        DispatchQueue.main.async { onReject() }
+        return
+    }
+    Task {
+        let ratio = await BoardVideoStore.aspectRatio(
+            forFileAt: BoardVideoStore.fileURL(for: fileName))
+        await MainActor.run { onPickVideo(fileName, ratio) }
+    }
+}
+
+/// مثل السابق لكن النسخ على خيط خلفي، للكاميرا والملفات حيث يبقى المصدر
+/// صالحاً ما دام المنتقي معروضاً (وهو يُغلق من callback نفسه).
+private func boardImportVideoFileInBackground(from url: URL,
+                                              onPickVideo: @escaping (String, CGFloat) -> Void,
+                                              onReject: @escaping () -> Void) {
+    DispatchQueue.global(qos: .userInitiated).async {
+        boardImportVideoFile(from: url, onPickVideo: onPickVideo, onReject: onReject)
+    }
+}
+
+/// منتقي صور وفيديو معاً، عنصر واحد. الإلغاء يغلق المنتقي بلا callback
+/// (نفس سلوك BoardPhotoImporter الحالي).
+struct BoardPhotoVideoImporter: UIViewControllerRepresentable {
+    let onPickImage: (UIImage) -> Void
+    let onPickVideo: (String, CGFloat) -> Void
+    var onReject: () -> Void = {}
+
+    func makeUIViewController(context: Context) -> PHPickerViewController {
+        var configuration = PHPickerConfiguration(photoLibrary: .shared())
+        configuration.filter = .any(of: [.images, .videos])
+        configuration.selectionLimit = 1
+        configuration.preferredAssetRepresentationMode = .current
+        let controller = PHPickerViewController(configuration: configuration)
+        controller.delegate = context.coordinator
+        return controller
+    }
+
+    func updateUIViewController(_ controller: PHPickerViewController, context: Context) {}
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPickImage: onPickImage, onPickVideo: onPickVideo, onReject: onReject)
+    }
+
+    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        private let onPickImage: (UIImage) -> Void
+        private let onPickVideo: (String, CGFloat) -> Void
+        private let onReject: () -> Void
+
+        init(onPickImage: @escaping (UIImage) -> Void,
+             onPickVideo: @escaping (String, CGFloat) -> Void,
+             onReject: @escaping () -> Void) {
+            self.onPickImage = onPickImage
+            self.onPickVideo = onPickVideo
+            self.onReject = onReject
+        }
+
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            picker.dismiss(animated: true)
+            guard let provider = results.first?.itemProvider else { return } // إلغاء
+            let pickImage = onPickImage
+            let pickVideo = onPickVideo
+            let reject = onReject
+
+            // الصورة أولاً: صورة Live Photo تحمل تمثيل فيديو أيضاً،
+            // والمقصود بها صورة.
+            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                boardLoadPickedImage(from: provider) { image in
+                    DispatchQueue.main.async {
+                        guard let image else { reject(); return }
+                        pickImage(image)
+                    }
+                }
+                return
+            }
+
+            guard provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier)
+                    || provider.hasItemConformingToTypeIdentifier(UTType.video.identifier) else {
+                DispatchQueue.main.async { reject() }
+                return
+            }
+            // النوع الأخصّ المتاح حتى يحتفظ الملف بامتداده الحقيقي.
+            let typeIdentifier = provider.registeredTypeIdentifiers.first {
+                UTType($0)?.conforms(to: .movie) == true
+            } ?? UTType.movie.identifier
+            provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { url, _ in
+                guard let url else {
+                    DispatchQueue.main.async { reject() }
+                    return
+                }
+                // انسخ فوراً هنا: الملف المؤقت يختفي بعد عودة هذا الـcompletion.
+                boardImportVideoFile(from: url, onPickVideo: pickVideo, onReject: reject)
+            }
+        }
+    }
+}
+
+/// تجميع نتائج متعددة مع الحفاظ على ترتيب الاختيار، بأمان عبر الخيوط.
+private final class BoardIndexedImageCollector {
+    private var storage: [Int: UIImage] = [:]
+    private let lock = NSLock()
+
+    func set(_ image: UIImage, at index: Int) {
+        lock.lock()
+        storage[index] = image
+        lock.unlock()
+    }
+
+    var orderedImages: [UIImage] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage.keys.sorted().compactMap { storage[$0] }
+    }
+}
+
+/// منتقي صور متعدد (معرض)، بلا حدّ، يحافظ على ترتيب الاختيار.
+/// ما فشل تحميله يُتخطى، وإن فشل الكل يُستدعى onReject.
+struct BoardGalleryImporter: UIViewControllerRepresentable {
+    let onPickImages: ([UIImage]) -> Void
+    var onReject: () -> Void = {}
+
+    func makeUIViewController(context: Context) -> PHPickerViewController {
+        var configuration = PHPickerConfiguration(photoLibrary: .shared())
+        configuration.filter = .images
+        configuration.selectionLimit = 0
+        configuration.preferredAssetRepresentationMode = .current
+        let controller = PHPickerViewController(configuration: configuration)
+        controller.delegate = context.coordinator
+        return controller
+    }
+
+    func updateUIViewController(_ controller: PHPickerViewController, context: Context) {}
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPickImages: onPickImages, onReject: onReject)
+    }
+
+    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        private let onPickImages: ([UIImage]) -> Void
+        private let onReject: () -> Void
+
+        init(onPickImages: @escaping ([UIImage]) -> Void, onReject: @escaping () -> Void) {
+            self.onPickImages = onPickImages
+            self.onReject = onReject
+        }
+
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            picker.dismiss(animated: true)
+            guard !results.isEmpty else { return } // إلغاء
+            let pick = onPickImages
+            let reject = onReject
+            let collector = BoardIndexedImageCollector()
+            let group = DispatchGroup()
+            for (index, result) in results.enumerated() {
+                group.enter()
+                boardLoadPickedImage(from: result.itemProvider) { image in
+                    if let image { collector.set(image, at: index) }
+                    group.leave()
+                }
+            }
+            group.notify(queue: .main) {
+                let images = collector.orderedImages
+                if images.isEmpty { reject() } else { pick(images) }
+            }
+        }
+    }
+}
+
+/// كاميرا صورة وفيلم معاً. لا يغلق نفسه؛ المستدعي يغلق من الـcallbacks
+/// (نفس نمط BoardCameraCapture الحالي).
+struct BoardVideoCameraCapture: UIViewControllerRepresentable {
+    let onCaptureImage: (UIImage) -> Void
+    let onCaptureVideo: (String, CGFloat) -> Void
+    let onCancel: () -> Void
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.mediaTypes = [UTType.image.identifier, UTType.movie.identifier]
+        picker.cameraDevice = .rear
+        picker.allowsEditing = false
+        picker.videoQuality = .typeHigh
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ controller: UIImagePickerController, context: Context) {}
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onCaptureImage: onCaptureImage, onCaptureVideo: onCaptureVideo, onCancel: onCancel)
+    }
+
+    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        private let onCaptureImage: (UIImage) -> Void
+        private let onCaptureVideo: (String, CGFloat) -> Void
+        private let onCancel: () -> Void
+
+        init(onCaptureImage: @escaping (UIImage) -> Void,
+             onCaptureVideo: @escaping (String, CGFloat) -> Void,
+             onCancel: @escaping () -> Void) {
+            self.onCaptureImage = onCaptureImage
+            self.onCaptureVideo = onCaptureVideo
+            self.onCancel = onCancel
+        }
+
+        func imagePickerController(_ picker: UIImagePickerController,
+                                   didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            if let url = info[.mediaURL] as? URL {
+                // الملف المؤقت صالح ما دام المنتقي معروضاً، والإغلاق من callback.
+                boardImportVideoFileInBackground(from: url,
+                                                 onPickVideo: onCaptureVideo,
+                                                 onReject: onCancel)
+            } else if let image = info[.originalImage] as? UIImage {
+                onCaptureImage(image)
+            } else {
+                onCancel()
+            }
+        }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { onCancel() }
+    }
+}
+
+/// منتقي ملفات (صورة أو فيلم)، عنصر واحد، بلا نسخ وسيط: نقرأ الأصل
+/// بـsecurity scope وننسخ الفيديو مباشرة إلى المخزن. الإلغاء يغلقه النظام
+/// بلا callback حتى لا يظهر كخطأ.
+struct BoardFileImporter: UIViewControllerRepresentable {
+    let onPickImage: (UIImage) -> Void
+    let onPickVideo: (String, CGFloat) -> Void
+    var onReject: () -> Void = {}
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.image, .movie],
+                                                    asCopy: false)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPickImage: onPickImage, onPickVideo: onPickVideo, onReject: onReject)
+    }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        private let onPickImage: (UIImage) -> Void
+        private let onPickVideo: (String, CGFloat) -> Void
+        private let onReject: () -> Void
+
+        init(onPickImage: @escaping (UIImage) -> Void,
+             onPickVideo: @escaping (String, CGFloat) -> Void,
+             onReject: @escaping () -> Void) {
+            self.onPickImage = onPickImage
+            self.onPickVideo = onPickVideo
+            self.onReject = onReject
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController,
+                            didPickDocumentsAt urls: [URL]) {
+            guard let url = urls.first else { onReject(); return }
+            let pickImage = onPickImage
+            let pickVideo = onPickVideo
+            let reject = onReject
+            let contentType = (try? url.resourceValues(forKeys: [.contentTypeKey]).contentType)
+                ?? UTType(filenameExtension: url.pathExtension)
+
+            if contentType?.conforms(to: .movie) == true {
+                // المنتقي يبقى معروضاً حتى callback، فالـsecurity scope صالح أثناء النسخ.
+                boardImportVideoFileInBackground(from: url, onPickVideo: pickVideo, onReject: reject)
+                return
+            }
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                let image = UIImage(contentsOfFile: url.path)
+                DispatchQueue.main.async {
+                    guard let image else { reject(); return }
+                    pickImage(image)
+                }
+            }
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            // النظام أغلق المنتقي؛ الإلغاء ليس خطأ فلا onReject.
+        }
+    }
+}

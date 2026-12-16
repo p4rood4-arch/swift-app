@@ -856,7 +856,7 @@ struct InteractiveBoardImageView: View {
 
     private var selectionOverlay: some View {
         ZStack {
-            Rectangle().stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+            Rectangle().stroke(PagesTheme.selection, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
             rotateHandle.position(x: handleSize / 2, y: handleSize / 2)
             resizeHandle.position(x: max(image.w - handleSize / 2, handleSize / 2), y: max(image.h - handleSize / 2, handleSize / 2))
         }
@@ -865,8 +865,8 @@ struct InteractiveBoardImageView: View {
     private var rotateHandle: some View {
         ZStack {
             Circle().fill(Color.white)
-            Circle().stroke(Color.accentColor, lineWidth: 2)
-            Image(systemName: "arrow.clockwise").font(.system(size: 9, weight: .semibold)).foregroundStyle(Color.accentColor)
+            Circle().stroke(PagesTheme.selection, lineWidth: 2)
+            Image(systemName: "arrow.clockwise").font(.system(size: 9, weight: .semibold)).foregroundStyle(PagesTheme.selection)
         }
         .frame(width: handleSize, height: handleSize)
         .contentShape(Circle())
@@ -877,8 +877,8 @@ struct InteractiveBoardImageView: View {
     private var resizeHandle: some View {
         ZStack {
             Circle().fill(Color.white)
-            Circle().stroke(Color.accentColor, lineWidth: 2)
-            Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 9)).foregroundStyle(Color.accentColor)
+            Circle().stroke(PagesTheme.selection, lineWidth: 2)
+            Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 9)).foregroundStyle(PagesTheme.selection)
         }
         .frame(width: handleSize, height: handleSize)
         .contentShape(Circle())
@@ -1014,21 +1014,38 @@ struct ImageCropView: View {
         NavigationStack {
             VStack(spacing: 16) {
                 preview.frame(maxWidth: .infinity).frame(height: 260).padding(.horizontal, 16).padding(.top, 12)
-                sliders.padding(.horizontal, 16)
+                sliders
+                    .padding(16)
+                    .background(PagesTheme.card, in: RoundedRectangle(cornerRadius: 14))
+                    .padding(.horizontal, 16)
                 Spacer(minLength: 0)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(PagesTheme.groupedBackground)
             .navigationTitle("قص الصورة").navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("إلغاء") { onCancel() } }
-                ToolbarItem(placement: .confirmationAction) {
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                HStack(spacing: 12) {
+                    Button("إلغاء") { onCancel() }
+                        .buttonStyle(.bordered)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                    Button("إعادة الضبط") { left = 0; top = 0; right = 1; bottom = 1 }
+                        .buttonStyle(.bordered)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
                     Button("تطبيق") {
                         let isFull = left <= 0.001 && top <= 0.001 && right >= 0.999 && bottom >= 0.999
                         onConfirm(isFull ? nil : cropRect)
                     }
+                    .buttonStyle(.borderedProminent)
+                    .tint(PagesTheme.accent)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
                 }
-                ToolbarItem(placement: .bottomBar) {
-                    Button("إعادة الضبط") { left = 0; top = 0; right = 1; bottom = 1 }
-                }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 12)
+                .background(PagesTheme.groupedBackground)
             }
         }
         .environment(\.layoutDirection, .rightToLeft)
@@ -1050,10 +1067,10 @@ struct ImageCropView: View {
                     path.addRect(CGRect(origin: .zero, size: geo.size))
                     path.addRect(inner)
                 }.fill(Color.black.opacity(0.45), style: FillStyle(eoFill: true))
-                Rectangle().stroke(Color.accentColor, lineWidth: 2)
+                Rectangle().stroke(PagesTheme.selection, lineWidth: 2)
                     .frame(width: inner.width, height: inner.height).position(x: inner.midX, y: inner.midY)
             }
-        }.background(Color(uiColor: .secondarySystemBackground)).clipShape(RoundedRectangle(cornerRadius: 12))
+        }.background(PagesTheme.card).clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
     private func fittedRect(for imageSize: CGSize, in bounds: CGSize) -> CGRect {

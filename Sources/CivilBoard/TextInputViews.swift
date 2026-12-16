@@ -44,6 +44,7 @@ struct CustomUITextView: UIViewRepresentable {
     var onBlankLongPress: ((CGPoint) -> Void)? = nil
     var styleRuns: [TextStyleRun] = []
     var onStyleRunsChange: (([TextStyleRun]) -> Void)? = nil
+    var onAlignmentChange: ((NSTextAlignment) -> Void)? = nil
     @AppStorage("CivilBoard.KeyboardArabic") private var keyboardArabic = true
     
     private static func direction(for alignment: NSTextAlignment) -> UISemanticContentAttribute {
@@ -73,6 +74,8 @@ struct CustomUITextView: UIViewRepresentable {
         tv.onTextChange = { newText in if text != newText { text = newText } }
         tv.styleRuns = styleRuns
         tv.onStyleRunsChange = onStyleRunsChange
+        tv.paragraphAlignment = alignment
+        tv.onAlignmentChange = onAlignmentChange
         return tv
     }
     
@@ -85,6 +88,8 @@ struct CustomUITextView: UIViewRepresentable {
         uiView.passPencil = passPencil
         uiView.onBlankLongPress = onBlankLongPress
         uiView.onStyleRunsChange = onStyleRunsChange
+        uiView.onAlignmentChange = onAlignmentChange
+        if uiView.paragraphAlignment != alignment { uiView.paragraphAlignment = alignment; uiView.restyle() }
         if uiView.styleRuns != styleRuns { uiView.styleRuns = styleRuns }
         uiView.baseFont = font
         uiView.spacing = lineSpacing
@@ -111,3 +116,16 @@ struct CustomUITextView: UIViewRepresentable {
     }
 }
 
+
+
+extension BoardTextAlignment {
+    init(nstextAlignment: NSTextAlignment) {
+        switch nstextAlignment {
+        case .left: self = .left
+        case .center: self = .center
+        case .right: self = .right
+        case .justified: self = .justified
+        default: self = .natural
+        }
+    }
+}

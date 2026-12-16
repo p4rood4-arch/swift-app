@@ -65,16 +65,140 @@ struct PageGuides: Codable, Equatable {
     var showEdgeGuides: Bool
     var showCenterGuides: Bool
     var showSpacingGuides: Bool
-    
-    init(showEdgeGuides: Bool = false,
-         showCenterGuides: Bool = false,
-         showSpacingGuides: Bool = false) {
+
+    init(showEdgeGuides: Bool = true,
+         showCenterGuides: Bool = true,
+         showSpacingGuides: Bool = true) {
         self.showEdgeGuides = showEdgeGuides
         self.showCenterGuides = showCenterGuides
         self.showSpacingGuides = showSpacingGuides
     }
-    
+
     static let `default` = PageGuides()
+
+    private enum CodingKeys: String, CodingKey {
+        case showEdgeGuides, showCenterGuides, showSpacingGuides, guidesConfigured
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // ترحيل: الواجهة لم توجد أصلاً، فقيم false المحفوظة قديماً ليست
+        // اختياراً من عمر. غياب علامة guidesConfigured يعني ملفاً قديماً
+        // فتُفعَّل الثلاثة؛ ووجودها يعني أن القيم المحفوظة اختيار صريح
+        // يُحترم حتى لا يعيد التفعيل بعد إيقافه بنفسه.
+        if try c.decodeIfPresent(Bool.self, forKey: .guidesConfigured) == nil {
+            showEdgeGuides = true
+            showCenterGuides = true
+            showSpacingGuides = true
+        } else {
+            showEdgeGuides = try c.decodeIfPresent(Bool.self, forKey: .showEdgeGuides) ?? true
+            showCenterGuides = try c.decodeIfPresent(Bool.self, forKey: .showCenterGuides) ?? true
+            showSpacingGuides = try c.decodeIfPresent(Bool.self, forKey: .showSpacingGuides) ?? true
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(showEdgeGuides, forKey: .showEdgeGuides)
+        try c.encode(showCenterGuides, forKey: .showCenterGuides)
+        try c.encode(showSpacingGuides, forKey: .showSpacingGuides)
+        try c.encode(true, forKey: .guidesConfigured)
+    }
+}
+
+// MARK: - Page numbering (ترقيم الصفحات على مستوى المستند)
+
+enum PageNumberFormat: String, Codable, CaseIterable, Identifiable {
+    case decimal
+    case lowerRoman
+    case upperLetter
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .decimal: return "1, 2, 3"
+        case .lowerRoman: return "i, ii, iii"
+        case .upperLetter: return "A, B, C"
+        }
+    }
+
+    func label(for value: Int) -> String {
+        switch self {
+        case .decimal:
+            return "\(value)"
+        case .lowerRoman:
+            guard value >= 1 else { return "\(value)" }
+            let table: [(Int, String)] = [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"),
+                                          (100, "c"), (90, "xc"), (50, "l"), (40, "xl"),
+                                          (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")]
+            var remaining = value
+            var result = ""
+            for (amount, symbol) in table {
+                while remaining >= amount {
+                    result += symbol
+                    remaining -= amount
+                }
+            }
+            return result
+        case .upperLetter:
+            guard value >= 1 else { return "\(value)" }
+            // A..Z ثم AA..AZ ثم BA.. (قاعدة ٢٦ بلا صفر).
+            var remaining = value
+            var letters: [Character] = []
+            while remaining > 0 {
+                remaining -= 1
+                letters.append(Character(UnicodeScalar(UInt8(65 + remaining % 26))))
+                remaining /= 26
+            }
+            return String(letters.reversed())
+        }
+    }
+}
+
+struct PageNumberingSettings: Codable, Equatable {
+    var isVisible: Bool = true
+    var format: PageNumberFormat = .decimal
+    var startAt: Int = 1
+    var showsOnFirstPage: Bool = true
+
+    init(isVisible: Bool = true,
+         format: PageNumberFormat = .decimal,
+         startAt: Int = 1,
+         showsOnFirstPage: Bool = true) {
+        self.isVisible = isVisible
+        self.format = format
+        self.startAt = startAt
+        self.showsOnFirstPage = showsOnFirstPage
+    }
+
+    /// تسمية الصفحة ذات الفهرس pageIndex، أو nil إن كان الترقيم مخفياً
+    /// أو كانت الصفحة الأولى بلا إظهار.
+    func label(pageIndex: Int) -> String? {
+        guard isVisible, pageIndex >= 0 else { return nil }
+        if pageIndex == 0, !showsOnFirstPage { return nil }
+        return format.label(for: startAt + pageIndex)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case isVisible, format, startAt, showsOnFirstPage
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        isVisible = try c.decodeIfPresent(Bool.self, forKey: .isVisible) ?? true
+        format = try c.decodeIfPresent(PageNumberFormat.self, forKey: .format) ?? .decimal
+        startAt = try c.decodeIfPresent(Int.self, forKey: .startAt) ?? 1
+        showsOnFirstPage = try c.decodeIfPresent(Bool.self, forKey: .showsOnFirstPage) ?? true
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(isVisible, forKey: .isVisible)
+        try c.encode(format, forKey: .format)
+        try c.encode(startAt, forKey: .startAt)
+        try c.encode(showsOnFirstPage, forKey: .showsOnFirstPage)
+    }
 }
 
 struct Highlight: Identifiable, Codable, Equatable {
@@ -297,6 +421,75 @@ struct AudioAnchor: Identifiable, Codable, Equatable {
     var point: CGPoint { CGPoint(x: x, y: y) }
 }
 
+/// فيديو مضمّن في الصفحة: الملف نفسه في Documents/CivilBoard/Videos
+/// ويُحفظ اسمه فقط هنا (لا Data داخل JSON).
+struct BoardVideo: Identifiable, Codable, Equatable {
+    var id: UUID
+    var fileName: String
+    var x: CGFloat
+    var y: CGFloat
+    var w: CGFloat
+    var h: CGFloat
+    var createdAt: Date
+
+    init(id: UUID = UUID(), fileName: String, rect: CGRect, createdAt: Date = Date()) {
+        let s = rect.standardized
+        self.id = id
+        self.fileName = fileName
+        x = s.minX
+        y = s.minY
+        w = max(s.width, 30)
+        h = max(s.height, 30)
+        self.createdAt = createdAt
+    }
+
+    init(id: UUID = UUID(), fileName: String, x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat, createdAt: Date = Date()) {
+        self.id = id
+        self.fileName = fileName
+        self.x = x
+        self.y = y
+        self.w = max(w, 30)
+        self.h = max(h, 30)
+        self.createdAt = createdAt
+    }
+
+    var rect: CGRect { CGRect(x: x, y: y, width: w, height: h).standardized }
+
+    mutating func setRect(_ newRect: CGRect) {
+        let s = newRect.standardized
+        x = s.minX
+        y = s.minY
+        w = max(s.width, 30)
+        h = max(s.height, 30)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, fileName, x, y, w, h, createdAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        fileName = try c.decodeIfPresent(String.self, forKey: .fileName) ?? ""
+        x = try c.decodeIfPresent(CGFloat.self, forKey: .x) ?? 0
+        y = try c.decodeIfPresent(CGFloat.self, forKey: .y) ?? 0
+        w = max(try c.decodeIfPresent(CGFloat.self, forKey: .w) ?? 30, 30)
+        h = max(try c.decodeIfPresent(CGFloat.self, forKey: .h) ?? 30, 30)
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(fileName, forKey: .fileName)
+        try c.encode(x, forKey: .x)
+        try c.encode(y, forKey: .y)
+        try c.encode(w, forKey: .w)
+        try c.encode(h, forKey: .h)
+        try c.encode(createdAt, forKey: .createdAt)
+    }
+}
+
 struct BoardText: Identifiable, Codable, Equatable {
     var id: UUID
     var text: String
@@ -372,7 +565,7 @@ struct BoardText: Identifiable, Codable, Equatable {
     
     func draw(lineSpacing: CGFloat = 1.5) {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        let styled = TextFlow.attributed(text, font: font, spacing: lineSpacing, color: .black, arabic: isArabic)
+        let styled = TextFlow.attributed(text, font: font, spacing: lineSpacing, color: .black, arabic: isArabic, alignment: textAlignment)
         let full = NSRange(location: 0, length: styled.length)
         if isUnderlined { styled.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: full) }
         if isStrikethrough { styled.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: full) }
@@ -650,8 +843,9 @@ struct PageExtras: Codable, Equatable {
     var audioAnchors: [AudioAnchor] = []
     var shapes: [BoardShapeObject] = []
     var tables: [BoardTableObject] = []
+    var videos: [BoardVideo] = []
 
-    init(highlights: [Highlight] = [], images: [BoardImage] = [], texts: [BoardText] = [], pageNumber: Int = 1, audioAnchors: [AudioAnchor] = [], shapes: [BoardShapeObject] = [], tables: [BoardTableObject] = []) {
+    init(highlights: [Highlight] = [], images: [BoardImage] = [], texts: [BoardText] = [], pageNumber: Int = 1, audioAnchors: [AudioAnchor] = [], shapes: [BoardShapeObject] = [], tables: [BoardTableObject] = [], videos: [BoardVideo] = []) {
         self.highlights = highlights
         self.images = images
         self.texts = texts
@@ -659,11 +853,12 @@ struct PageExtras: Codable, Equatable {
         self.audioAnchors = audioAnchors
         self.shapes = shapes
         self.tables = tables
+        self.videos = videos
     }
 
-    var isEmpty: Bool { highlights.isEmpty && images.isEmpty && texts.isEmpty && audioAnchors.isEmpty && shapes.isEmpty && tables.isEmpty }
+    var isEmpty: Bool { highlights.isEmpty && images.isEmpty && texts.isEmpty && audioAnchors.isEmpty && shapes.isEmpty && tables.isEmpty && videos.isEmpty }
 
-    private enum CodingKeys: String, CodingKey { case highlights, images, texts, pageNumber, audioAnchors, shapes, tables }
+    private enum CodingKeys: String, CodingKey { case highlights, images, texts, pageNumber, audioAnchors, shapes, tables, videos }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -674,6 +869,7 @@ struct PageExtras: Codable, Equatable {
         audioAnchors = try c.decodeIfPresent([AudioAnchor].self, forKey: .audioAnchors) ?? []
         shapes = try c.decodeIfPresent([BoardShapeObject].self, forKey: .shapes) ?? []
         tables = try c.decodeIfPresent([BoardTableObject].self, forKey: .tables) ?? []
+        videos = try c.decodeIfPresent([BoardVideo].self, forKey: .videos) ?? []
     }
 
     func encode(to encoder: Encoder) throws {
@@ -685,6 +881,7 @@ struct PageExtras: Codable, Equatable {
         if !audioAnchors.isEmpty { try c.encode(audioAnchors, forKey: .audioAnchors) }
         if !shapes.isEmpty { try c.encode(shapes, forKey: .shapes) }
         if !tables.isEmpty { try c.encode(tables, forKey: .tables) }
+        if !videos.isEmpty { try c.encode(videos, forKey: .videos) }
     }
 }
 
@@ -827,14 +1024,16 @@ struct BoardDocument: Identifiable, Codable, Equatable {
     var pages: [BoardPageData]
     var createdAt: Date
     var modifiedAt: Date
-    
-    init(id: UUID = UUID(), name: String, pages: [BoardPageData] = [BoardPageData()], createdAt: Date = Date(), modifiedAt: Date = Date()) {
+    var pageNumbering: PageNumberingSettings = PageNumberingSettings()
+
+    init(id: UUID = UUID(), name: String, pages: [BoardPageData] = [BoardPageData()], createdAt: Date = Date(), modifiedAt: Date = Date(), pageNumbering: PageNumberingSettings = PageNumberingSettings()) {
         self.id = id
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         self.name = trimmed.isEmpty ? "ملف بدون عنوان" : trimmed
         self.pages = pages.isEmpty ? [BoardPageData()] : pages
         self.createdAt = createdAt
         self.modifiedAt = modifiedAt
+        self.pageNumbering = pageNumbering
         renumberPages()
     }
     
@@ -852,7 +1051,7 @@ struct BoardDocument: Identifiable, Codable, Equatable {
         renumberPages()
     }
     
-    private enum CodingKeys: String, CodingKey { case id, name, pages, createdAt, modifiedAt }
+    private enum CodingKeys: String, CodingKey { case id, name, pages, createdAt, modifiedAt, pageNumbering }
     
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -861,6 +1060,7 @@ struct BoardDocument: Identifiable, Codable, Equatable {
         pages = try c.decodeIfPresent([BoardPageData].self, forKey: .pages) ?? [BoardPageData()]
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         modifiedAt = try c.decodeIfPresent(Date.self, forKey: .modifiedAt) ?? createdAt
+        pageNumbering = try c.decodeIfPresent(PageNumberingSettings.self, forKey: .pageNumbering) ?? PageNumberingSettings()
         
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         name = trimmed.isEmpty ? "ملف بدون عنوان" : trimmed
@@ -875,6 +1075,7 @@ struct BoardDocument: Identifiable, Codable, Equatable {
         try c.encode(pages, forKey: .pages)
         try c.encode(createdAt, forKey: .createdAt)
         try c.encode(modifiedAt, forKey: .modifiedAt)
+        try c.encode(pageNumbering, forKey: .pageNumbering)
     }
 }
 

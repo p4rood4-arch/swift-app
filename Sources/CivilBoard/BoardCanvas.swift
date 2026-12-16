@@ -25,6 +25,8 @@ final class FastTiledLayer: CATiledLayer {
 final class BackgroundView: UIView {
     var extras = PageExtras() { didSet { if oldValue != extras { setNeedsDisplay() } } }
     var pageNumber = 1 { didSet { if oldValue != pageNumber { setNeedsDisplay() } } }
+    /// تسمية رقم الصفحة من إعدادات ترقيم المستند؛ nil = لا يُرسم رقم.
+    var pageNumberLabel: String? { didSet { if oldValue != pageNumberLabel { setNeedsDisplay() } } }
     var pageSize = BoardPageSize.a4 { didSet { if oldValue != pageSize { frame = pageSize.rect; setNeedsDisplay() } } }
     var pageBackgroundKind: BoardPageBackgroundKind = .plain { didSet { if oldValue != pageBackgroundKind { setNeedsDisplay() } } }
     var showsWritingGuides = true { didSet { if oldValue != showsWritingGuides { setNeedsDisplay() } } }
@@ -250,13 +252,14 @@ final class BackgroundView: UIView {
     }
     
     private func drawPageNumber(in context: CGContext) {
+        guard let pageNumberLabel, !pageNumberLabel.isEmpty else { return }
         let numberRect = PageMetrics.pageNumberRect(for: pageSize, margins: margins)
         guard numberRect.minY < pageSize.height else { return }
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
         let font = UIFont(name: "TimesNewRomanPSMT", size: PageMetrics.fontSize) ?? UIFont.systemFont(ofSize: PageMetrics.fontSize)
         let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor.darkGray, .paragraphStyle: paragraph]
-        NSString(string: "\(max(pageNumber, 1))").draw(in: numberRect, withAttributes: attributes)
+        NSString(string: pageNumberLabel).draw(in: numberRect, withAttributes: attributes)
     }
 }
 
@@ -1170,6 +1173,8 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
     let showsMarginGuides: Bool
     let displayScale: CGFloat
     var template: PageTemplate? = nil
+    /// تسمية رقم الصفحة من إعدادات ترقيم المستند؛ nil = مخفي.
+    var pageNumberLabel: String? = nil
     
     let tool: BoardTool
     let inkColor: UIColor
@@ -1240,6 +1245,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
     private func configure(_ host: BoardCanvasHostView, coordinator: Coordinator) {
         var backgroundExtras = extras
         backgroundExtras.images = []
+        backgroundExtras.videos = []
         
         host.applyRenderScale(displayScale)
         host.backgroundView.pageSize = pageSize
@@ -1252,6 +1258,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         host.backgroundView.template = template
         host.backgroundView.extras = backgroundExtras
         host.backgroundView.pageNumber = extras.pageNumber
+        host.backgroundView.pageNumberLabel = pageNumberLabel
         
         host.canvasView.clipRect = pageSize.rect
         host.applyMargins(margins)
