@@ -78,6 +78,8 @@ final class VideoEditorModel: ObservableObject {
     private var isScrubbing = false
     private var rebuildTask: Task<Void, Never>?
     private var exportSession: AVAssetExportSession?
+    /// يُضبط عند طلب إلغاء التصدير لتمييز الإلغاء عن الفشل.
+    private var exportCancelRequested = false
     /// مقاطع الصور المؤقتة المولّدة، مفتاحها معرّف المقطع ومدته.
     private var imageVideoCache: [String: URL] = [:]
 
@@ -695,6 +697,7 @@ final class VideoEditorModel: ObservableObject {
         pausePreview()
         errorMessage = nil
         statusMessage = "جارٍ تجهيز التصدير…"
+        exportCancelRequested = false
         exportProgress = 0
         Task { [weak self] in
             guard let self else { return }
@@ -729,7 +732,7 @@ final class VideoEditorModel: ObservableObject {
                 self.statusMessage = "اكتمل التصدير: \(output.lastPathComponent) في ملفات التطبيق."
             } catch {
                 self.exportProgress = nil
-                let cancelled = (error as? AVError)?.code == .exportCancelled
+                let cancelled = self.exportCancelRequested
                 self.exportSession = nil
                 if cancelled {
                     self.statusMessage = "أُلغي التصدير."
@@ -743,6 +746,7 @@ final class VideoEditorModel: ObservableObject {
     }
 
     func cancelExport() {
+        exportCancelRequested = true
         exportSession?.cancelExport()
     }
 
