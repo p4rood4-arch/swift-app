@@ -1589,8 +1589,7 @@ enum MCPTools {
 
     private static func estimatedTextHeight(text: String, width: CGFloat, fontSize: CGFloat) -> CGFloat {
         let usableWidth = max(width - 8, 40)
-        let font = UIFont(name: "TimesNewRomanPSMT", size: fontSize)
-            ?? UIFont.systemFont(ofSize: fontSize)
+        let font = UIFont.systemFont(ofSize: fontSize)
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = fontSize * 0.5
         let bounds = (text as NSString).boundingRect(

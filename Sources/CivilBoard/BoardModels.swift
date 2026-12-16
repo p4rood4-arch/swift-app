@@ -534,6 +534,7 @@ struct BoardText: Identifiable, Codable, Equatable {
     
     var isArabic: Bool {
         if let forceRightToLeft { return forceRightToLeft }
+        if text.unicodeScalars.contains(where: { $0.value == 0x061C }) { return true }
         if text.unicodeScalars.contains(where: { (0x0600...0x06FF).contains($0.value) || (0x0750...0x077F).contains($0.value) }) { return true }
         if text.unicodeScalars.contains(where: { CharacterSet.letters.contains($0) }) { return false }
         return languageCode.lowercased().hasPrefix("ar")
@@ -551,16 +552,33 @@ struct BoardText: Identifiable, Codable, Equatable {
     
     var baseWritingDirection: NSWritingDirection { isArabic ? .rightToLeft : .leftToRight }
     
+    /// الخط الافتراضي: خط Apple النظامي (SF، ويقع تلقائياً على SF Arabic
+    /// للحروف العربية في تخطيط النص) بدل Times. يُستخدم فقط عند غياب
+    /// fontName صريح محفوظ؛ الخط الصريح القديم يبقى كما هو تماماً.
+    /// الحجم هو fontSize نفسه بلا أي معامل تصحيح، فلا يتغيّر موضع
+    /// الصندوق ولا قياساته؛ العريض بالوزن والمائل بـ symbolic traits.
+    static func defaultSystemFont(size: CGFloat, isBold: Bool, isItalic: Bool) -> UIFont {
+        let base = UIFont.systemFont(ofSize: size, weight: isBold ? .bold : .regular)
+        guard isItalic else { return base }
+        return applyingTraits(to: base, size: size, isBold: isBold, isItalic: true)
+    }
+
+    /// يطبّق/يزيل سمتي العريض والمائل على خط قائم مع تثبيت الحجم.
+    /// إن لم يدعم الخط التركيبة المطلوبة يرجع الخط نفسه بالحجم المطلوب
+    /// (لا خط بديل آخر) حتى يبقى الشكل والحجم ثابتين قدر الإمكان.
+    static func applyingTraits(to base: UIFont, size: CGFloat, isBold: Bool, isItalic: Bool) -> UIFont {
+        var traits = base.fontDescriptor.symbolicTraits
+        if isBold { traits.insert(.traitBold) } else { traits.remove(.traitBold) }
+        if isItalic { traits.insert(.traitItalic) } else { traits.remove(.traitItalic) }
+        guard let descriptor = base.fontDescriptor.withSymbolicTraits(traits) else {
+            return base.withSize(size)
+        }
+        return UIFont(descriptor: descriptor, size: size)
+    }
+
     var font: UIFont {
         if let fontName, let named = UIFont(name: fontName, size: fontSize) { return named }
-        let name: String
-        switch (isBold, isItalic) {
-        case (true, true): name = "TimesNewRomanPS-BoldItalicMT"
-        case (true, false): name = "TimesNewRomanPS-BoldMT"
-        case (false, true): name = "TimesNewRomanPS-ItalicMT"
-        case (false, false): name = "TimesNewRomanPSMT"
-        }
-        return UIFont(name: name, size: fontSize) ?? UIFont.systemFont(ofSize: fontSize)
+        return Self.defaultSystemFont(size: fontSize, isBold: isBold, isItalic: isItalic)
     }
     
     func draw(lineSpacing: CGFloat = 1.5) {
@@ -577,16 +595,15 @@ struct BoardText: Identifiable, Codable, Equatable {
             let italic = run.isItalic ?? isItalic
             let size = (run.fontSize ?? fontSize) * lineSpacing / 1.5
             if let fontName = run.fontName, let named = UIFont(name: fontName, size: size) {
+                // خط صريح للجزء: يبقى كما هو.
                 styled.addAttribute(.font, value: named, range: range)
             } else if run.isBold != nil || run.isItalic != nil || run.fontSize != nil {
-                let name: String
-                switch (bold, italic) {
-                case (true, true): name = "TimesNewRomanPS-BoldItalicMT"
-                case (true, false): name = "TimesNewRomanPS-BoldMT"
-                case (false, true): name = "TimesNewRomanPS-ItalicMT"
-                case (false, false): name = "TimesNewRomanPSMT"
+                if let fontName, let named = UIFont(name: fontName, size: size) {
+                    // خط صريح للصندوق: نفس العائلة، وتُعدَّل السمات/الحجم فقط.
+                    styled.addAttribute(.font, value: Self.applyingTraits(to: named, size: size, isBold: bold, isItalic: italic), range: range)
+                } else {
+                    styled.addAttribute(.font, value: Self.defaultSystemFont(size: size, isBold: bold, isItalic: italic), range: range)
                 }
-                styled.addAttribute(.font, value: UIFont(name: name, size: size) ?? UIFont.systemFont(ofSize: size), range: range)
             }
             if let colorHex = run.colorHex, let color = UIColor(hex: colorHex) {
                 styled.addAttribute(.foregroundColor, value: color, range: range)
@@ -1018,6 +1035,41 @@ struct BoardPageData: Identifiable, Codable, Equatable {
     }
 }
 
+/// صفحة في سلة المحذوفات: الصفحة كاملة كما كانت، مع موضعها الأصلي
+/// وتاريخ حذفها. تُحفظ داخل المستند نفسه فتبقى بعد إغلاق التطبيق،
+/// ولا تدخل في ترقيم الصفحات ولا في التصدير حتى تُسترجع.
+struct TrashedPage: Identifiable, Codable, Equatable {
+    var id: UUID
+    var page: BoardPageData
+    var originalIndex: Int
+    var deletedAt: Date
+
+    init(id: UUID = UUID(), page: BoardPageData, originalIndex: Int, deletedAt: Date = Date()) {
+        self.id = id
+        self.page = page
+        self.originalIndex = max(originalIndex, 0)
+        self.deletedAt = deletedAt
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, page, originalIndex, deletedAt }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        page = try c.decode(BoardPageData.self, forKey: .page)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? page.id
+        originalIndex = max(try c.decodeIfPresent(Int.self, forKey: .originalIndex) ?? 0, 0)
+        deletedAt = try c.decodeIfPresent(Date.self, forKey: .deletedAt) ?? Date()
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(page, forKey: .page)
+        try c.encode(originalIndex, forKey: .originalIndex)
+        try c.encode(deletedAt, forKey: .deletedAt)
+    }
+}
+
 struct BoardDocument: Identifiable, Codable, Equatable {
     var id: UUID
     var name: String
@@ -1025,8 +1077,12 @@ struct BoardDocument: Identifiable, Codable, Equatable {
     var createdAt: Date
     var modifiedAt: Date
     var pageNumbering: PageNumberingSettings = PageNumberingSettings()
+    /// سلة الصفحات المحذوفة (الأحدث أولاً). اختيارية في الترميز:
+    /// الملفات القديمة بلا هذا الحقل تُفكّ بسلة فارغة، والسلة الفارغة
+    /// لا تُكتب أصلاً فيبقى شكل الملف كما كان.
+    var trashedPages: [TrashedPage] = []
 
-    init(id: UUID = UUID(), name: String, pages: [BoardPageData] = [BoardPageData()], createdAt: Date = Date(), modifiedAt: Date = Date(), pageNumbering: PageNumberingSettings = PageNumberingSettings()) {
+    init(id: UUID = UUID(), name: String, pages: [BoardPageData] = [BoardPageData()], createdAt: Date = Date(), modifiedAt: Date = Date(), pageNumbering: PageNumberingSettings = PageNumberingSettings(), trashedPages: [TrashedPage] = []) {
         self.id = id
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         self.name = trimmed.isEmpty ? "ملف بدون عنوان" : trimmed
@@ -1034,6 +1090,7 @@ struct BoardDocument: Identifiable, Codable, Equatable {
         self.createdAt = createdAt
         self.modifiedAt = modifiedAt
         self.pageNumbering = pageNumbering
+        self.trashedPages = trashedPages
         renumberPages()
     }
     
@@ -1051,8 +1108,8 @@ struct BoardDocument: Identifiable, Codable, Equatable {
         renumberPages()
     }
     
-    private enum CodingKeys: String, CodingKey { case id, name, pages, createdAt, modifiedAt, pageNumbering }
-    
+    private enum CodingKeys: String, CodingKey { case id, name, pages, createdAt, modifiedAt, pageNumbering, trashedPages }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
@@ -1061,6 +1118,7 @@ struct BoardDocument: Identifiable, Codable, Equatable {
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         modifiedAt = try c.decodeIfPresent(Date.self, forKey: .modifiedAt) ?? createdAt
         pageNumbering = try c.decodeIfPresent(PageNumberingSettings.self, forKey: .pageNumbering) ?? PageNumberingSettings()
+        trashedPages = try c.decodeIfPresent([TrashedPage].self, forKey: .trashedPages) ?? []
         
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         name = trimmed.isEmpty ? "ملف بدون عنوان" : trimmed
@@ -1076,6 +1134,7 @@ struct BoardDocument: Identifiable, Codable, Equatable {
         try c.encode(createdAt, forKey: .createdAt)
         try c.encode(modifiedAt, forKey: .modifiedAt)
         try c.encode(pageNumbering, forKey: .pageNumbering)
+        if !trashedPages.isEmpty { try c.encode(trashedPages, forKey: .trashedPages) }
     }
 }
 

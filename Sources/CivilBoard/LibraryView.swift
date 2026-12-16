@@ -487,10 +487,10 @@ struct LibraryItemCell: View {
                 else { Image(systemName: item.isFolder ? (isEmptyFolder ? "folder" : "folder.fill") : item.kind.systemImage).font(.system(size: 54)).foregroundStyle(item.isFolder ? Color.accentColor : (item.isPDF ? Color.red : Color.blue)) }
             }
             if isRenaming {
-                CustomUITextField(text: $renameText, font: UIFont(name: "TimesNewRomanPSMT", size: 12) ?? .systemFont(ofSize: 12), alignment: .center)
+                CustomUITextField(text: $renameText, font: .systemFont(ofSize: 12), alignment: .center)
                     .frame(width: 130, height: 40).background(Color(uiColor: .systemBackground).cornerRadius(6)).overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.accentColor, lineWidth: 1))
             } else {
-                Text(item.name).font(.custom("TimesNewRomanPSMT", size: 12)).multilineTextAlignment(.center).lineLimit(3).frame(width: 130, height: 48, alignment: .top)
+                Text(item.name).font(.system(size: 12)).multilineTextAlignment(.center).lineLimit(3).frame(width: 130, height: 48, alignment: .top)
             }
         }.frame(width: 140, height: 245)
     }

@@ -19,13 +19,6 @@ struct PageListDismissModifier: ViewModifier {
     }
 }
 
-// MARK: - Fixed Struct for Deleted Pages
-struct DeletedPageItem: Identifiable {
-    let id: UUID
-    let index: Int
-    let page: BoardPageData
-}
-
 struct PageListView: View {
     @ObservedObject var session: EditorSession
     let documentID: UUID
@@ -33,8 +26,9 @@ struct PageListView: View {
     @Binding var showDeletedPages: Bool
     let onClose: () -> Void
 
-    @State private var deletedPages: [DeletedPageItem] = []
     @State private var showTemplates = false
+    /// الصفحة المنتظرة تأكيد حذفها نهائياً من السلة.
+    @State private var pendingPermanentDelete: TrashedPage?
 
     private var document: BoardDocument? {
         session.document(documentID)
@@ -46,27 +40,20 @@ struct PageListView: View {
 
     var body: some View {
         ZStack {
-            Color(uiColor: .systemGroupedBackground).ignoresSafeArea()
+            PagesTheme.groupedBackground.ignoresSafeArea()
 
             if let document {
                 ScrollView {
                     LazyVGrid(columns: columns, spacing: 24) {
                         if showDeletedPages {
-                            if deletedPages.isEmpty {
+                            if document.trashedPages.isEmpty {
                                 Text("لا توجد صفحات محذوفة")
-                                    .font(.custom("TimesNewRomanPSMT", size: 16))
+                                    .font(.system(size: 16))
                                     .foregroundStyle(.secondary)
                                     .padding(.top, 50)
                             } else {
-                                ForEach(deletedPages) { item in
-                                    pageCell(page: item.page, index: item.index, isDeleted: true)
-                                        .contextMenu {
-                                            Button {
-                                                restorePage(item.page, at: item.index)
-                                            } label: {
-                                                Label("استرجاع", systemImage: "arrow.uturn.backward")
-                                            }
-                                        }
+                                ForEach(document.trashedPages) { item in
+                                    trashedPageCell(item)
                                 }
                             }
                         } else {
@@ -108,8 +95,10 @@ struct PageListView: View {
                                         Button(role: .destructive) {
                                             deletePage(at: index)
                                         } label: {
-                                            Label("حذف الصفحة", systemImage: "trash")
+                                            Label(document.pages.count > 1 ? "حذف الصفحة" : "لا يمكن حذف آخر صفحة",
+                                                  systemImage: "trash")
                                         }
+                                        .disabled(document.pages.count <= 1)
                                     }
                             }
                         }
@@ -126,6 +115,52 @@ struct PageListView: View {
                 selectedPageIndex = newIndex
                 onClose()
             }
+        }
+        .alert(item: $pendingPermanentDelete) { item in
+            Alert(
+                title: Text("حذف نهائي؟"),
+                message: Text("ستُحذف الصفحة التي كانت رقم \(item.originalIndex + 1) نهائياً ولا يمكن استرجاعها بعد ذلك."),
+                primaryButton: .destructive(Text("حذف نهائي")) {
+                    session.permanentlyDeleteTrashedPage(documentID: documentID, trashedPageID: item.id)
+                },
+                secondaryButton: .cancel(Text("إلغاء"))
+            )
+        }
+    }
+
+    /// بطاقة صفحة في السلة: أزرار ظاهرة تحت البطاقة (لا قائمة سياق
+    /// فقط ولا أي زر علوي) بألوان Pages.
+    private func trashedPageCell(_ item: TrashedPage) -> some View {
+        VStack(spacing: 8) {
+            pageCell(page: item.page, index: item.originalIndex, isDeleted: true)
+
+            Text("حُذفت \(item.deletedAt.formatted(date: .abbreviated, time: .shortened))")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            Button {
+                restorePage(item)
+            } label: {
+                Label("استرجاع", systemImage: "arrow.uturn.backward")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Color.white)
+                    .frame(width: 140, height: 36)
+                    .background(PagesTheme.accent, in: RoundedRectangle(cornerRadius: 10))
+            }
+            .buttonStyle(.plain)
+
+            Button(role: .destructive) {
+                pendingPermanentDelete = item
+            } label: {
+                Label("حذف نهائي", systemImage: "trash")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Color.red)
+                    .frame(width: 140, height: 36)
+                    .background(PagesTheme.card, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.red.opacity(0.5), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -145,8 +180,8 @@ struct PageListView: View {
             .overlay(Rectangle().stroke(Color.black.opacity(0.1), lineWidth: 1))
             .shadow(color: .black.opacity(0.05), radius: 2)
 
-            Text("صفحة \(index + 1)")
-                .font(.custom("TimesNewRomanPSMT", size: 14))
+            Text(isDeleted ? "كانت صفحة \(index + 1)" : "صفحة \(index + 1)")
+                .font(.system(size: 14))
                 .foregroundStyle(isDeleted ? .secondary : .primary)
         }
     }
@@ -164,18 +199,16 @@ struct PageListView: View {
     }
 
     private func deletePage(at index: Int) {
-        guard let document = session.document(documentID), document.pages.indices.contains(index) else { return }
-        let pageToDelete = document.pages[index]
-        // Store as struct to avoid Tuple errors
-        deletedPages.append(DeletedPageItem(id: pageToDelete.id, index: index, page: pageToDelete))
-        let newIndex = session.deletePage(documentID: documentID, index: index)
-        selectedPageIndex = min(newIndex, max(0, document.pages.count - 2))
+        // النقل إلى السلة المحفوظة داخل المستند؛ آخر صفحة لا تُحذف.
+        selectedPageIndex = session.deletePageToTrash(documentID: documentID, index: index)
     }
 
-    private func restorePage(_ page: BoardPageData, at index: Int) {
-        let insertIndex = min(index, session.document(documentID)?.pages.count ?? 0)
-        session.addPage(to: documentID, after: insertIndex - 1, page: page)
-        deletedPages.removeAll { $0.page.id == page.id }
+    private func restorePage(_ item: TrashedPage) {
+        // ترجع لموضعها الأصلي (أو أقرب صالح) ويصير هو المحدد،
+        // وتبقى واجهة السلة مفتوحة لاسترجاع المزيد إن أراد.
+        if let restoredIndex = session.restorePage(documentID: documentID, trashedPageID: item.id) {
+            selectedPageIndex = restoredIndex
+        }
     }
 }
 

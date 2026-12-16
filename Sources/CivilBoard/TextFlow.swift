@@ -2,6 +2,21 @@ import UIKit
 
 enum TextFlow {
 
+    // MARK: - Apple system font (خط Apple النظامي)
+
+    /// خط Apple النظامي (SF للنص اللاتيني، والخط العربي النظامي تلقائياً
+    /// للحروف العربية عبر fallback النظام) بدل Times. هذا هو الافتراضي
+    /// الجديد للنصوص التي لم يُحفظ لها خط صريح؛ الخطوط الصريحة المحفوظة
+    /// (fontName / styleRuns) تبقى كما هي ولا تُمسّ.
+    /// عقد الدمج: BoardText.font في BoardModels يجب أن يستخدم هذه الدالة
+    /// عند غياب fontName بدل أسماء TimesNewRomanPS*، مع تمرير isBold/isItalic.
+    static func appleFont(size: CGFloat, bold: Bool = false, italic: Bool = false) -> UIFont {
+        let base = UIFont.systemFont(ofSize: size, weight: bold ? .bold : .regular)
+        guard italic, let descriptor = base.fontDescriptor.withSymbolicTraits(
+            bold ? [.traitBold, .traitItalic] : [.traitItalic]) else { return base }
+        return UIFont(descriptor: descriptor, size: size)
+    }
+
     /// مقدار إنزال النص (كنسبة من حجم الخط) ليجلس على السطر كالكتابة اليدوية. زد الرقم لإنزال أكثر وقلّله لإنزال أقل.
     static let baselineDropRatio: CGFloat = 0.25
 
@@ -77,8 +92,24 @@ enum TextFlow {
     }
 
     static func attributes(_ line: String, font: UIFont, spacing: CGFloat, color: UIColor, arabic: Bool, alignment: NSTextAlignment? = nil) -> [NSAttributedString.Key: Any] {
+        // علامة اتجاه صريحة (تتركها الممحاة مكان الكلمة المحذوفة) تحسم
+        // اتجاه الفقرة قبل أول حرف: حذف أول كلمة عربية من سطر مختلط لا
+        // يقلب اتجاه/محاذاة بقية السطر فيتغير موضعها وشكلها.
+        var mark: UnicodeScalar?
+        for scalar in line.unicodeScalars {
+            if scalar.properties.isAlphabetic { break }
+            if scalar.value == 0x061C || scalar.value == 0x200F || scalar.value == 0x200E {
+                mark = scalar
+                break
+            }
+        }
         let letter = line.unicodeScalars.first { $0.properties.isAlphabetic }
-        let rightToLeft = letter.map { (0x0590...0x08FF).contains($0.value) } ?? arabic
+        let rightToLeft: Bool
+        if let mark {
+            rightToLeft = mark.value != 0x200E
+        } else {
+            rightToLeft = letter.map { (0x0590...0x08FF).contains($0.value) } ?? arabic
+        }
         let style = NSMutableParagraphStyle()
         style.baseWritingDirection = rightToLeft ? .rightToLeft : .leftToRight
         style.alignment = alignment ?? (rightToLeft ? .right : .left)
@@ -99,5 +130,61 @@ enum TextFlow {
         }
         applyEquations(to: result, source: source, font: font.withSize(font.pointSize * spacing / 1.5), color: color)
         return result
+    }
+
+    // MARK: - Word ranges & eraser placeholder (ممحاة النص)
+
+    /// مجالات الكلمات في النص (حروف/أرقام وعلامات تشكيل ملحقة وكشيدة)،
+    /// بترتيب ظهورها. المساحات والترقيم والأسطر فواصل لا تُحذف بالممحاة.
+    static func wordRanges(in source: NSString) -> [NSRange] {
+        let wordSet = CharacterSet.alphanumerics.union(.nonBaseCharacters)
+        func isWordUnit(_ position: Int) -> Bool {
+            let unit = source.character(at: position)
+            if unit == 0x0640 || unit == 0x200D { return true } // كشيدة / ZWJ داخل الكلمة
+            guard let scalar = UnicodeScalar(unit) else { return false }
+            return wordSet.contains(scalar)
+        }
+        var ranges: [NSRange] = []
+        var index = 0
+        while index < source.length {
+            guard isWordUnit(index) else { index += 1; continue }
+            var end = index
+            while end < source.length && isWordUnit(end) { end += 1 }
+            ranges.append(NSRange(location: index, length: end - index))
+            index = end
+        }
+        return ranges
+    }
+
+    /// بديل غير مرئي بنفس عرض الكلمة المحذوفة بالممحاة: مساحات غير
+    /// قابلة للكسر (مربوطة بـ word joiner) مجموع عرضها = عرض الكلمة
+    /// المقاس فعلياً، مسبوقة بعلامة اتجاه لغتها. بهذا تختفي الكلمة
+    /// وحدها ويبقى حجم الخط وشكله وموضع كل ما حولها ثابتاً تماماً:
+    /// لا إعادة تدفق ولا انكماش ولا قلب اتجاه. الحروف نفسها تُحذف من
+    /// النص (لا تبقى مخفية)، والمساحات تُقاس بخط الرسم الفعلي المُصغَّر
+    /// بمعامل التباعد كما في attributes.
+    static func eraserPlaceholder(width: CGFloat, font: UIFont, arabic: Bool) -> String {
+        let mark = arabic ? "\u{061C}" : "\u{200E}"
+        guard width > 0.5 else { return mark }
+        // (حرف مساحة، عرضه المقاس بالخط نفسه) من الأوسع إلى الأضيق.
+        let candidates: [(String, CGFloat)] = ["\u{2003}", "\u{2007}", "\u{2002}", "\u{00A0}", "\u{202F}", "\u{2009}", "\u{200A}"]
+            .map { space in
+                (space, (space as NSString).size(withAttributes: [.font: font]).width)
+            }
+            .filter { $0.1 > 0.1 }
+            .sorted { $0.1 > $1.1 }
+        guard let narrowest = candidates.last else { return mark }
+        var remaining = width
+        var pieces: [String] = []
+        while remaining > narrowest.1 * 0.5, pieces.count < 96 {
+            // أوسع مساحة لا تتجاوز الباقي بأكثر من نصف عرضها، وإلا الأضيق.
+            let pick = candidates.first { $0.1 <= remaining + $0.1 * 0.5 } ?? narrowest
+            pieces.append(pick.0)
+            remaining -= pick.1
+        }
+        if pieces.isEmpty { pieces = [narrowest.0] }
+        // word joiner بين المساحات: الكتلة لا تنكسر عبر الأسطر كالكلمة
+        // الأصلية، فلا تسحب كلمة من السطر التالي إلى هذا السطر.
+        return mark + pieces.joined(separator: "\u{2060}")
     }
 }

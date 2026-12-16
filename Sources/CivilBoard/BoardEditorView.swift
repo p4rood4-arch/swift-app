@@ -58,6 +58,9 @@ struct BoardEditorView: View {
     @State private var showGalleryImporter = false
     @State private var showFileImporter = false
     @State private var showDrawingInsert = false
+    @State private var showVideoEditor = false
+    @State private var videoEditorInitialURL: URL?
+    @State private var videoEditorInitialTitle = "فيديو"
     @StateObject private var lessonRecorder = LessonVideoRecorder.shared
     /// حالة نافذة Muse المشتركة مع أدوات MCP: Muse يحرك نافذته بنفسه عبر الربط وعمر يتفرج.
     @ObservedObject private var museWindow = ClaudeWindowState.shared
@@ -227,7 +230,9 @@ struct BoardEditorView: View {
             let savedWidth = defaults.double(forKey: "CivilBoard.HighlighterWidth")
             if savedWidth > 0 { highlighterWidth = CGFloat(savedWidth) }
             fingerDrawing = defaults.bool(forKey: "CivilBoard.FingerDrawing")
-            shapeRecognitionEnabled = defaults.bool(forKey: "CivilBoard.ShapeRecognition")
+            // التعرف على الأشكال مفعّل افتراضياً كما طلب عمر (رسم + توقف = شكل مثالي)؛
+            // إيقافه الصريح من الإعدادات يبقى محفوظاً.
+            shapeRecognitionEnabled = defaults.object(forKey: "CivilBoard.ShapeRecognition") as? Bool ?? true
             if let lang = defaults.string(forKey: "CivilBoard.RecognitionLanguage") {
                 recognitionLanguage = lang
             }
@@ -237,6 +242,20 @@ struct BoardEditorView: View {
         }
         .onChange(of: activeDocumentForPane) { _, _ in loadLastToolForActiveDocument() }
         .onChange(of: tool) { _, newTool in if let documentID = activeDocumentForPane { session.setLastTool(newTool, for: documentID) } }
+        // عقد تحرير فيديو مضمّن/تسجيل: BoardVideoPlaybackCenter.requestEdit
+        .onReceive(NotificationCenter.default.publisher(for: .civilBoardEditVideo)) { note in
+            let info = note.userInfo ?? [:]
+            commitPageText()
+            if let fileName = info["fileName"] as? String {
+                videoEditorInitialURL = BoardVideoStore.fileURL(for: fileName)
+            } else if let urlPath = info["urlPath"] as? String {
+                videoEditorInitialURL = URL(fileURLWithPath: urlPath)
+            } else {
+                videoEditorInitialURL = nil
+            }
+            videoEditorInitialTitle = info["title"] as? String ?? "فيديو"
+            presentSheet { showVideoEditor = true }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .civilBoardInsertTable)) { _ in
             commitPageText()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { showTableGallery = true }
@@ -304,6 +323,12 @@ struct BoardEditorView: View {
                 onGallery: { presentSheet { commitPageText(); showGalleryImporter = true } },
                 onFile: { presentSheet { commitPageText(); showFileImporter = true } },
                 onDrawing: { presentSheet { commitPageText(); showDrawingInsert = true } },
+                onVideoEditor: { presentSheet {
+                    commitPageText()
+                    videoEditorInitialURL = nil
+                    videoEditorInitialTitle = "فيديو"
+                    showVideoEditor = true
+                } },
                 onClose: { showInsertMenu = false }
             )
         }
@@ -327,6 +352,16 @@ struct BoardEditorView: View {
                 showDrawingInsert = false
                 insertImage(image)
             }, onCancel: { showDrawingInsert = false })
+        }
+        .sheet(isPresented: $showVideoEditor) {
+            VideoEditorView(
+                initialFileURL: videoEditorInitialURL,
+                initialTitle: videoEditorInitialTitle,
+                onInsertExported: { fileName, aspectRatio in
+                    showVideoEditor = false
+                    insertVideo(fileName: fileName, aspectRatio: aspectRatio)
+                },
+                onClose: { showVideoEditor = false })
         }
         .sheet(isPresented: $showSearch) {
             LibrarySearchView(session: session) { documentID, pageIndex in
@@ -360,11 +395,11 @@ struct BoardEditorView: View {
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .overlay { museWindowOverlay }
-        // المشغّل المصغّر فوق الشريط السفلي وتحت الكيبورد (zIndex الكيبورد 300)،
-        // ويعرض نفسه فقط عند الحاجة.
-        .overlay(alignment: .bottom) {
+        // النافذة العائمة مثل يوتيوب فوق الصفحات والشريط السفلي وتحت
+        // الكيبورد (zIndex الكيبورد 300)؛ تضع نفسها بنفسها وتُسحب
+        // وتُحجَّم، وتستمر عند التمرير ولا تتوقف إلا بيد عمر.
+        .overlay {
             BoardVideoMiniPlayerView()
-                .padding(.bottom, 64)
                 .zIndex(200)
         }
         // الكيبورد ثابت أسفل الشاشة بحجم ثابت فوق النوافذ العائمة:
@@ -843,7 +878,7 @@ extension BoardEditorView {
             || showAudioClips || showShapeGallery || showTableGallery
             || showSearch || showPhotos || showCamera
             || showInsertMenu || showGalleryImporter || showFileImporter
-            || showDrawingInsert
+            || showDrawingInsert || showVideoEditor
     }
 
     private func closeSheets() {
@@ -855,6 +890,7 @@ extension BoardEditorView {
         showPhotos = false; showCamera = false
         showInsertMenu = false; showGalleryImporter = false
         showFileImporter = false; showDrawingInsert = false
+        showVideoEditor = false
     }
 
     /// يغلق أي نافذة مفتوحة أولاً حتى تظهر الجديدة فعلاً.
@@ -917,6 +953,12 @@ extension BoardEditorView {
         case "camera": presentSheet { openCamera() }
         case "split_options": presentSheet { showSplitOptions = true }
         case "second_document": presentSheet { showSecondDocPicker = true }
+        case "video_editor": presentSheet {
+            commitPageText()
+            videoEditorInitialURL = nil
+            videoEditorInitialTitle = "فيديو"
+            showVideoEditor = true
+        }
         default: break
         }
     }

@@ -432,7 +432,15 @@ struct RecordingLibraryView: View {
                 Section("التسجيلات") { if recorder.recordings.isEmpty { Text("لا توجد تسجيلات بعد.").foregroundStyle(.secondary) } else { ForEach(recorder.recordings) { recording in recordingRow(recording) } } }
             }
             .navigationTitle("التسجيل").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("إغلاق") { dismiss() } }; ToolbarItem(placement: .primaryAction) { Button { recorder.reload() } label: { Image(systemName: "arrow.clockwise") } } }
+            .safeAreaInset(edge: .bottom) {
+                HStack(spacing: 12) {
+                    Button { recorder.reload() } label: { Label("تحديث", systemImage: "arrow.clockwise") }
+                    Spacer()
+                    Button("تم") { dismiss() }.font(.headline)
+                }
+                .padding(.horizontal, 20).padding(.vertical, 12)
+                .background(.ultraThinMaterial)
+            }
         }
         .environment(\.layoutDirection, .rightToLeft)
         .sheet(isPresented: Binding(get: { playerURL != nil }, set: { if !$0 { playerURL = nil } })) { if let playerURL { RecordingPlayerView(url: playerURL, recorder: recorder) } }
@@ -443,7 +451,11 @@ struct RecordingLibraryView: View {
     private func recordingRow(_ recording: ScreenRecording) -> some View {
         HStack(spacing: 12) { Image(systemName: "film").font(.system(size: 20)).foregroundStyle(.secondary); VStack(alignment: .leading, spacing: 3) { Text(recording.displayName).font(.subheadline).lineLimit(1); Text("\(recording.dateDescription) · \(recording.sizeDescription)").font(.caption).foregroundStyle(.secondary) }; Spacer() }
             .contentShape(Rectangle()).onTapGesture { playerURL = recording.url }
-            .swipeActions(edge: .leading, allowsFullSwipe: false) { Button { shareURL = recording.url; showShareSheet = true } label: { Label("مشاركة", systemImage: "square.and.arrow.up") }.tint(.blue) }
+            .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                Button { shareURL = recording.url; showShareSheet = true } label: { Label("مشاركة", systemImage: "square.and.arrow.up") }.tint(.blue)
+                Button { BoardVideoPlaybackCenter.shared.playFloating(url: recording.url, title: recording.displayName); dismiss() } label: { Label("نافذة عائمة", systemImage: "rectangle.on.rectangle") }.tint(.orange)
+                Button { BoardVideoPlaybackCenter.shared.requestEdit(url: recording.url, title: recording.displayName); dismiss() } label: { Label("تحرير", systemImage: "scissors") }.tint(.purple)
+            }
             .swipeActions(edge: .trailing, allowsFullSwipe: false) { Button(role: .destructive) { recorder.deleteRecording(recording) } label: { Label("حذف", systemImage: "trash") } }
     }
 }

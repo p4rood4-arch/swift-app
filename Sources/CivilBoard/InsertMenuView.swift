@@ -14,6 +14,7 @@ struct InsertMenuView: View {
     var onCamera: () -> Void = {}
     var onRecordAudio: () -> Void = {}
     var onWebVideo: () -> Void = {}
+    var onVideoEditor: () -> Void = {}
     var onGallery: () -> Void = {}
     var onFile: () -> Void = {}
     var onDrawing: () -> Void = {}
@@ -48,6 +49,10 @@ struct InsertMenuView: View {
                     row(title: "إضافة فيديو ويب",
                         systemImage: "play.rectangle",
                         action: onWebVideo)
+                    divider
+                    row(title: "تحرير فيديو",
+                        systemImage: "scissors",
+                        action: onVideoEditor)
                 }
 
                 card {

@@ -2,6 +2,13 @@ import SwiftUI
 import UIKit
 import AVFoundation
 
+extension Notification.Name {
+    /// عقد فتح محرر الفيديو من فيديو مضمّن أو تسجيل: userInfo فيه
+    /// "fileName" (اسم داخل مخزن الفيديو) أو "urlPath" (مسار ملف كامل،
+    /// للتسجيلات) و"title" اختياري. يستقبله BoardEditorView ويفتح المحرر.
+    static let civilBoardEditVideo = Notification.Name("CivilBoard.EditVideo")
+}
+
 // MARK: - مخزن ملفات الفيديو
 // ملاحظة: الفيديو المضمّن يستمر بالتشغيل عند التمرير، ولا يتوقف إلا بإيقاف المستخدم نفسه.
 
@@ -86,22 +93,40 @@ final class BoardVideoPlaybackCenter: ObservableObject {
     @Published private(set) var activeVideoID: UUID?
     @Published private(set) var isPlaying = false
     @Published private(set) var activeFileName: String?
+    /// عنوان الفيديو النشط للنافذة العائمة (مضمّن/تسجيل/مصدَّر).
+    @Published private(set) var activeTitle: String?
+    /// رابط ملف الفيديو النشط أياً كان مصدره.
+    @Published private(set) var activeURL: URL?
+    /// المستخدم فتح النافذة العائمة بنفسه: تظهر حتى لو الفيديو المضمّن
+    /// ظاهر على الشاشة (مثل يوتيوب)، ولا تُغلق إلا بيده.
+    @Published private(set) var floatingForced = false
+    /// مركز النافذة العائمة بإحداثيات الشاشة الفيزيائية؛ nil = الموضع
+    /// الافتراضي أسفل الشاشة فوق الشريط السفلي.
+    @Published var floatingCenter: CGPoint?
+    /// عرض النافذة العائمة؛ يُغيَّر بالسحب من زاويتها أو بزر التكبير/التصغير.
+    @Published var floatingWidth: CGFloat = 320
     /// الفيديوهات الظاهرة حالياً على الشاشة (بعدّاد، فقد يظهر نفس الفيديو
     /// في قسمين معاً).
     @Published private(set) var visibleVideoIDs: Set<UUID> = []
 
     private var players: [UUID: AVPlayer] = [:]
     private var playerFileNames: [UUID: String] = [:]
+    private var playerURLs: [UUID: URL] = [:]
+    /// معرّف ثابت لكل مسار ملف خارجي (تسجيل/مصدَّر) حتى يعاد استعمال
+    /// نفس المشغّل بدل إنشاء واحد جديد كل مرة.
+    private var urlVideoIDs: [String: UUID] = [:]
     private var endObservers: [UUID: NSObjectProtocol] = [:]
     private var statusObservations: [UUID: NSKeyValueObservation] = [:]
     private var visibilityCounts: [UUID: Int] = [:]
 
     private init() {}
 
-    /// يظهر المصغّر العائم فقط عندما الفيديو النشط خارج الشاشة.
+    /// النافذة العائمة تظهر إذا فتحها المستخدم بنفسه، أو إذا خرج الفيديو
+    /// النشط من الشاشة بالتمرير (السلوك الأصلي). التشغيل لا يتوقف في
+    /// الحالتين إلا بيد المستخدم.
     var shouldShowMiniPlayer: Bool {
         guard let activeVideoID else { return false }
-        return !visibleVideoIDs.contains(activeVideoID)
+        return floatingForced || !visibleVideoIDs.contains(activeVideoID)
     }
 
     /// مشغّل الفيديو النشط (للمصغّر العائم، نفس المشغّل تماماً).
@@ -128,11 +153,13 @@ final class BoardVideoPlaybackCenter: ObservableObject {
             }
         }
 
-        let item = AVPlayerItem(url: BoardVideoStore.fileURL(for: video.fileName))
+        let url = BoardVideoStore.fileURL(for: video.fileName)
+        let item = AVPlayerItem(url: url)
         let player = AVPlayer(playerItem: item)
         player.actionAtItemEnd = .pause
         players[video.id] = player
         playerFileNames[video.id] = video.fileName
+        playerURLs[video.id] = url
         observeEnd(of: item, videoID: video.id)
         observeStatus(of: player, videoID: video.id)
         return player
@@ -173,8 +200,85 @@ final class BoardVideoPlaybackCenter: ObservableObject {
         if activeVideoID == videoID {
             activeVideoID = nil
             activeFileName = nil
+            activeTitle = nil
+            activeURL = nil
+            floatingForced = false
             isPlaying = false
         }
+    }
+
+    // MARK: النافذة العائمة (مثل يوتيوب)
+
+    /// فتح النافذة العائمة للفيديو المضمّن وتشغيله فيها بنفس المشغّل،
+    /// فلا ينقطع ولا يبدأ من الصفر. تبقى ظاهرة أثناء التمرير والدراسة.
+    func playFloating(video: BoardVideo) {
+        floatingForced = true
+        if activeVideoID == video.id {
+            _ = player(for: video)
+            activeFileName = video.fileName
+            activeTitle = "فيديو داخل الصفحة"
+            activeURL = BoardVideoStore.fileURL(for: video.fileName)
+            resume()
+        } else {
+            play(video: video)
+        }
+    }
+
+    /// تشغيل أي ملف فيديو (تسجيل شاشة، ناتج محرر...) في النافذة العائمة.
+    /// هذا هو العقد الذي تستعمله التسجيلات والمحرر بدل نظام منافس.
+    func playFloating(url: URL, title: String) {
+        let id = urlVideoIDs[url.path] ?? UUID()
+        urlVideoIDs[url.path] = id
+        floatingForced = true
+        if activeVideoID == id, players[id] != nil {
+            activeTitle = title
+            activeURL = url
+            resume()
+            return
+        }
+        if let activeVideoID, activeVideoID != id {
+            players[activeVideoID]?.pause()
+        }
+        if players[id] == nil {
+            let item = AVPlayerItem(url: url)
+            let player = AVPlayer(playerItem: item)
+            player.actionAtItemEnd = .pause
+            players[id] = player
+            playerURLs[id] = url
+            observeEnd(of: item, videoID: id)
+            observeStatus(of: player, videoID: id)
+        }
+        guard let player = players[id] else { return }
+        activeVideoID = id
+        activeFileName = nil
+        activeTitle = title
+        activeURL = url
+        activateAudioSession()
+        seekToStartIfEnded(player)
+        player.play()
+        isPlaying = true
+    }
+
+    /// إظهار النافذة العائمة للنشط الحالي دون تغيير التشغيل.
+    func openFloatingForActive() {
+        guard activeVideoID != nil else { return }
+        floatingForced = true
+    }
+
+    /// طلب تحرير الفيديو المضمّن في محرر الفيديو (عبر إشعار يستقبله
+    /// BoardEditorView). لا يوقف التشغيل؛ المحرر يوقف الصوت عند تشغيل
+    /// معاينته بيد المستخدم فقط.
+    func requestEdit(video: BoardVideo) {
+        NotificationCenter.default.post(
+            name: .civilBoardEditVideo, object: nil,
+            userInfo: ["fileName": video.fileName, "title": "فيديو داخل الصفحة"])
+    }
+
+    /// طلب تحرير ملف فيديو (تسجيل/مصدَّر) في المحرر.
+    func requestEdit(url: URL, title: String) {
+        NotificationCenter.default.post(
+            name: .civilBoardEditVideo, object: nil,
+            userInfo: ["urlPath": url.path, "title": title])
     }
 
     /// زر إغلاق المصغّر العائم.
@@ -205,6 +309,8 @@ final class BoardVideoPlaybackCenter: ObservableObject {
         }
         activeVideoID = video.id
         activeFileName = video.fileName
+        activeTitle = "فيديو داخل الصفحة"
+        activeURL = BoardVideoStore.fileURL(for: video.fileName)
         activateAudioSession()
         seekToStartIfEnded(player)
         player.play()
@@ -221,6 +327,7 @@ final class BoardVideoPlaybackCenter: ObservableObject {
             player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
         }
         playerFileNames.removeValue(forKey: videoID)
+        playerURLs.removeValue(forKey: videoID)
     }
 
     private func observeEnd(of item: AVPlayerItem, videoID: UUID) {
@@ -444,9 +551,55 @@ struct InteractiveBoardVideoView: View {
     private var selectionControls: some View {
         ZStack {
             deleteHandle.position(x: handleSize / 2, y: handleSize / 2)
+            // مقابض على الفيديو المحدد نفسه (كالحذف والتحجيم)، لا شريط علوي:
+            // تحرير في محرر الفيديو، وفتح النافذة العائمة مثل يوتيوب.
+            if fileExists && video.w >= 120 {
+                editHandle.position(x: handleSize * 1.5 + 6, y: handleSize / 2)
+                floatingHandle.position(x: handleSize * 2.5 + 12, y: handleSize / 2)
+            }
             resizeHandle.position(x: max(video.w - handleSize / 2, handleSize / 2),
                                   y: max(video.h - handleSize / 2, handleSize / 2))
         }
+    }
+
+    private var editHandle: some View {
+        ZStack {
+            Circle().fill(Color.white)
+            Circle().stroke(PagesTheme.selection, lineWidth: 2)
+            Image(systemName: "scissors")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(PagesTheme.selection)
+        }
+        .frame(width: handleSize, height: handleSize)
+        .contentShape(Circle())
+        .shadow(color: Color.black.opacity(0.18), radius: 3, y: 1)
+        .highPriorityGesture(TapGesture().onEnded {
+            tracker.suppressTapUntil = Date().addingTimeInterval(0.5)
+            center.requestEdit(video: video)
+        })
+        .accessibilityLabel("تحرير الفيديو")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction(.default) { center.requestEdit(video: video) }
+    }
+
+    private var floatingHandle: some View {
+        ZStack {
+            Circle().fill(Color.white)
+            Circle().stroke(PagesTheme.selection, lineWidth: 2)
+            Image(systemName: "rectangle.on.rectangle")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(PagesTheme.selection)
+        }
+        .frame(width: handleSize, height: handleSize)
+        .contentShape(Circle())
+        .shadow(color: Color.black.opacity(0.18), radius: 3, y: 1)
+        .highPriorityGesture(TapGesture().onEnded {
+            tracker.suppressTapUntil = Date().addingTimeInterval(0.5)
+            center.playFloating(video: video)
+        })
+        .accessibilityLabel("تشغيل في نافذة عائمة")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction(.default) { center.playFloating(video: video) }
     }
 
     private var deleteHandle: some View {
@@ -596,55 +749,148 @@ struct InteractiveBoardVideoView: View {
     }
 }
 
-// MARK: - المصغّر العائم
+// MARK: - النافذة العائمة (مثل يوتيوب)
 
-/// بطاقة عائمة تظهر عندما الفيديو النشط خارج الشاشة، بنفس المشغّل تماماً
-/// فلا ينقطع التشغيل ولا يبدأ من الصفر. يضعها المستدعي فوق الشريط السفلي.
+/// نافذة تشغيل عائمة بنفس مشغّل المركز تماماً فلا ينقطع التشغيل ولا
+/// يبدأ من الصفر: تُسحب لأي مكان، تُصغَّر وتُكبَّر (زر أو سحب الزاوية)،
+/// وتستمر عند تمرير الصفحات والدراسة، ولا تتوقف ولا تُغلق إلا بيد
+/// المستخدم. تظهر إذا فتحها بنفسه أو خرج الفيديو النشط من الشاشة.
+/// يضعها المستدعي في overlay يغطي الشاشة؛ هي لا تحجب اللمس إلا على
+/// بطاقتها نفسها.
 struct BoardVideoMiniPlayerView: View {
 
     @ObservedObject private var center = BoardVideoPlaybackCenter.shared
+    @GestureState private var dragTranslation: CGSize = .zero
+    @State private var resizeStartWidth: CGFloat?
+    @State private var scrubSeconds: Double?
 
     var body: some View {
-        Group {
+        GeometryReader { geometry in
             if center.shouldShowMiniPlayer, let player = center.activePlayer {
-                card(player: player)
+                card(player: player, in: geometry.size)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        // إحداثيات فيزيائية دائماً (x=0 الحافة اليسرى) حتى مع RTL؛
+        // محتوى البطاقة يعيد RTL داخلياً.
+        .environment(\.layoutDirection, .leftToRight)
         .animation(.easeInOut(duration: 0.25), value: center.shouldShowMiniPlayer)
     }
 
-    private func card(player: AVPlayer) -> some View {
-        HStack(spacing: 12) {
+    private func cardWidth(in size: CGSize) -> CGFloat {
+        min(max(center.floatingWidth, 220), max(size.width - 16, 220))
+    }
+
+    private func cardHeight(width: CGFloat) -> CGFloat {
+        // فيديو 16:9 + شريط تحكم سفلي داخل البطاقة.
+        width * 9 / 16 + 58
+    }
+
+    private func clampedCenter(in size: CGSize, width: CGFloat) -> CGPoint {
+        let height = cardHeight(width: width)
+        let fallback = CGPoint(x: size.width - width / 2 - 12,
+                               y: size.height - height / 2 - 76)
+        let base = center.floatingCenter ?? fallback
+        let moved = CGPoint(x: base.x + dragTranslation.width,
+                            y: base.y + dragTranslation.height)
+        return CGPoint(
+            x: min(max(moved.x, width / 2 + 8), max(size.width - width / 2 - 8, width / 2 + 8)),
+            y: min(max(moved.y, height / 2 + 8), max(size.height - height / 2 - 8, height / 2 + 8)))
+    }
+
+    private func card(player: AVPlayer, in size: CGSize) -> some View {
+        let width = cardWidth(in: size)
+        let height = cardHeight(width: width)
+        let position = clampedCenter(in: size, width: width)
+        return VStack(spacing: 0) {
             BoardVideoPlayerLayerView(player: player, videoGravity: .resizeAspect)
-                .frame(width: 128, height: 72)
+                .frame(width: width, height: width * 9 / 16)
                 .background(Color.black)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .contentShape(Rectangle())
                 .onTapGesture { togglePlayback() }
+                .accessibilityLabel(center.activeTitle ?? "مشغّل الفيديو")
+                .accessibilityHint(center.isPlaying ? "انقر للإيقاف المؤقت" : "انقر للتشغيل")
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text("مشغّل الفيديو")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                Text(center.isPlaying ? "يعمل الآن" : "متوقف مؤقتاً")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+            controlRow(player: player)
+                .frame(width: width, height: 58)
+        }
+        .frame(width: width, height: height)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.black.opacity(0.10), lineWidth: 1)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            resizeHandle(in: size)
+        }
+        .shadow(color: Color.black.opacity(0.22), radius: 14, y: 5)
+        // سحب البطاقة كلها؛ الأزرار تعمل لأن السحب يحتاج ٨ نقاط حركة.
+        .gesture(
+            DragGesture(minimumDistance: 8)
+                .updating($dragTranslation) { value, state, _ in
+                    state = value.translation
+                }
+                .onEnded { value in
+                    let base = center.floatingCenter
+                        ?? CGPoint(x: size.width - width / 2 - 12,
+                                   y: size.height - height / 2 - 76)
+                    center.floatingCenter = CGPoint(
+                        x: min(max(base.x + value.translation.width, width / 2 + 8),
+                               max(size.width - width / 2 - 8, width / 2 + 8)),
+                        y: min(max(base.y + value.translation.height, height / 2 + 8),
+                               max(size.height - height / 2 - 8, height / 2 + 8)))
+                }
+        )
+        .position(position)
+        .environment(\.layoutDirection, .rightToLeft)
+    }
 
-            Spacer(minLength: 0)
-
+    /// كل أزرار النافذة في شريطها السفلي فقط: تشغيل/إيقاف، شريط تقدّم،
+    /// تصغير/تكبير، تحرير، إغلاق (بيده فقط).
+    private func controlRow(player: AVPlayer) -> some View {
+        HStack(spacing: 8) {
             Button {
                 togglePlayback()
             } label: {
                 Image(systemName: center.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(Color.white)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 40, height: 40)
                     .background(PagesTheme.accent, in: Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(center.isPlaying ? "إيقاف مؤقت" : "تشغيل")
+
+            progressSlider(player: player)
+
+            Button {
+                toggleSize()
+            } label: {
+                Image(systemName: center.floatingWidth > 300
+                      ? "arrow.down.right.and.arrow.up.left"
+                      : "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 40, height: 40)
+                    .background(Color(uiColor: .tertiarySystemFill), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(center.floatingWidth > 300 ? "تصغير النافذة" : "تكبير النافذة")
+
+            if let url = center.activeURL {
+                Button {
+                    center.requestEdit(url: url, title: center.activeTitle ?? "فيديو")
+                } label: {
+                    Image(systemName: "scissors")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 40, height: 40)
+                        .background(Color(uiColor: .tertiarySystemFill), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("تحرير الفيديو")
+            }
 
             Button {
                 center.stopActive()
@@ -652,20 +898,74 @@ struct BoardVideoMiniPlayerView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(.primary)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 40, height: 40)
                     .background(Color(uiColor: .tertiarySystemFill), in: Circle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("إيقاف الفيديو وإغلاق المصغّر")
+            .accessibilityLabel("إيقاف الفيديو وإغلاق النافذة العائمة")
         }
-        .padding(10)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.black.opacity(0.08), lineWidth: 1)
+        .padding(.horizontal, 10)
+    }
+
+    private func progressSlider(player: AVPlayer) -> some View {
+        TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+            let duration = player.currentItem?.duration.seconds ?? 0
+            let current = scrubSeconds ?? player.currentTime().seconds
+            if duration.isFinite && duration > 0 {
+                Slider(
+                    value: Binding(
+                        get: { min(max(current, 0), duration) },
+                        set: { scrubSeconds = $0 }),
+                    in: 0...duration,
+                    onEditingChanged: { editing in
+                        if !editing, let target = scrubSeconds {
+                            player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                                        toleranceBefore: .zero, toleranceAfter: .zero)
+                            scrubSeconds = nil
+                        }
+                    })
+                .tint(PagesTheme.accent)
+                .accessibilityLabel("موضع التشغيل")
+            } else {
+                Text(center.isPlaying ? "يعمل الآن" : "متوقف مؤقتاً")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
-        .shadow(color: Color.black.opacity(0.18), radius: 12, y: 4)
-        .frame(maxWidth: 520)
+    }
+
+    /// مقبض زاوية سفلية لتحجيم النافذة بالسحب.
+    private func resizeHandle(in size: CGSize) -> some View {
+        Image(systemName: "arrow.up.left.and.arrow.down.right")
+            .font(.system(size: 9, weight: .bold))
+            .foregroundStyle(Color.white)
+            .frame(width: 22, height: 22)
+            .background(Color.black.opacity(0.35), in: Circle())
+            .padding(4)
+            .contentShape(Circle())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { value in
+                        if resizeStartWidth == nil {
+                            resizeStartWidth = center.floatingWidth
+                        }
+                        let start = resizeStartWidth ?? center.floatingWidth
+                        // المقبض أسفل يسار البطاقة فيزيائياً (trailing في RTL):
+                        // السحب لليسار يكبّر، ولليمين يصغّر.
+                        center.floatingWidth = min(
+                            max(start - value.translation.width, 220),
+                            max(size.width - 16, 220))
+                    }
+                    .onEnded { _ in resizeStartWidth = nil }
+            )
+            .accessibilityLabel("تحجيم النافذة العائمة بالسحب")
+    }
+
+    private func toggleSize() {
+        withAnimation(.easeInOut(duration: 0.22)) {
+            center.floatingWidth = center.floatingWidth > 300 ? 240 : 520
+        }
     }
 
     private func togglePlayback() {

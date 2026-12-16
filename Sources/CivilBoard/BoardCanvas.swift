@@ -257,7 +257,8 @@ final class BackgroundView: UIView {
         guard numberRect.minY < pageSize.height else { return }
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
-        let font = UIFont(name: "TimesNewRomanPSMT", size: PageMetrics.fontSize) ?? UIFont.systemFont(ofSize: PageMetrics.fontSize)
+        // خط Apple النظامي مثل بقية النص (لا Times).
+        let font = TextFlow.appleFont(size: PageMetrics.fontSize)
         let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor.darkGray, .paragraphStyle: paragraph]
         NSString(string: pageNumberLabel).draw(in: numberRect, withAttributes: attributes)
     }
@@ -1311,6 +1312,14 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         private var eraserLast: CGPoint?
         private var isErasing = false
         private var isHighlighting = false
+        /// نسخة العمل أثناء المسحة: كل خطوة تمسح منها وتُصدَّر، فلا
+        /// تعيد خطوة لاحقة كلمة مُسحت قبلها إن تأخر تحديث parent.extras.
+        private var eraserWorkingExtras: PageExtras?
+        /// إصبع المسحة نفسه؛ لمسة إصبع ثانٍ أثناءها = تمرير/تكبير لا مسح.
+        private weak var eraserTouch: UITouch?
+        private var eraserPendingBefore: [PKStroke] = []
+        /// كلمات النص ومواضعها المقاسة (ذاكرة مؤقتة تُبطل بتغيّر النص).
+        private var wordRectCache: [UUID: (key: String, words: [(range: NSRange, rect: CGRect, arabic: Bool)])] = [:]
         
         private var shapeIndex: Int?
         private var shapeOriginalStroke: PKStroke?
@@ -1319,8 +1328,29 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         
         private var pendingHandwritingStrokes: [PKStroke] = []
         private var handwritingWork: DispatchWorkItem?
-        private let handwritingIdleDelay: TimeInterval = 0.7
-        private var isRecognising = false
+        /// تحويل فوري كلمةً كلمة: توقف قصير بعد آخر ضربة يكفي لاعتبار
+        /// الكلمة اكتملت (نقاطها تُكتب عادة فوراً)، والبدء بكلمة بعيدة
+        /// أو سطر جديد يحوّل السابقة فوراً دون انتظار أصلاً.
+        private let handwritingIdleDelay: TimeInterval = 0.35
+        /// سلسلة تحويل تسلسلية: الكلمات تُدرج بترتيب كتابتها دائماً ولو
+        /// تفاوت زمن تعرّف كل كلمة، ولا تحويل مكرر للضربة نفسها.
+        private var conversionChain: Task<Void, Never>?
+        private var queuedStrokeKeys: Set<StrokeKey> = []
+
+        /// بصمة ضربة ثابتة عبر نسخ الرسم: تمنع التحويل المكرر، وتمنع
+        /// حذف ضربة غير التي حُوّلت، وتكشف ضربة مُسحت قبل اكتمال OCR.
+        struct StrokeKey: Hashable {
+            let creationDate: Date
+            let pointCount: Int
+            let minX: Int, minY: Int, width: Int, height: Int
+            init(_ stroke: PKStroke) {
+                creationDate = stroke.path.creationDate
+                pointCount = stroke.path.count
+                let b = stroke.renderBounds
+                minX = Int((b.minX * 10).rounded()); minY = Int((b.minY * 10).rounded())
+                width = Int((b.width * 10).rounded()); height = Int((b.height * 10).rounded())
+            }
+        }
         
         private var saveOnlyWork: DispatchWorkItem?
         private let saveOnlyDelay: TimeInterval = 0.25
@@ -1339,8 +1369,13 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         }
         
         func install(on host: BoardCanvasHostView) {
+            // ممحاة عمر المربعة بالضغط المطوّل تعمل دائماً مهما كانت
+            // الأداة (قلم/هايلايتر/تحديد/ماوس/لا شيء) وحتى فوق النص
+            // المطبوع والمحوَّل: أولويتها مطلقة على تحديد/ترجمة الضغط
+            // المطوّل. حركة سريعة قبل اكتمال الضغط تفشلها فيبقى التمرير.
             eraserPress.addTarget(self, action: #selector(handleEraser(_:)))
             eraserPress.minimumPressDuration = 0.28
+            eraserPress.numberOfTouchesRequired = 1
             eraserPress.allowableMovement = 8
             eraserPress.cancelsTouchesInView = true
             eraserPress.delaysTouchesBegan = false
@@ -1356,6 +1391,9 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             textSelectPress.cancelsTouchesInView = true
             textSelectPress.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
             textSelectPress.delegate = self
+            // الممحاة أولاً دائماً: تحديد/ترجمة OCR لا يبدأ إلا إن فشل
+            // ضغط الممحاة (سحب سريع للتمرير مثلاً).
+            textSelectPress.require(toFail: eraserPress)
             host.addGestureRecognizer(textSelectPress)
 
             selectPress.addTarget(self, action: #selector(handleSelectPress(_:)))
@@ -1397,8 +1435,21 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         }
         
         func syncGestures(host: BoardCanvasHostView, tool: BoardTool, fingerDrawing: Bool) {
-            let drawingTool = (tool == .pen || tool == .highlighter)
-            eraserPress.isEnabled = drawingTool
+            // الممحاة بالضغط المطوّل مفعّلة دائماً في كل الأدوات، بما
+            // فيها التحديد والماوس و«لا أداة» وأثناء فتح الكيبورد
+            // (inkWhileTyping يجعل الأداة الفعلية قلماً أصلاً). ما فوق
+            // اللوحة من طبقات (حقل نص نشط/صور/جداول) قد يحجب اللمسة
+            // قبل وصولها هنا؛ تمريرها عقد على BoardPageEditor/PageTextView.
+            eraserPress.isEnabled = true
+            // مغادرة القلم لا تترك ضربات معلّقة بلا تحويل، وإيقاف
+            // التحويل يبقي الحبر كما هو ولا يحوّله رغماً عنه.
+            if tool != .pen, parent.handwritingEnabled, !pendingHandwritingStrokes.isEmpty {
+                flushHandwriting()
+            } else if !parent.handwritingEnabled, !pendingHandwritingStrokes.isEmpty {
+                for stroke in pendingHandwritingStrokes { queuedStrokeKeys.remove(StrokeKey(stroke)) }
+                pendingHandwritingStrokes = []
+                handwritingWork?.cancel()
+            }
             // الضغط المطوّل لإدراج صورة أُلغي: الإدراج صار من زر الكاميرا (ضغطة مطوّلة).
             selectPress.isEnabled = false
             selectionPan.isEnabled = (tool == .select)
@@ -1417,6 +1468,18 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         }
         
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === eraserPress {
+                // دائماً، حتى فوق نص مطبوع/محوَّل أو شكل محدد: الضغط
+                // المطوّل لممحاة عمر أولاً. سحب الشكل بمقبضه يبدأ بحركة
+                // فورية قبل اكتمال الضغط فلا يتعارض معها.
+                return true
+            }
+            if isErasing, gestureRecognizer === selectionPan
+                || gestureRecognizer === shapeTap
+                || gestureRecognizer === highlighterGesture
+                || gestureRecognizer === textSelectPress {
+                return false
+            }
             if gestureRecognizer === selectionPan || gestureRecognizer === shapeTap {
                 // التحديد لخط اليد بالقلم فقط، ويبدأ حتى فوق النص المطبوع.
                 return true
@@ -1425,11 +1488,19 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 guard let host else { return false }
                 return host.hiddenTextLayer.containsLine(at: textSelectPress.location(in: host))
             }
-            guard gestureRecognizer === eraserPress, let host else { return true }
-            let point = eraserPress.location(in: host)
-            // فوق نص مطبوع: الضغط المطوّل للتحديد والترجمة لا للممحاة.
-            if host.hiddenTextLayer.containsLine(at: point) { return false }
-            return !host.shapeHandles.isOverHandle(point) && !host.shapeHandles.isOverBody(point)
+            return true
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard gestureRecognizer === eraserPress else { return true }
+            if isErasing {
+                // إصبع ثانٍ أثناء المسح = تمرير/تكبير بإصبعين: ألغِ
+                // المسحة واسترجع ما مُسح فيها، ودع اللمسة للتمرير.
+                if touch !== eraserTouch { abortEraser() }
+                return false
+            }
+            eraserTouch = touch
+            return true
         }
         
         private func registerDrawingUndo(before: PKDrawing) {
@@ -1515,9 +1586,14 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 }
                 drawingAtToolBegin = nil
                 
+                // لا تحويل خط يد أثناء المسح: ضربة تُمسح الآن يجب ألا
+                // تعود نصاً بعدها. يُستأنف التحويل عند انتهاء المسحة.
+                handwritingWork?.cancel()
+                eraserPendingBefore = pendingHandwritingStrokes
                 isErasing = true
                 eraserBefore = host.canvasView.drawing
                 eraserExtrasBefore = parent.extras
+                eraserWorkingExtras = parent.extras
                 eraserExtrasChanged = false
                 eraserLast = point
                 host.showEraser(at: point, side: eraserSide)
@@ -1535,34 +1611,71 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 isErasing = false
                 host.hideEraser()
                 eraserLast = nil
+                eraserTouch = nil
                 let finished = host.canvasView.drawing
                 let finishedData = finished.dataRepresentation()
+                // تراجع واحد فقط لكل مسحة كاملة (حبر + نص + هايلايتر
+                // معاً) عبر لقطة الصفحة الموحدة، لا خطوات محلية مكررة.
                 if let before = eraserBefore, before.dataRepresentation() != finishedData {
-                    registerDrawingUndo(before: before)
                     lastProcessedStrokeCount = finished.strokes.count
-                    if eraserExtrasChanged, let beforeExtras = eraserExtrasBefore {
+                    if eraserExtrasChanged, let beforeExtras = eraserExtrasBefore,
+                       parent.onPageUndoSnapshot != nil {
                         parent.onPageUndoSnapshot?(beforeExtras,
                                                    before.dataRepresentation(),
                                                    finishedData)
                         emit(finished, recordUndo: false)
                     } else {
+                        if eraserExtrasChanged, let beforeExtras = eraserExtrasBefore {
+                            registerExtrasUndo(before: beforeExtras)
+                        }
                         emit(finished)
                     }
                 } else if eraserExtrasChanged, let beforeExtras = eraserExtrasBefore {
-                    parent.onPageUndoSnapshot?(beforeExtras, finishedData, finishedData)
-                }
-                if eraserExtrasChanged, let before = eraserExtrasBefore {
-                    registerExtrasUndo(before: before)
+                    if parent.onPageUndoSnapshot != nil {
+                        parent.onPageUndoSnapshot?(beforeExtras, finishedData, finishedData)
+                    } else {
+                        registerExtrasUndo(before: beforeExtras)
+                    }
                 }
                 eraserBefore = nil
                 eraserExtrasBefore = nil
+                eraserWorkingExtras = nil
                 eraserExtrasChanged = false
-                
+                eraserPendingBefore = []
+                if !pendingHandwritingStrokes.isEmpty { scheduleHandwritingConversion() }
+
             default:
                 break
             }
         }
         
+        /// إلغاء مسحة بدأت ثم تبين أنها تمرير بإصبعين: استرجاع الحبر
+        /// والنص والهايلايتر كما كانوا قبلها، بلا خطوة تراجع.
+        private func abortEraser() {
+            guard isErasing, let host else { return }
+            isErasing = false
+            host.hideEraser()
+            eraserLast = nil
+            eraserTouch = nil
+            if let before = eraserBefore {
+                isApplyingChange = true
+                host.canvasView.drawing = before
+                lastProcessedStrokeCount = before.strokes.count
+                isApplyingChange = false
+                emit(before, recordUndo: false)
+            }
+            if eraserExtrasChanged, let beforeExtras = eraserExtrasBefore {
+                parent.onExtrasChange(beforeExtras, false)
+            }
+            eraserBefore = nil
+            eraserExtrasBefore = nil
+            eraserWorkingExtras = nil
+            eraserExtrasChanged = false
+            pendingHandwritingStrokes = eraserPendingBefore
+            eraserPendingBefore = []
+            if !pendingHandwritingStrokes.isEmpty { scheduleHandwritingConversion() }
+        }
+
         private var eraserSide: CGFloat { max(parent.eraserSide, 18) }
         
         private func eraserRect(at point: CGPoint) -> CGRect {
@@ -1583,38 +1696,44 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 let t = CGFloat(index) / CGFloat(steps)
                 rects.append(eraserRect(at: CGPoint(x: previous.x + dx * t, y: previous.y + dy * t)))
             }
-            
+
             let (updated, changed) = StrokeEraser.erase(in: host.canvasView.drawing, along: rects)
             if changed {
                 isApplyingChange = true
                 host.canvasView.drawing = updated
                 isApplyingChange = false
+                // ضربة خط يد مُسحت قبل تحويلها تخرج من الانتظار فلا تعود نصاً.
+                if !pendingHandwritingStrokes.isEmpty {
+                    let alive = Set(updated.strokes.map(StrokeKey.init))
+                    for stroke in pendingHandwritingStrokes where !alive.contains(StrokeKey(stroke)) {
+                        queuedStrokeKeys.remove(StrokeKey(stroke))
+                    }
+                    pendingHandwritingStrokes.removeAll { !alive.contains(StrokeKey($0)) }
+                }
             }
+
+            // تعديل extras واحد لكل خطوة: الهايلايتر والنص المحوَّل
+            // معاً من نسخة العمل نفسها فلا يلغي أحدهما الآخر.
+            var extras = eraserWorkingExtras ?? parent.extras
+            var extrasChanged = false
             if parent.eraseHighlighterWithEraser {
-                var extras = parent.extras
                 var newHighlights: [Highlight] = []
                 var changedHighlights = false
-                
                 for highlight in extras.highlights {
                     let currentRect = highlight.rect
                     var erasedParts: [CGRect] = []
-                    
-                    for eraserRect in rects {
-                        if currentRect.intersects(eraserRect) {
-                            let intersection = eraserRect.intersection(currentRect)
-                            if !intersection.isNull && !intersection.isEmpty {
-                                erasedParts.append(intersection)
-                            }
+                    for eraserRect in rects where currentRect.intersects(eraserRect) {
+                        let intersection = eraserRect.intersection(currentRect)
+                        if !intersection.isNull && !intersection.isEmpty {
+                            erasedParts.append(intersection)
                         }
                     }
-                    
                     if erasedParts.isEmpty {
                         newHighlights.append(highlight)
                     } else {
                         changedHighlights = true
                         let sortedParts = erasedParts.sorted { $0.minX < $1.minX }
                         var currentX = currentRect.minX
-                        
                         for part in sortedParts {
                             let width = part.minX - currentX
                             if width > 2 {
@@ -1624,7 +1743,6 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                             }
                             currentX = max(currentX, part.maxX)
                         }
-                        
                         let remainingWidth = currentRect.maxX - currentX
                         if remainingWidth > 2 {
                             var rightH = highlight
@@ -1633,17 +1751,113 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                         }
                     }
                 }
-                
                 if changedHighlights {
-                    eraserExtrasChanged = true
                     extras.highlights = newHighlights
-                    parent.onExtrasChange(extras, false)
+                    extrasChanged = true
                 }
             }
+            if eraseConvertedWords(in: &extras, along: rects) {
+                extrasChanged = true
+            }
+            if extrasChanged {
+                eraserExtrasChanged = true
+                eraserWorkingExtras = extras
+                parent.onExtrasChange(extras, false)
+            }
         }
-        
+
+        /// مسح كلمات النص المحوَّل/المطبوع التي يمر فوقها المربع
+        /// الأزرق: الكلمة وحدها تختفي ويحل محلها فراغ بنفس عرضها
+        /// المقاس (TextFlow.eraserPlaceholder)، فلا يتغير حجم الخط
+        /// ولا شكله ولا موضع أي كلمة أخرى ولا يحدث إعادة تدفق.
+        /// إطار النص وحجم خطه ومحاذاته لا تُمسّ أبداً هنا.
+        private func eraseConvertedWords(in extras: inout PageExtras, along rects: [CGRect]) -> Bool {
+            var anyChanged = false
+            for index in extras.texts.indices {
+                let textItem = extras.texts[index]
+                let words = measuredWords(for: textItem)
+                guard !words.isEmpty else { continue }
+                let hits = words.filter { word in
+                    rects.contains { eraserRect in
+                        let overlap = eraserRect.intersection(word.rect)
+                        guard !overlap.isNull, !overlap.isEmpty else { return false }
+                        if eraserRect.contains(CGPoint(x: word.rect.midX, y: word.rect.midY)) { return true }
+                        // مرور واضح فوق الكلمة لا مجرد لمس حافتها، وبلا
+                        // حذف كلمات السطر المجاور عند المرور بين سطرين.
+                        return overlap.width >= min(word.rect.width * 0.5, eraserSide * 0.6)
+                            && overlap.height >= word.rect.height * 0.4
+                    }
+                }
+                guard !hits.isEmpty else { continue }
+                var updated = textItem
+                let scaledFont = textItem.font.withSize(textItem.font.pointSize * parent.lineSpacing / 1.5)
+                // من الأخير إلى الأول حتى لا تنزاح مجالات الكلمات الباقية.
+                for hit in hits.sorted(by: { $0.range.location > $1.range.location }) {
+                    let placeholder = TextFlow.eraserPlaceholder(width: hit.rect.width,
+                                                                 font: scaledFont,
+                                                                 arabic: hit.arabic)
+                    updated.text = (updated.text as NSString)
+                        .replacingCharacters(in: hit.range, with: placeholder)
+                    updated.styleRuns = TextStyleRun.adjusted(
+                        updated.styleRuns, replacing: hit.range,
+                        withLength: (placeholder as NSString).length)
+                }
+                extras.texts[index] = updated
+                anyChanged = true
+            }
+            return anyChanged
+        }
+
+        /// مواضع كلمات صندوق نص كما تُرسم فعلياً (نفس TextFlow ونفس
+        /// إزاحة خط الأساس في BoardText.draw)، بإحداثيات الصفحة.
+        private func measuredWords(for textItem: BoardText) -> [(range: NSRange, rect: CGRect, arabic: Bool)] {
+            let source = textItem.text as NSString
+            guard source.length > 0, textItem.rect.width > 4 else { return [] }
+            let key = "\(source.length)|\(textItem.text.hashValue)|\(textItem.rect)|\(textItem.fontSize)|\(textItem.fontName ?? "")|\(textItem.isBold)|\(textItem.isItalic)|\(parent.lineSpacing)|\(textItem.alignment.rawValue)"
+            if let cached = wordRectCache[textItem.id], cached.key == key {
+                return cached.words
+            }
+            let styled = TextFlow.attributed(textItem.text, font: textItem.font,
+                                             spacing: parent.lineSpacing, color: .black,
+                                             arabic: textItem.isArabic,
+                                             alignment: textItem.textAlignment)
+            let storage = NSTextStorage(attributedString: styled)
+            let container = NSTextContainer(size: CGSize(width: textItem.rect.width,
+                                                         height: .greatestFiniteMagnitude))
+            container.lineFragmentPadding = 0
+            let layout = NSLayoutManager()
+            layout.addTextContainer(container)
+            storage.addLayoutManager(layout)
+            layout.ensureLayout(for: container)
+            let origin = CGPoint(x: textItem.rect.minX,
+                                 y: textItem.rect.minY + TextFlow.baselineShift(font: textItem.font, spacing: parent.lineSpacing))
+            let equations = TextFlow.equationRanges(in: source)
+            // ارتفاع بصري للكلمة أضيق من ارتفاع السطر الكامل، حتى لا
+            // يمسح المرور على سطر كلماتِ السطر الذي فوقه أو تحته.
+            let visualHeight = max(textItem.font.pointSize * parent.lineSpacing / 1.5 * 1.2, 6)
+            var words: [(range: NSRange, rect: CGRect, arabic: Bool)] = []
+            for range in TextFlow.wordRanges(in: source) {
+                if equations.contains(where: { NSIntersectionRange($0, range).length > 0 }) { continue }
+                let glyphRange = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+                guard glyphRange.length > 0 else { continue }
+                var rect = layout.boundingRect(forGlyphRange: glyphRange, in: container)
+                rect = rect.offsetBy(dx: origin.x, dy: origin.y)
+                if rect.height > visualHeight {
+                    rect = CGRect(x: rect.minX, y: rect.midY - visualHeight / 2,
+                                  width: rect.width, height: visualHeight)
+                }
+                let word = source.substring(with: range)
+                let arabic = word.unicodeScalars.contains { (0x0600...0x06FF).contains($0.value) }
+                words.append((range, rect, arabic))
+            }
+            if wordRectCache.count > 24 { wordRectCache.removeAll() }
+            wordRectCache[textItem.id] = (key, words)
+            return words
+        }
+
         @objc private func handleHighlighter(_ gesture: ImmediateStrokeGestureRecognizer) {
-            guard let host else { return }
+            // ضغط مطوّل ثم سحب = ممحاة، لا هايلايتر يبدأ معها.
+            guard let host, !isErasing else { return }
             switch gesture.state {
             case .began, .changed:
                 isHighlighting = true
@@ -1772,7 +1986,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         }
         
         private func shapeResizeBegan() {
-            guard let host, let index = shapeIndex, host.canvasView.drawing.strokes.indices.contains(index) else { return }
+            guard !isErasing, let host, let index = shapeIndex, host.canvasView.drawing.strokes.indices.contains(index) else { return }
             pendingWork?.cancel()
             shapeDrawingBefore = host.canvasView.drawing
             let stroke = host.canvasView.drawing.strokes[index]
@@ -1978,18 +2192,33 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             var drawing = host.canvasView.drawing
             let unprocessedStrokes = Array(drawing.strokes.dropFirst(
                 min(lastProcessedStrokeCount, drawing.strokes.count)))
+            // لا ضربات جديدة = لا عمل: إعادة النداء (رفع القلم + مؤقّت)
+            // كانت تُعيد آخر ضربة للتحويل فيتكرر النص، وتُصدر تراجعاً زائداً.
+            guard !unprocessedStrokes.isEmpty else { return }
             lastProcessedStrokeCount = drawing.strokes.count
-            guard !drawing.strokes.isEmpty else { emit(drawing); return }
-            
+
             let latest = drawing.strokes[drawing.strokes.count - 1]
-            
+
             if parent.handwritingEnabled, lastTool == .pen {
-                pendingHandwritingStrokes.append(contentsOf: unprocessedStrokes.isEmpty ? [latest] : unprocessedStrokes)
+                for stroke in unprocessedStrokes {
+                    // بدء كلمة بعيدة أو سطر جديد: الكلمة السابقة اكتملت،
+                    // حوّلها فوراً أثناء كتابة التالية (كلمةً كلمة).
+                    if !pendingHandwritingStrokes.isEmpty,
+                       Self.startsNewWord(stroke, after: pendingHandwritingStrokes,
+                                          rowHeight: PageMetrics.fontSize * parent.lineSpacing) {
+                        flushHandwriting()
+                    }
+                    let key = StrokeKey(stroke)
+                    if !queuedStrokeKeys.contains(key) {
+                        queuedStrokeKeys.insert(key)
+                        pendingHandwritingStrokes.append(stroke)
+                    }
+                }
                 emit(drawing)
                 scheduleHandwritingConversion()
                 return
             }
-            
+
             if parent.shapeRecognitionEnabled,
                let cleanStroke = ShapeDetector.stroke(for: ShapeDetector.detect(from: latest), ink: latest.ink, originalStroke: latest) {
                 let before = drawing
@@ -2000,97 +2229,182 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 showShapeHandles(forIndex: drawing.strokes.count - 1, in: drawing)
                 return
             }
-            
+
             emit(drawing)
         }
-        
+
+        /// هل تبدأ هذه الضربة كلمة جديدة بعد المعلّقة؟ فجوة أفقية واسعة
+        /// أو انتقال لسطر آخر. نقاط/همزات الكلمة نفسها تقع فوق مداها
+        /// الأفقي فلا تفصلها عنها.
+        private static func startsNewWord(_ stroke: PKStroke, after pending: [PKStroke], rowHeight: CGFloat) -> Bool {
+            let pendingBounds = pending.map(\.renderBounds).reduce(CGRect.null) { $0.union($1) }
+            guard !pendingBounds.isNull else { return false }
+            let box = stroke.renderBounds
+            let overlapsX = box.minX < pendingBounds.maxX && box.maxX > pendingBounds.minX
+            if overlapsX { return false }
+            let horizontalGap = box.minX > pendingBounds.maxX
+                ? box.minX - pendingBounds.maxX
+                : pendingBounds.minX - box.maxX
+            if horizontalGap > max(22, rowHeight * 1.25) { return true }
+            // سطر جديد أسفل/أعلى بفارق سطر كامل تقريباً.
+            return abs(box.midY - pendingBounds.midY) > rowHeight * 0.9
+                && horizontalGap > rowHeight * 0.5
+        }
+
         private func scheduleHandwritingConversion() {
             handwritingWork?.cancel()
-            let work = DispatchWorkItem { [weak self] in self?.convertPendingHandwriting() }
+            let work = DispatchWorkItem { [weak self] in self?.flushHandwriting() }
             handwritingWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + handwritingIdleDelay, execute: work)
         }
-        
-        private func convertPendingHandwriting() {
-            guard !isRecognising, !pendingHandwritingStrokes.isEmpty, let host else { return }
+
+        /// يحوّل الضربات المعلّقة الآن كلمةً كلمة بترتيب كتابتها: كل
+        /// كلمة تُدرج في موضعها على سطرها ثم تُحذف ضرباتها هي فقط.
+        /// كلمة فشل تعرّفها أو مُسحت ضرباتها قبل اكتماله تبقى حبراً
+        /// كما هي ولا تُحذف ولا تُدرج، وبقية الكلمات تكمل.
+        private func flushHandwriting() {
+            handwritingWork?.cancel()
+            handwritingWork = nil
+            guard !pendingHandwritingStrokes.isEmpty, let host else { return }
             let strokes = pendingHandwritingStrokes
             pendingHandwritingStrokes = []
-            isRecognising = true
-            
+            // بلا مستقبِل للنص لا تحويل أصلاً: حذف الحبر بلا إدراج فقدان.
+            guard parent.onRecognizedText != nil else {
+                for stroke in strokes { queuedStrokeKeys.remove(StrokeKey(stroke)) }
+                return
+            }
             let language = parent.recognitionLanguage
-            let pageSize = parent.pageSize
-            let margins = parent.margins
             let rowHeight = PageMetrics.fontSize * parent.lineSpacing
-            // مسافة فاصلة بين الكلمات = عرض مربع الممحاة
-            let gapLimit = max(parent.eraserSide, 18)
             let onMessage = parent.onRecognitionMessage
-            let onText = parent.onRecognizedText
             let rightToLeft = !language.lowercased().hasPrefix("en")
-            
-            Task { @MainActor [weak self] in
+            let previous = conversionChain
+            conversionChain = Task { @MainActor [weak self] in
+                await previous?.value
                 guard let self else { return }
+                var convertedKeys: Set<StrokeKey> = []
                 defer {
-                    self.isRecognising = false
-                    if !self.pendingHandwritingStrokes.isEmpty { self.scheduleHandwritingConversion() }
+                    // مفاتيح المحوَّلة تبقى محجوزة: التراجع عن التحويل
+                    // يعيد الحبر ولا يجب أن يُحوَّل وحده من جديد. الفاشلة
+                    // تُحرَّر فلا تحجب أي إعادة معالجة لاحقة لها.
+                    for stroke in strokes where !convertedKeys.contains(StrokeKey(stroke)) {
+                        self.queuedStrokeKeys.remove(StrokeKey(stroke))
+                    }
                 }
-                
-                let writable = PageMetrics.writableRect(for: pageSize, margins: margins)
-                let rows = Self.wordGroups(strokes, writableMinY: writable.minY, rowHeight: rowHeight, gap: gapLimit, rightToLeft: rightToLeft)
-                var converted: [PKStroke] = []
+                let rows = Self.wordGroups(strokes, rowHeight: rowHeight, rightToLeft: rightToLeft)
                 var failure: String?
-                
                 for row in rows {
-                    var words: [(String, CGRect)] = []
                     for word in row {
+                        // مُسحت/تُراجع عنها قبل التعرّف: لا إحياء لها نصاً.
+                        guard self.strokesStillPresent(word, in: host) else { continue }
+                        let result: HandwritingRecognitionResult
                         do {
-                            let result = try await HandwritingRecognizer().recogniseStrokes(word, language: language)
-                            if result.confidence >= 0.05 || result.text.count <= 2 {
-                                let clean = result.text.replacingOccurrences(of: "\n", with: " ")
-                                words.append((clean, result.rect))
-                                converted.append(contentsOf: word)
-                            } else {
-                                failure = "لم يتم التعرف على الكتابة بثقة كافية، وبقيت كما هي."
-                            }
+                            result = try await HandwritingRecognizer().recogniseStrokes(word, language: language)
                         } catch {
                             failure = error.localizedDescription
+                            continue
+                        }
+                        let clean = result.text
+                            .components(separatedBy: .whitespacesAndNewlines)
+                            .filter { !$0.isEmpty }
+                            .joined(separator: " ")
+                        // ثقة هزيلة = إبقاء الحبر أأمن من نص خاطئ يحل محله.
+                        let accepted = !clean.isEmpty
+                            && (result.confidence >= 0.15
+                                || (clean.count <= 2 && result.confidence >= 0.05))
+                        guard accepted else {
+                            failure = "لم يتم التعرف على الكتابة بثقة كافية، وبقيت كما هي."
+                            continue
+                        }
+                        // قد يكون عمر مسحها أثناء التعرّف نفسه.
+                        guard self.strokesStillPresent(word, in: host),
+                              let onText = self.parent.onRecognizedText else { continue }
+                        let bounds = word.map(\.renderBounds).reduce(CGRect.null) { $0.union($1) }
+                        // موضع الإدراج: مركز الكلمة أفقياً وخط أساسها
+                        // عمودياً، فيقع النص على سطر الكتابة نفسه.
+                        let point = CGPoint(x: bounds.midX,
+                                            y: bounds.maxY - min(4, bounds.height * 0.12))
+                        let beforeExtras = self.parent.extras
+                        let beforeDrawing = host.canvasView.drawing
+                        self.showConversionFlash(bounds)
+                        convertedKeys.formUnion(word.map(StrokeKey.init))
+                        self.removeConvertedStrokes(word, in: host)
+                        let afterData = host.canvasView.drawing.dataRepresentation()
+                        if self.parent.onPageUndoSnapshot != nil {
+                            // تراجع واحد للكلمة: يعيد حبرها ويحذف نصها معاً.
+                            self.emit(host.canvasView.drawing, recordUndo: false)
+                            onText(clean, point)
+                            self.parent.onPageUndoSnapshot?(beforeExtras,
+                                                            beforeDrawing.dataRepresentation(),
+                                                            afterData)
+                        } else {
+                            self.emit(host.canvasView.drawing)
+                            onText(clean, point)
                         }
                     }
-                    guard let first = words.first else { continue }
-                    let joined = words.map { $0.0 }.joined(separator: " ")
-                    onText?(joined, CGPoint(x: first.1.midX, y: first.1.midY))
-                }
-                
-                if !converted.isEmpty {
-                    registerDrawingUndo(before: host.canvasView.drawing)
-                    let flashRect = converted.map(\.renderBounds).reduce(CGRect.null) { $0.union($1) }
-                    showConversionFlash(flashRect)
-                    var drawing = host.canvasView.drawing
-                    let convertedBounds = converted.map(\.renderBounds)
-                    drawing.strokes.removeAll { stroke in Self.bounds(stroke.renderBounds, matchesAnyOf: convertedBounds) }
-                    self.isApplyingChange = true
-                    host.canvasView.drawing = drawing
-                    self.lastProcessedStrokeCount = drawing.strokes.count
-                    self.isApplyingChange = false
-                    self.emit(drawing)
                 }
                 if let failure { onMessage(failure) }
             }
         }
-        
-        /// يقسم الضربات إلى أسطر ثم كلمات: الضربات المتقاربة (أقل من مسافة الممحاة) تُدمج في كلمة واحدة.
-        private static func wordGroups(_ strokes: [PKStroke], writableMinY: CGFloat, rowHeight: CGFloat, gap: CGFloat, rightToLeft: Bool) -> [[[PKStroke]]] {
-            // أسطر بالتداخل العمودي لا بشبكة ثابتة: نقاط العربية فوق/تحت
-            // الحرف تبقى في سطر كلمتها ولا تنفصل في سطر وهمي.
-            let sortedByY = strokes.sorted { $0.renderBounds.midY < $1.renderBounds.midY }
+
+        private func strokesStillPresent(_ word: [PKStroke], in host: BoardCanvasHostView) -> Bool {
+            var alive: [StrokeKey: Int] = [:]
+            for stroke in host.canvasView.drawing.strokes {
+                alive[StrokeKey(stroke), default: 0] += 1
+            }
+            for stroke in word {
+                let key = StrokeKey(stroke)
+                guard let count = alive[key], count > 0 else { return false }
+                alive[key] = count - 1
+            }
+            return true
+        }
+
+        /// يحذف ضربات الكلمة المحوَّلة بعينها (بصمةً بصمة، نسخة واحدة
+        /// لكل ضربة) فلا تُحذف ضربة أخرى تشبهها أو لم تُحوَّل بعد.
+        private func removeConvertedStrokes(_ word: [PKStroke], in host: BoardCanvasHostView) {
+            var toRemove: [StrokeKey: Int] = [:]
+            for stroke in word { toRemove[StrokeKey(stroke), default: 0] += 1 }
+            var drawing = host.canvasView.drawing
+            var removed = 0
+            drawing.strokes.removeAll { stroke in
+                let key = StrokeKey(stroke)
+                guard let count = toRemove[key], count > 0 else { return false }
+                toRemove[key] = count - 1
+                removed += 1
+                return true
+            }
+            guard removed > 0 else { return }
+            isApplyingChange = true
+            host.canvasView.drawing = drawing
+            // إنقاص لا تصفير للعدّاد: ضربات كُتبت أثناء التعرّف تبقى
+            // غير معالجة فتُحوَّل بدورها ولا تضيع.
+            lastProcessedStrokeCount = max(0, lastProcessedStrokeCount - removed)
+            isApplyingChange = false
+        }
+
+        /// يقسم الضربات إلى أسطر ثم كلمات بترتيب القراءة. النقاط
+        /// والهمزات الصغيرة تُلصق بسطر/كلمة مداها الأفقي مهما علت أو
+        /// نزلت، وفجوة الكلمات تُقدَّر من ارتفاع الحروف نفسه لا من
+        /// عرض الممحاة/الهايلايتر.
+        private static func wordGroups(_ strokes: [PKStroke], rowHeight: CGFloat, rightToLeft: Bool) -> [[[PKStroke]]] {
+            func isMark(_ stroke: PKStroke) -> Bool {
+                let b = stroke.renderBounds
+                return b.height < rowHeight * 0.5 && b.width < rowHeight * 0.7
+            }
+            let main = strokes.filter { !isMark($0) }
+            let marks = strokes.filter(isMark)
+            let seed = main.isEmpty ? strokes : main
+
             var rows: [(bounds: CGRect, strokes: [PKStroke])] = []
-            for stroke in sortedByY {
+            for stroke in seed.sorted(by: { $0.renderBounds.midY < $1.renderBounds.midY }) {
                 let box = stroke.renderBounds
                 var placed = false
                 for i in rows.indices {
                     let rowBox = rows[i].bounds
                     let overlap = min(box.maxY, rowBox.maxY) - max(box.minY, rowBox.minY)
                     let centerDistance = abs(box.midY - rowBox.midY)
-                    if overlap > min(box.height, rowBox.height) * 0.25 || centerDistance < rowHeight * 0.55 {
+                    if overlap > min(box.height, rowBox.height) * 0.3
+                        || centerDistance < rowHeight * 0.55 {
                         rows[i].strokes.append(stroke)
                         rows[i].bounds = rowBox.union(box)
                         placed = true
@@ -2099,7 +2413,37 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 }
                 if !placed { rows.append((box, [stroke])) }
             }
+            // النقاط/الهمزات: أقرب سطر يتداخل معها أفقياً أو يقاربها.
+            if !main.isEmpty {
+                for mark in marks {
+                    let box = mark.renderBounds
+                    var best: Int?
+                    var bestDistance = CGFloat.greatestFiniteMagnitude
+                    for i in rows.indices {
+                        let rowBox = rows[i].bounds
+                        let horizontalGap = max(rowBox.minX - box.maxX, box.minX - rowBox.maxX, 0)
+                        guard horizontalGap < rowHeight else { continue }
+                        let distance = abs(box.midY - rowBox.midY) + horizontalGap
+                        if distance < bestDistance {
+                            bestDistance = distance
+                            best = i
+                        }
+                    }
+                    if let best {
+                        rows[best].strokes.append(mark)
+                        rows[best].bounds = rows[best].bounds.union(box)
+                    } else {
+                        rows.append((box, [mark]))
+                    }
+                }
+            }
             rows.sort { $0.bounds.minY < $1.bounds.minY }
+
+            // فجوة فصل الكلمات من ارتفاع الحروف الوسيط في هذه الدفعة.
+            let heights = seed.map(\.renderBounds.height).sorted()
+            let medianHeight = heights.isEmpty ? rowHeight : heights[heights.count / 2]
+            let gap = min(max(medianHeight * 0.75, 9), 24)
+
             var result: [[[PKStroke]]] = []
             for row in rows {
                 let sorted = row.strokes.sorted { $0.renderBounds.minX < $1.renderBounds.minX }
@@ -2108,8 +2452,6 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 var currentBounds = CGRect.null
                 for stroke in sorted {
                     let box = stroke.renderBounds
-                    // دمج إن تقاربت أفقياً أو تداخلت أفقياً مع الكلمة
-                    // الحالية (نقطة/همزة فوق حرفها) مهما علت.
                     let horizontalGap = box.minX - currentBounds.maxX
                     let overlapsX = box.minX < currentBounds.maxX && box.maxX > currentBounds.minX
                     if current.isEmpty || horizontalGap < gap || overlapsX {
@@ -2127,16 +2469,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             }
             return result
         }
-        
-        private static func bounds(_ rect: CGRect, matchesAnyOf others: [CGRect], tolerance: CGFloat = 0.6) -> Bool {
-            others.contains { other in
-                abs(rect.minX - other.minX) <= tolerance
-                && abs(rect.minY - other.minY) <= tolerance
-                && abs(rect.width - other.width) <= tolerance
-                && abs(rect.height - other.height) <= tolerance
-            }
-        }
-        
+
         private func showConversionFlash(_ rect: CGRect) {
             guard let host, !rect.isNull else { return }
             UIImpactFeedbackGenerator(style: .light).impactOccurred()

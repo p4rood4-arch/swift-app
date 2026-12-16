@@ -80,10 +80,12 @@ struct BoardPageEditor: View {
     @State private var initialMargins: PageMargins? = nil
     @State private var showMarginGuides = false
     @State private var showPhotoPicker = false
-    @State private var selectionMoveOffset: CGSize = .zero
-    @State private var selectionMoveBeforeExtras: PageExtras?
-    @State private var selectionMoveBeforeDrawingData: Data?
-    @State private var lastSelectionMoveTranslation: CGSize = .zero
+    /// لقطة بدء نقل/تحجيم التحديد الشامل وملخص محتواه لشريط الإجراءات.
+    @State private var regionBaseline: RegionSelectionBaseline?
+    @State private var regionSummary: RegionSelectionSummary?
+    @State private var showRegionPalette = false
+    /// قائمة لون الشكل: false لون الحد، true لون التعبئة.
+    @State private var shapeFillColorTarget = false
     @State private var anchorDragOffsets: [UUID: CGSize] = [:]
     @StateObject private var audioAnchors = AudioAnchorRecorder.shared
     @State private var pendingImagePoint: CGPoint?
@@ -139,7 +141,7 @@ struct BoardPageEditor: View {
         .onAppear { normalizePageIndex(); lastDeleteSelectionRequest = deleteSelectionRequest; showMarginGuides = false; prefetchAdjacentPages() }
         .onChange(of: tool) {
             if !imagesInteractive { selectedImageIDs.removeAll() }
-            if tool != .select { committedSelectionRect = nil; selectionRectStart = nil; selectionRectCurrent = nil }
+            if tool != .select { clearRegionSelection(); selectionRectStart = nil; selectionRectCurrent = nil }
             selectedShapeID = nil; shapeLiveRects = [:]
             selectedVideoID = nil
             tableLivePreviews = [:]; tableRowBadges = [:]; tableColumnBadges = [:]
@@ -147,8 +149,8 @@ struct BoardPageEditor: View {
             if activeTextId != nil { onDoneEditing?() }
             showMarginGuides = false
         }
-        .onChange(of: pageIndex) { finishCellEditing(); normalizePageIndex(); selectedImageIDs.removeAll(); selectedVideoID = nil; tableLivePreviews = [:]; tableRowBadges = [:]; tableColumnBadges = [:]; committedSelectionRect = nil; currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false; prefetchAdjacentPages() }
-        .onChange(of: documentID) { normalizePageIndex(); selectedImageIDs.removeAll(); selectedVideoID = nil; tableLivePreviews = [:]; tableRowBadges = [:]; tableColumnBadges = [:]; committedSelectionRect = nil; currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false }
+        .onChange(of: pageIndex) { finishCellEditing(); normalizePageIndex(); selectedImageIDs.removeAll(); selectedVideoID = nil; tableLivePreviews = [:]; tableRowBadges = [:]; tableColumnBadges = [:]; clearRegionSelection(); currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false; prefetchAdjacentPages() }
+        .onChange(of: documentID) { normalizePageIndex(); selectedImageIDs.removeAll(); selectedVideoID = nil; tableLivePreviews = [:]; tableRowBadges = [:]; tableColumnBadges = [:]; clearRegionSelection(); currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false }
         .onChange(of: deleteSelectionRequest) { handleDeleteSelectionRequest() }
         .sheet(isPresented: $showPhotoPicker) {
             BoardPhotoImporter(onPick: { image in
@@ -163,10 +165,21 @@ struct BoardPageEditor: View {
             }
         }
         .sheet(item: $cropTarget) { target in
-            if let uiImage = target.image {
-                ImageCropView(image: uiImage, initialCropRect: target.cropRect, onCancel: { cropTarget = nil }, onConfirm: { newCrop in
-                    session.updateImageCrop(target.id, cropRect: newCrop, documentID: documentID, pageIndex: pageIndex); cropTarget = nil
-                })
+            if let uiImage = target.image ?? target.croppedImage {
+                // اقتصاص متقن بمقابض سحب + وضع حر؛ أزراره في الأسفل فقط.
+                RegionImageCropView(
+                    image: uiImage, initialCropRect: target.cropRect,
+                    onCancel: { cropTarget = nil },
+                    onConfirmRect: { newCrop in
+                        session.updateImageCrop(target.id, cropRect: newCrop, documentID: documentID, pageIndex: pageIndex)
+                        cropTarget = nil
+                        refreshRegionSummaryForCurrentPage()
+                    },
+                    onConfirmFreeform: { points in
+                        _ = session.regionSelectionApplyFreeformCrop(imageID: target.id, normalizedPoints: points, documentID: documentID, pageIndex: pageIndex)
+                        cropTarget = nil
+                        refreshRegionSummaryForCurrentPage()
+                    })
             }
         }
     }
@@ -424,7 +437,7 @@ struct BoardPageEditor: View {
     private func handleTap(location: CGPoint, page: BoardPageData) {
         onInteraction?()
         // أداة التحديد تمنع الكتابة: الكتابة بالكيبورد تتطلب إيقاف الأداة بالنقر عليها.
-        if tool == .select { committedSelectionRect = nil; selectedImageIDs.removeAll(); return }
+        if tool == .select { clearRegionSelection(); selectedImageIDs.removeAll(); return }
         guard tool == .none || tool == .mouse else { return }
         let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
         guard writable.contains(location) else { return }
@@ -436,7 +449,7 @@ struct BoardPageEditor: View {
                 activeTextId = textItem.id
                 activeTextString = textItem.text
                 onTextTap?(textItem.rect, textItem.id)
-                selectedImageIDs.removeAll(); selectedVideoID = nil; committedSelectionRect = nil; currentAlignmentGuides = []; showMarginGuides = false
+                selectedImageIDs.removeAll(); selectedVideoID = nil; clearRegionSelection(); currentAlignmentGuides = []; showMarginGuides = false
                 return
             }
         }
@@ -461,7 +474,7 @@ struct BoardPageEditor: View {
         activeTextString = body.text
         onTextTap?(writable, body.id)
         
-        selectedImageIDs.removeAll(); selectedVideoID = nil; committedSelectionRect = nil; currentAlignmentGuides = []; showMarginGuides = false
+        selectedImageIDs.removeAll(); selectedVideoID = nil; clearRegionSelection(); currentAlignmentGuides = []; showMarginGuides = false
     }
     
     private func pageLayers(page: BoardPageData, displayScale: CGFloat) -> some View {
@@ -547,7 +560,7 @@ struct BoardPageEditor: View {
     @ViewBuilder
     private func imagesLayer(page: BoardPageData) -> some View {
             ForEach(page.extras.images) { boardImage in
-                InteractiveBoardImageView(image: boardImage, selected: selectedImageIDs.contains(boardImage.id), editable: imagesInteractive, onSelect: { guard imagesInteractive else { return }; selectedImageIDs = [boardImage.id]; selectedVideoID = nil; committedSelectionRect = nil }, onCommit: { rect, committing in
+                InteractiveBoardImageView(image: boardImage, selected: selectedImageIDs.contains(boardImage.id), editable: imagesInteractive, onSelect: { guard imagesInteractive else { return }; selectedImageIDs = [boardImage.id]; selectedVideoID = nil; clearRegionSelection() }, onCommit: { rect, committing in
                     let area = page.writableRect
                     // التحجيم من مقبض الزاوية السفلية: تغيّر الحجم يعني أن
                     // الحافتين اليمنى والسفلى وحدهما تلتصقان، والأصل ثابت.
@@ -590,7 +603,7 @@ struct BoardPageEditor: View {
                         selectedVideoID = video.id
                         selectedImageIDs.removeAll()
                         selectedShapeID = nil
-                        committedSelectionRect = nil
+                        clearRegionSelection()
                     },
                     onCommit: { rect, committing in
                         let resizing = abs(rect.width - video.rect.width) > 0.01
@@ -611,6 +624,9 @@ struct BoardPageEditor: View {
                         session.deleteVideo(id: video.id, documentID: documentID, pageIndex: pageIndex)
                     })
                 .zIndex(selectedVideoID == video.id ? 936 : 935)
+                // في أداة التحديد لا يعترض الفيديو سحب المنطقة فوقه؛
+                // يدخل التحديد الشامل بمحتواه ويتحرك/يتحجّم معه.
+                .allowsHitTesting(tool != .select)
             }
 
     }
@@ -620,39 +636,171 @@ struct BoardPageEditor: View {
             if let rect = liveSelectionRect {
                 Rectangle().fill(PagesTheme.selection.opacity(0.12)).overlay(Rectangle().stroke(PagesTheme.selection, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))).frame(width: rect.width, height: rect.height).position(x: rect.midX, y: rect.midY).allowsHitTesting(false)
             }
-            
+
             if let rect = committedSelectionRect, tool == .select, liveSelectionRect == nil {
-                // سحب داخل التحديد ينقل نص خط اليد المكتوب بالقلم فقط،
-                // ويتحرك الحبر نفسه مباشرة مع الإصبع لا عند الإفلات فقط.
+                // تحديد شامل مثل Pages: سحب الجسم ينقل كل ما داخل
+                // المنطقة معاً حياً (حبر/نص/صور/أشكال/جداول/فيديو)،
+                // والمقابض الزرقاء الثمانية تحجّم المحتوى تناسبياً،
+                // والحفظ/التراجع خطوة واحدة عند الإفلات.
                 Rectangle().fill(PagesTheme.selection.opacity(0.10))
                     .overlay(Rectangle().stroke(PagesTheme.selection, style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])))
                     .frame(width: rect.width, height: rect.height)
-                    .position(x: rect.midX + selectionMoveOffset.width, y: rect.midY + selectionMoveOffset.height)
+                    .position(x: rect.midX, y: rect.midY)
                     .contentShape(Rectangle())
                     .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .named(BoardPageSpace.name))
                         .onChanged { value in
-                            moveSelectedHandwriting(to: value.translation, fallbackRect: rect)
+                            updateRegionMove(translation: value.translation, page: page)
                         }
                         .onEnded { value in
-                            moveSelectedHandwriting(to: value.translation, fallbackRect: rect)
-                            if let beforeExtras = selectionMoveBeforeExtras,
-                               let beforeDrawingData = selectionMoveBeforeDrawingData {
-                                session.recordPageEditSnapshot(documentID: documentID,
-                                                               pageIndex: pageIndex,
-                                                               beforeExtras: beforeExtras,
-                                                               beforeDrawingData: beforeDrawingData,
-                                                               actionName: "نقل خط اليد")
-                            }
-                            selectionMoveBeforeExtras = nil
-                            selectionMoveBeforeDrawingData = nil
-                            lastSelectionMoveTranslation = .zero
-                            selectionMoveOffset = .zero
+                            updateRegionMove(translation: value.translation, page: page)
+                            endRegionTransform(actionName: "نقل التحديد", page: page)
                         })
                     .zIndex(900)
-                regionActionBar(rect: rect, page: page).position(x: min(max(rect.midX, 220), page.pageSize.width - 220), y: rect.minY > 60 ? rect.minY - 30 : min(rect.maxY + 30, page.pageSize.height - 24)).zIndex(1001)
+                ForEach(0..<8, id: \.self) { handle in
+                    let fraction = Self.shapeHandleFractions[handle]
+                    Circle().fill(Color.white)
+                        .overlay(Circle().stroke(PagesTheme.selection, lineWidth: 2))
+                        .frame(width: 20, height: 20)
+                        .frame(width: 38, height: 38)
+                        .contentShape(Rectangle())
+                        .position(x: rect.minX + fraction.0 * rect.width,
+                                  y: rect.minY + fraction.1 * rect.height)
+                        .highPriorityGesture(
+                            DragGesture(minimumDistance: 1, coordinateSpace: .named(BoardPageSpace.name))
+                                .onChanged { value in
+                                    updateRegionResize(handle: handle, translation: value.translation, page: page)
+                                }
+                                .onEnded { value in
+                                    updateRegionResize(handle: handle, translation: value.translation, page: page)
+                                    endRegionTransform(actionName: "تحجيم التحديد", page: page)
+                                })
+                        .accessibilityLabel("مقبض تحجيم التحديد")
+                        .zIndex(1002)
+                }
+                if regionBaseline == nil {
+                    let barHalfHeight: CGFloat = showRegionPalette ? 54 : 30
+                    let barY = rect.minY > barHalfHeight + 34
+                        ? rect.minY - barHalfHeight - 6
+                        : min(rect.maxY + barHalfHeight + 6, page.pageSize.height - barHalfHeight - 4)
+                    let barHalfWidth = min(210, max(page.pageSize.width / 2 - 8, 60))
+                    regionActionBar(rect: rect, page: page)
+                        .position(x: min(max(rect.midX, barHalfWidth), max(page.pageSize.width - barHalfWidth, barHalfWidth)),
+                                  y: max(barY, barHalfHeight + 4))
+                        .zIndex(1001)
+                }
             }
 
 
+    }
+
+    /// إلغاء التحديد الشامل وكل حالته المرافقة.
+    private func clearRegionSelection() {
+        committedSelectionRect = nil
+        regionBaseline = nil
+        regionSummary = nil
+        showRegionPalette = false
+    }
+
+    private func refreshRegionSummary(rect: CGRect) {
+        regionSummary = session.regionSelectionSummary(
+            rect: rect, documentID: documentID, pageIndex: pageIndex)
+    }
+
+    private func refreshRegionSummaryForCurrentPage() {
+        guard let rect = committedSelectionRect else { return }
+        refreshRegionSummary(rect: rect)
+    }
+
+    private func beginRegionTransform() -> RegionSelectionBaseline? {
+        if let regionBaseline { return regionBaseline }
+        guard let rect = committedSelectionRect,
+              let baseline = session.regionSelectionBaseline(
+                rect: rect, documentID: documentID, pageIndex: pageIndex)
+        else { return nil }
+        regionBaseline = baseline
+        showRegionPalette = false
+        return baseline
+    }
+
+    /// نقل التحديد الشامل حياً: تقييد بالصفحة وبقاء الجدول داخل
+    /// الهامش، والتصاق وإرشاد أصفر عند القرب فقط.
+    private func updateRegionMove(translation: CGSize, page: BoardPageData) {
+        guard let baseline = beginRegionTransform() else { return }
+        let proposed = baseline.rect.offsetBy(dx: translation.width,
+                                              dy: translation.height)
+        let clamped = session.regionSelectionClampedMoveRect(
+            baseline: baseline, proposed: proposed)
+        let snapped = session.regionSelectionSnappedRect(
+            proposed: clamped, baseline: baseline, movingEdges: [])
+        let final = session.regionSelectionClampedMoveRect(
+            baseline: baseline, proposed: snapped.rect)
+        applyRegionGuides(snapped: snapped, final: final, page: page)
+        committedSelectionRect = final
+        session.regionSelectionApplyLive(baseline: baseline, to: final)
+    }
+
+    /// تحجيم التحديد الشامل من أي مقبض: الجهة المقابلة ثابتة
+    /// (مع انعكاس سلس عند التجاوز) وحد أدنى ٢٤، والمحتوى يتحجّم
+    /// تناسبياً مع المستطيل.
+    private func updateRegionResize(handle: Int, translation: CGSize,
+                                    page: BoardPageData) {
+        guard let baseline = beginRegionTransform() else { return }
+        let raw = resizedShapeRect(baseline.rect, handle: handle,
+                                   translation: translation)
+        let edges = shapeSnapEdges(handle: handle, original: baseline.rect,
+                                   translation: translation)
+        var movingEdges: Set<RegionSelectionEdge> = []
+        if edges.contains(.left) { movingEdges.insert(.left) }
+        if edges.contains(.right) { movingEdges.insert(.right) }
+        if edges.contains(.top) { movingEdges.insert(.top) }
+        if edges.contains(.bottom) { movingEdges.insert(.bottom) }
+        let snapped = session.regionSelectionSnappedRect(
+            proposed: raw, baseline: baseline, movingEdges: movingEdges)
+        let final = session.regionSelectionClampedResizeRect(
+            baseline: baseline, proposed: snapped.rect)
+        applyRegionGuides(snapped: snapped, final: final, page: page)
+        committedSelectionRect = final
+        session.regionSelectionApplyLive(baseline: baseline, to: final)
+    }
+
+    private func applyRegionGuides(
+        snapped: (rect: CGRect, verticalGuides: [CGFloat],
+                  horizontalGuides: [CGFloat]),
+        final: CGRect, page: BoardPageData
+    ) {
+        let keptSnap = abs(final.minX - snapped.rect.minX) < 0.5
+            && abs(final.minY - snapped.rect.minY) < 0.5
+            && abs(final.width - snapped.rect.width) < 0.5
+            && abs(final.height - snapped.rect.height) < 0.5
+        currentAlignmentGuides = keptSnap
+            ? snapped.verticalGuides.map { AlignmentGuide.vertical(x: $0) }
+                + snapped.horizontalGuides.map { AlignmentGuide.horizontal(y: $0) }
+            : []
+        updateMarginGuides(for: final, page: page)
+    }
+
+    /// خطوط الهامش تظهر فقط أثناء السحب وعند القرب من الحافة.
+    private func updateMarginGuides(for rect: CGRect,
+                                    page: BoardPageData) {
+        let writable = page.writableRect
+        let nearMargin = [rect.minX - writable.minX,
+                          rect.maxX - writable.maxX,
+                          rect.minY - writable.minY,
+                          rect.maxY - writable.maxY]
+            .contains { abs($0) < 8 }
+        showMarginGuides = nearMargin && page.guides.showEdgeGuides
+    }
+
+    private func endRegionTransform(actionName: String, page: BoardPageData) {
+        guard let baseline = regionBaseline else { return }
+        session.regionSelectionFinish(baseline: baseline,
+                                     actionName: actionName)
+        regionBaseline = nil
+        currentAlignmentGuides = []
+        showMarginGuides = false
+        if let rect = committedSelectionRect {
+            refreshRegionSummary(rect: rect)
+        }
     }
 
     @ViewBuilder
@@ -696,6 +844,7 @@ struct BoardPageEditor: View {
                                                             minimumSize: CGSize(width: 24, height: 24))
                                                         shapeLiveRects[shape.id] = snapped
                                                         currentAlignmentGuides = guides
+                                                        updateMarginGuides(for: snapped, page: page)
                                                     }
                                                     .onEnded { value in
                                                         let raw = resizedShapeRect(
@@ -721,13 +870,21 @@ struct BoardPageEditor: View {
                     }
                     .overlay(alignment: .topTrailing) {
                         if isSelected {
-                            deleteXButton { session.deleteShape(id: shape.id, documentID: documentID, pageIndex: pageIndex) }
+                            deleteXButton {
+                                session.deleteShape(id: shape.id, documentID: documentID, pageIndex: pageIndex)
+                                selectedShapeID = nil
+                            }
                                 .offset(x: 12, y: -12)
                         }
                     }
                     .contentShape(Rectangle())
                     .position(x: liveRect.midX, y: liveRect.midY)
-                    .onTapGesture { selectedShapeID = shape.id; selectedVideoID = nil }
+                    .onTapGesture {
+                        selectedShapeID = shape.id
+                        selectedVideoID = nil
+                        selectedImageIDs.removeAll()
+                        clearRegionSelection()
+                    }
                     .highPriorityGesture(DragGesture(minimumDistance: 4, coordinateSpace: .named(BoardPageSpace.name))
                         .onChanged { value in
                             selectedShapeID = shape.id
@@ -736,6 +893,7 @@ struct BoardPageEditor: View {
                             objectDragOffsets[shape.id] = CGSize(width: snapped.minX - shape.rect.minX,
                                                                  height: snapped.minY - shape.rect.minY)
                             currentAlignmentGuides = guides
+                            updateMarginGuides(for: snapped, page: page)
                         }
                         .onEnded { value in
                             let raw = shape.rect.offsetBy(dx: value.translation.width, dy: value.translation.height)
@@ -746,7 +904,15 @@ struct BoardPageEditor: View {
                             session.updateShape(id: shape.id, rect: snapped, documentID: documentID, pageIndex: pageIndex)
                         })
                     .contextMenu {
-                        Button(role: .destructive) { session.deleteShape(id: shape.id, documentID: documentID, pageIndex: pageIndex) } label: { Label("حذف الشكل", systemImage: "trash") }
+                        Button {
+                            if let newID = session.shapeDuplicate(id: shape.id, documentID: documentID, pageIndex: pageIndex) {
+                                selectedShapeID = newID
+                            }
+                        } label: { Label("تكرار الشكل", systemImage: "doc.on.doc") }
+                        Button(role: .destructive) {
+                            session.deleteShape(id: shape.id, documentID: documentID, pageIndex: pageIndex)
+                            selectedShapeID = nil
+                        } label: { Label("حذف الشكل", systemImage: "trash") }
                     }
                     .zIndex(isSelected ? 950 : 940)
             }
@@ -977,6 +1143,22 @@ struct BoardPageEditor: View {
                 imageActionBar(for: selectedImage, page: page).position(x: min(max(selectedImage.rect.midX, 150), page.pageSize.width - 150), y: min(selectedImage.rect.maxY + 30, page.pageSize.height - 20)).zIndex(1000)
             }
             
+            if tool != .select, let shapeID = selectedShapeID,
+               let selectedShape = page.extras.shapes.first(where: { $0.id == shapeID }) {
+                let shapeDrag = objectDragOffsets[selectedShape.id] ?? .zero
+                let shapeRect = (shapeLiveRects[selectedShape.id] ?? selectedShape.rect)
+                    .offsetBy(dx: shapeDrag.width, dy: shapeDrag.height)
+                let barY = shapeRect.maxY + 118 < page.pageSize.height
+                    ? shapeRect.maxY + 70
+                    : max(shapeRect.minY - 70, 52)
+                let barHalfWidth = min(200, max(page.pageSize.width / 2 - 8, 60))
+                shapeActionBar(shape: selectedShape, page: page)
+                    .position(x: min(max(shapeRect.midX, barHalfWidth),
+                                     max(page.pageSize.width - barHalfWidth, barHalfWidth)),
+                              y: barY)
+                    .zIndex(1003)
+            }
+
             if imagesInteractive, selectedImageIDs.count > 1 {
                 multiSelectionActionBar(page: page).position(x: page.pageSize.width / 2, y: page.pageSize.height - 30).zIndex(1000)
             }
@@ -1000,42 +1182,29 @@ struct BoardPageEditor: View {
         return nil
     }
     
-    /// الصور قابلة للنقر في وضع الكتابة فقط. أداة التحديد مخصصة
-    /// لنص خط اليد بالقلم، فلا تعترض الصور سحب التحديد.
+    /// الصور والفيديو قابلة للنقر المباشر في وضع الكتابة فقط؛ في
+    /// أداة التحديد لا تعترض سحب المنطقة، وتدخل التحديد الشامل
+    /// بمحتواها بدلاً من ذلك.
     private var imagesInteractive: Bool { tool == .none }
     
-    private func moveSelectedHandwriting(to translation: CGSize, fallbackRect: CGRect) {
-        if selectionMoveBeforeExtras == nil,
-           let document = session.document(documentID),
-           document.pages.indices.contains(pageIndex) {
-            selectionMoveBeforeExtras = document.pages[pageIndex].extras
-            selectionMoveBeforeDrawingData = document.pages[pageIndex].drawingData
-            lastSelectionMoveTranslation = .zero
-        }
-        let incremental = CGSize(width: translation.width - lastSelectionMoveTranslation.width,
-                                 height: translation.height - lastSelectionMoveTranslation.height)
-        guard hypot(incremental.width, incremental.height) >= 1 else { return }
-        let currentRect = committedSelectionRect ?? fallbackRect
-        session.moveSelection(rect: currentRect, by: incremental,
-                              documentID: documentID, pageIndex: pageIndex,
-                              recordUndo: false)
-        committedSelectionRect = currentRect.offsetBy(dx: incremental.width,
-                                                      dy: incremental.height)
-        lastSelectionMoveTranslation = translation
-    }
-
     /// تحديد منطقة بالسحب بالإصبع أو بقلم Apple Pencil.
     private func handleSelectionDrag(start: CGPoint, current: CGPoint, ended: Bool, page: BoardPageData) {
         guard tool == .select else { return }
         onInteraction?()
         selectionRectStart = start
         selectionRectCurrent = current
-        guard ended else { committedSelectionRect = nil; selectedImageIDs.removeAll(); return }
+        guard ended else { clearRegionSelection(); selectedImageIDs.removeAll(); return }
         let rect = CGRect(x: min(start.x, current.x), y: min(start.y, current.y), width: abs(current.x - start.x), height: abs(current.y - start.y))
             .intersection(page.pageSize.rect)
         selectionRectStart = nil
         selectionRectCurrent = nil
-        if !rect.isNull, rect.width >= 12, rect.height >= 12 { committedSelectionRect = rect } else { committedSelectionRect = nil }
+        if !rect.isNull, rect.width >= 12, rect.height >= 12 {
+            committedSelectionRect = rect
+            showRegionPalette = false
+            refreshRegionSummary(rect: rect)
+        } else {
+            clearRegionSelection()
+        }
     }
     
     private var liveSelectionRect: CGRect? {
@@ -1416,39 +1585,228 @@ struct BoardPageEditor: View {
         return rect
     }
     
+    /// شريط إجراءات عائم قرب التحديد (لا زر علوي): لون/نسخ/قص/
+    /// اقتصاص صورة/لصق/حذف، وصف ألوان يفتح من زر اللون. التحجيم
+    /// بالمقابض الزرقاء على المستطيل نفسه.
     private func regionActionBar(rect: CGRect, page: BoardPageData) -> some View {
-        let summary = session.selectionSummary(rect: rect, documentID: documentID, pageIndex: pageIndex)
-        let total = summary.strokes
-        return HStack(spacing: 4) {
-            if total > 0 {
-                Text("\(total)").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.horizontal, 4)
-                regionButton(systemName: "scissors", title: "قص") {
-                    session.cutSelection(rect: rect, documentID: documentID, pageIndex: pageIndex)
-                    committedSelectionRect = nil; selectedImageIDs.removeAll()
+        let summary = regionSummary ?? session.regionSelectionSummary(
+            rect: rect, documentID: documentID, pageIndex: pageIndex)
+        let singleImage = summary.singleImageID.flatMap { id in
+            page.extras.images.first(where: { $0.id == id })
+        }
+        let cropToRegionAvailable: Bool = {
+            guard let singleImage, abs(sin(singleImage.rotation)) < 0.01
+            else { return false }
+            let intersection = singleImage.rect.intersection(rect)
+            return !intersection.isNull
+                && intersection.width >= 12 && intersection.height >= 12
+                && (intersection.width < singleImage.rect.width - 1
+                    || intersection.height < singleImage.rect.height - 1)
+        }()
+        return VStack(spacing: 2) {
+            HStack(spacing: 2) {
+                if summary.total > 0 {
+                    Text("\(summary.total)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
                 }
-                regionButton(systemName: "doc.on.doc", title: "نسخ") {
-                    _ = session.copySelection(rect: rect, documentID: documentID, pageIndex: pageIndex)
+                if summary.hasColorable {
+                    regionButton(systemName: "paintpalette", title: "لون") {
+                        showRegionPalette.toggle()
+                    }
                 }
-                regionButton(systemName: "trash", title: "حذف") {
-                    session.deleteSelection(rect: rect, documentID: documentID, pageIndex: pageIndex)
-                    committedSelectionRect = nil; selectedImageIDs.removeAll()
+                if summary.total > 0 {
+                    regionButton(systemName: "doc.on.doc", title: "نسخ") {
+                        if session.regionSelectionCopy(
+                            rect: rect, documentID: documentID,
+                            pageIndex: pageIndex) {
+                            reportMessage("نُسخ التحديد.")
+                        }
+                    }
+                    regionButton(systemName: "scissors", title: "قص") {
+                        if session.regionSelectionCut(
+                            rect: rect, documentID: documentID,
+                            pageIndex: pageIndex) {
+                            clearRegionSelection()
+                            selectedImageIDs.removeAll()
+                        }
+                    }
                 }
-                Divider().frame(height: 22)
+                if let singleImage {
+                    regionButton(systemName: "crop", title: "اقتصاص") {
+                        cropTarget = singleImage
+                    }
+                    if cropToRegionAvailable {
+                        regionButton(systemName: "crop.rotate",
+                                     title: "للتحديد") {
+                            if session.regionSelectionCropImageToRect(
+                                imageID: singleImage.id, rect: rect,
+                                documentID: documentID,
+                                pageIndex: pageIndex) {
+                                refreshRegionSummary(rect: rect)
+                            }
+                        }
+                    }
+                }
+                if session.regionSelectionClipboardAvailable {
+                    regionButton(systemName: "doc.on.clipboard",
+                                 title: "لصق") {
+                        if let pasted = session.regionSelectionPaste(
+                            documentID: documentID, pageIndex: pageIndex) {
+                            committedSelectionRect = pasted
+                            showRegionPalette = false
+                            refreshRegionSummary(rect: pasted)
+                        }
+                    }
+                }
+                if summary.total > 0 {
+                    regionButton(systemName: "trash", title: "حذف") {
+                        session.regionSelectionDelete(
+                            rect: rect, documentID: documentID,
+                            pageIndex: pageIndex)
+                        clearRegionSelection()
+                        selectedImageIDs.removeAll()
+                    }
+                }
+                regionButton(systemName: "xmark", title: "إلغاء") {
+                    clearRegionSelection()
+                    selectedImageIDs.removeAll()
+                }
             }
-            if session.selectionClipboard != nil {
-                regionButton(systemName: "doc.on.clipboard", title: "لصق") {
-                    _ = session.pasteSelection(documentID: documentID, pageIndex: pageIndex)
+            if showRegionPalette, summary.hasColorable {
+                HStack(spacing: 0) {
+                    ForEach(SelectionPalette.colors.indices,
+                            id: \.self) { index in
+                        let entry = SelectionPalette.colors[index]
+                        SelectionColorSwatch(color: entry.color) {
+                            session.regionSelectionRecolor(
+                                rect: rect, color: entry.color,
+                                documentID: documentID, pageIndex: pageIndex)
+                        }
+                        .accessibilityLabel("لون \(entry.name)")
+                    }
                 }
-                Divider().frame(height: 22)
             }
-            regionButton(systemName: "xmark", title: "إلغاء") { committedSelectionRect = nil; selectedImageIDs.removeAll() }
-        }.padding(.horizontal, 8).padding(.vertical, 4).background(RoundedRectangle(cornerRadius: 12).fill(Color(uiColor: .systemBackground)).shadow(color: .black.opacity(0.18), radius: 8, y: 3))
+        }
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(RoundedRectangle(cornerRadius: 12)
+            .fill(Color(uiColor: .systemBackground))
+            .shadow(color: .black.opacity(0.18), radius: 8, y: 3))
     }
-    
+
     private func regionButton(systemName: String, title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) { VStack(spacing: 1) { Image(systemName: systemName).font(.system(size: 16, weight: .medium)); Text(title).font(.system(size: 10, weight: .medium)) }.frame(width: 48, height: 38).contentShape(Rectangle()) }.buttonStyle(.plain)
     }
     
+    /// قائمة عائمة صغيرة عند تحديد شكل: لون حد/تعبئة، تكرار، حذف.
+    /// تظهر قرب الشكل نفسه ولا أي زر في شريط علوي.
+    private func shapeActionBar(shape: BoardShapeObject,
+                                page: BoardPageData) -> some View {
+        VStack(spacing: 2) {
+            HStack(spacing: 6) {
+                shapeColorTargetButton(title: "الحد", fill: false)
+                shapeColorTargetButton(title: "التعبئة", fill: true)
+                Divider().frame(height: 22)
+                actionButton(systemName: "doc.on.doc", label: "تكرار الشكل") {
+                    if let newID = session.shapeDuplicate(
+                        id: shape.id, documentID: documentID,
+                        pageIndex: pageIndex) {
+                        selectedShapeID = newID
+                    }
+                }
+                actionButton(systemName: "trash", label: "حذف الشكل",
+                             tint: .red) {
+                    session.deleteShape(id: shape.id,
+                                        documentID: documentID,
+                                        pageIndex: pageIndex)
+                    selectedShapeID = nil
+                }
+                actionButton(systemName: "xmark", label: "إلغاء تحديد الشكل") {
+                    selectedShapeID = nil
+                }
+            }
+            HStack(spacing: 0) {
+                if shapeFillColorTarget {
+                    Button {
+                        session.shapeSetFillColor(
+                            id: shape.id, color: nil,
+                            documentID: documentID, pageIndex: pageIndex)
+                    } label: {
+                        ZStack {
+                            Circle().fill(Color.white)
+                                .overlay(Circle().stroke(
+                                    Color.primary.opacity(0.3), lineWidth: 1))
+                            Image(systemName: "slash.circle")
+                                .font(.system(size: 20))
+                                .foregroundStyle(Color.red)
+                            if isShapeFillClear(shape) {
+                                Circle().stroke(PagesTheme.selection,
+                                                lineWidth: 2.5).padding(-3)
+                            }
+                        }
+                        .frame(width: 28, height: 28)
+                        .frame(width: 36, height: 40)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("بلا تعبئة")
+                }
+                ForEach(SelectionPalette.colors.indices,
+                        id: \.self) { index in
+                    let entry = SelectionPalette.colors[index]
+                    SelectionColorSwatch(
+                        color: entry.color,
+                        selected: isShapeColorSelected(shape, entry.color)
+                    ) {
+                        if shapeFillColorTarget {
+                            session.shapeSetFillColor(
+                                id: shape.id, color: entry.color,
+                                documentID: documentID, pageIndex: pageIndex)
+                        } else {
+                            session.shapeSetStrokeColor(
+                                id: shape.id, color: entry.color,
+                                documentID: documentID, pageIndex: pageIndex)
+                        }
+                    }
+                    .accessibilityLabel("لون \(entry.name)")
+                }
+            }
+        }
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(RoundedRectangle(cornerRadius: 12)
+            .fill(Color(uiColor: .systemBackground))
+            .shadow(color: .black.opacity(0.18), radius: 8, y: 3))
+    }
+
+    private func shapeColorTargetButton(title: String,
+                                        fill: Bool) -> some View {
+        let selected = shapeFillColorTarget == fill
+        return Button(title) { shapeFillColorTarget = fill }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(selected ? Color.white : Color.primary)
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(Capsule().fill(
+                selected ? PagesTheme.accent : Color.clear))
+            .buttonStyle(.plain)
+    }
+
+    private func isShapeFillClear(_ shape: BoardShapeObject) -> Bool {
+        guard let hex = shape.fillHex, let color = UIColor(hex: hex)
+        else { return false }
+        return color.rgbaComponents[3] < 0.01
+    }
+
+    private func isShapeColorSelected(_ shape: BoardShapeObject,
+                                      _ color: UIColor) -> Bool {
+        let hex = shapeFillColorTarget ? shape.fillHex : shape.strokeHex
+        guard let hex, let current = UIColor(hex: hex) else { return false }
+        let a = current.rgbaComponents
+        let b = color.rgbaComponents
+        return abs(a[0] - b[0]) < 0.02 && abs(a[1] - b[1]) < 0.02
+            && abs(a[2] - b[2]) < 0.02 && a[3] > 0.01
+    }
+
     private enum CaptureAction { case share, copy, insert }
     
     private func captureRegion(_ rect: CGRect, action: CaptureAction) {
@@ -1456,7 +1814,7 @@ struct BoardPageEditor: View {
         switch action {
         case .share: let url = FileManager.default.temporaryDirectory.appendingPathComponent("CivilBoard-\(Int(Date().timeIntervalSince1970))").appendingPathExtension("png"); try? data.write(to: url, options: .atomic); capturedImage = CapturedImage(image: image, url: url)
         case .copy: UIPasteboard.general.setItems([["public.png": data]], options: [:])
-        case .insert: session.addImage(image, documentID: documentID, pageIndex: pageIndex); committedSelectionRect = nil
+        case .insert: session.addImage(image, documentID: documentID, pageIndex: pageIndex); clearRegionSelection()
         }
     }
     
@@ -1505,7 +1863,16 @@ struct BoardPageEditor: View {
     }
     
     private func normalizePageIndex() { guard let document = session.document(documentID), !document.pages.isEmpty else { return }; let normalized = min(max(pageIndex, 0), document.pages.count - 1); if pageIndex != normalized { pageIndex = normalized } }
-    private func handleDeleteSelectionRequest() { guard deleteSelectionRequest != lastDeleteSelectionRequest else { return }; lastDeleteSelectionRequest = deleteSelectionRequest; guard tool == .select else { return }; if let rect = committedSelectionRect { session.deleteSelection(rect: rect, documentID: documentID, pageIndex: pageIndex); committedSelectionRect = nil }; selectedImageIDs.removeAll() }
+    private func handleDeleteSelectionRequest() {
+        guard deleteSelectionRequest != lastDeleteSelectionRequest else { return }
+        lastDeleteSelectionRequest = deleteSelectionRequest
+        guard tool == .select else { return }
+        if let rect = committedSelectionRect {
+            session.regionSelectionDelete(rect: rect, documentID: documentID, pageIndex: pageIndex)
+            clearRegionSelection()
+        }
+        selectedImageIDs.removeAll()
+    }
 }
 
 struct CapturedImage: Identifiable { let id = UUID(); let image: UIImage; let url: URL }
@@ -1559,7 +1926,9 @@ struct BoardShapeView: View {
             let stroke = shape.strokeHex.flatMap { UIColor(hex: $0) }.map { Color(uiColor: $0) } ?? Color.black
             let fill = shape.fillHex.flatMap { UIColor(hex: $0) }.map { Color(uiColor: $0) } ?? Color.gray.opacity(0.18)
             ZStack {
-                Self.path(kind: shape.kind, in: rect).fill(fill)
+                if shape.kind != .line {
+                    Self.path(kind: shape.kind, in: rect).fill(fill)
+                }
                 Self.path(kind: shape.kind, in: rect).stroke(stroke, lineWidth: 2)
                 if shape.kind == .cube || shape.kind == .cylinder || shape.kind == .cone || shape.kind == .sphere || shape.kind == .pyramid {
                     Self.detailPath(kind: shape.kind, in: rect).stroke(stroke.opacity(0.7), lineWidth: 1.2)
@@ -1729,7 +2098,7 @@ struct BoardTableView: View {
                         let isEditing = editingRow == row && editingCol == col
                         let value = isEditing ? editingDraft + "▏" : ((row < table.cells.count && col < table.cells[row].count) ? table.cells[row][col] : "")
                         Text(value)
-                            .font(.custom(isBoldCell(row: row, col: col) ? "TimesNewRomanPS-BoldMT" : "TimesNewRomanPSMT", size: table.fontSize))
+                            .font(.system(size: table.fontSize, weight: isBoldCell(row: row, col: col) ? .bold : .regular))
                             .foregroundStyle(textColor)
                             .lineSpacing(table.fontSize * (table.lineSpacing - 1))
                             .multilineTextAlignment(.center)
@@ -1887,7 +2256,7 @@ struct BoardTableEditorView: View {
                             ForEach(0..<table.columnCount, id: \.self) { col in
                                 TextField(columnLetter(col), text: cellBinding(row: row, col: col))
                                     .textFieldStyle(.roundedBorder)
-                                    .font(.custom("TimesNewRomanPSMT", size: table.fontSize))
+                                    .font(.system(size: table.fontSize))
                                     .multilineTextAlignment(.center)
                             }
                         }

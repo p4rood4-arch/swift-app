@@ -414,16 +414,81 @@ final class EditorSession: ObservableObject {
         return addPage(to: documentID, after: index, page: page)
     }
 
+    /// حذف صفحة بنقلها إلى سلة المستند المحفوظة (الأحدث أولاً) مع
+    /// موضعها الأصلي وتاريخ الحذف، فتبقى قابلة للاسترجاع بعد إغلاق
+    /// التطبيق. آخر صفحة لا تُحذف أبداً حتى لا يفرغ المستند.
+    /// يعيد فهرس الصفحة التي ينبغي تحديدها بعد الحذف.
     @discardableResult
-    func deletePage(documentID: UUID, index: Int) -> Int {
-        guard let documentIndex = documentIndex(documentID), documents[documentIndex].pages.count > 1, documents[documentIndex].pages.indices.contains(index) else { return 0 }
-        documents[documentIndex].pages.remove(at: index)
+    func deletePageToTrash(documentID: UUID, index: Int) -> Int {
+        guard let documentIndex = documentIndex(documentID),
+              documents[documentIndex].pages.count > 1,
+              documents[documentIndex].pages.indices.contains(index) else {
+            // لا حذف: يبقى التحديد على فهرس صالح.
+            let count = document(documentID)?.pages.count ?? 1
+            return min(max(index, 0), max(count - 1, 0))
+        }
+        let removed = documents[documentIndex].pages.remove(at: index)
+        documents[documentIndex].trashedPages.removeAll { $0.page.id == removed.id }
+        documents[documentIndex].trashedPages.insert(
+            TrashedPage(page: removed, originalIndex: index), at: 0)
         documents[documentIndex].renumberPages()
         documents[documentIndex].modifiedAt = Date()
         pruneUndoForIndexShift(documentID: documentID)
+        clampPageIndices(documentID: documentID)
         let newIndex = min(index, documents[documentIndex].pages.count - 1)
         scheduleSave()
         return newIndex
+    }
+
+    /// توافق رجعي (MCP وغيره): الحذف صار نقلاً إلى السلة المحفوظة
+    /// بدل الإتلاف، بنفس التوقيع والقيمة المعادة.
+    @discardableResult
+    func deletePage(documentID: UUID, index: Int) -> Int {
+        deletePageToTrash(documentID: documentID, index: index)
+    }
+
+    /// استرجاع صفحة من السلة إلى موضعها الأصلي، أو أقرب موضع صالح
+    /// إن تغيّر عدد الصفحات منذ حذفها. يعيد فهرسها الجديد أو nil.
+    @discardableResult
+    func restorePage(documentID: UUID, trashedPageID: UUID) -> Int? {
+        guard let documentIndex = documentIndex(documentID),
+              let trashIndex = documents[documentIndex].trashedPages.firstIndex(where: { $0.id == trashedPageID })
+        else { return nil }
+        let item = documents[documentIndex].trashedPages.remove(at: trashIndex)
+        if let existing = documents[documentIndex].pages.firstIndex(where: { $0.id == item.page.id }) {
+            // موجودة أصلاً في المستند: لا نسخة مكررة، وتخرج من السلة.
+            documents[documentIndex].modifiedAt = Date()
+            scheduleSave()
+            return existing
+        }
+        let insertIndex = min(max(item.originalIndex, 0), documents[documentIndex].pages.count)
+        documents[documentIndex].pages.insert(item.page, at: insertIndex)
+        documents[documentIndex].renumberPages()
+        documents[documentIndex].modifiedAt = Date()
+        pruneUndoForIndexShift(documentID: documentID)
+        scheduleSave()
+        return insertIndex
+    }
+
+    /// حذف نهائي لصفحة من السلة: لا رجعة فيه، ولا يمسّ صفحات
+    /// المستند ولا ترقيمها. التأكيد الصريح مسؤولية الواجهة.
+    @discardableResult
+    func permanentlyDeleteTrashedPage(documentID: UUID, trashedPageID: UUID) -> Bool {
+        guard let documentIndex = documentIndex(documentID),
+              let trashIndex = documents[documentIndex].trashedPages.firstIndex(where: { $0.id == trashedPageID })
+        else { return false }
+        documents[documentIndex].trashedPages.remove(at: trashIndex)
+        documents[documentIndex].renumberPages()
+        documents[documentIndex].modifiedAt = Date()
+        scheduleSave()
+        return true
+    }
+
+    private func clampPageIndices(documentID: UUID) {
+        guard let document = document(documentID) else { return }
+        let last = max(document.pages.count - 1, 0)
+        if activeDocumentID == documentID { activePageIndex = min(max(activePageIndex, 0), last) }
+        if secondaryDocumentID == documentID { secondaryPageIndex = min(max(secondaryPageIndex, 0), last) }
     }
     
     private func pruneUndoForIndexShift(documentID: UUID) {
@@ -1144,7 +1209,7 @@ final class EditorSession: ObservableObject {
         guard numberRect.minY < pageSize.height else { return }
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
-        let font = UIFont(name: "Times New Roman", size: 10) ?? UIFont.systemFont(ofSize: 10)
+        let font = UIFont.systemFont(ofSize: 10)
         let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor.secondaryLabel, .paragraphStyle: paragraph]
         NSString(string: label).draw(in: numberRect, withAttributes: attributes)
     }

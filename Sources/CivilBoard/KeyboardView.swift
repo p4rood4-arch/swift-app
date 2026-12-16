@@ -248,12 +248,12 @@ struct GlobalKeyboardView: View {
                 }
                 .buttonStyle(ReactiveKeyButtonStyle())
                 Menu {
-                    Button("Times New Roman (الافتراضي)") { CustomTextView.current?.applyFontName("TimesNewRomanPSMT") }
+                    Button("خط Apple (الافتراضي)") { CustomTextView.current?.applyFontName(nil) }
+                    Button("Times New Roman") { CustomTextView.current?.applyFontName("TimesNewRomanPSMT") }
                     Button("Arial") { CustomTextView.current?.applyFontName("ArialMT") }
                     Button("Georgia") { CustomTextView.current?.applyFontName("Georgia") }
                     Button("Courier") { CustomTextView.current?.applyFontName("CourierNewPSMT") }
                     Button("Helvetica") { CustomTextView.current?.applyFontName("HelveticaNeue") }
-                    Button("الافتراضي") { CustomTextView.current?.applyFontName(nil) }
                 } label: {
                     Image(systemName: "textformat").font(.system(size: 34 * s, weight: .medium)).frame(width: 64 * s, height: 48 * s).contentShape(Rectangle())
                 }

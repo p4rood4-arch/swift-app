@@ -1,0 +1,1547 @@
+import SwiftUI
+import UIKit
+import PencilKit
+
+// MARK: - تحديد المنطقة الشامل (أشكال + تحديد مثل Pages)
+//
+// هذا الملف امتدادات/مساعدات فقط: لا يغيّر أي نموذج محفوظ ولا أي توقيع
+// قائم، فيبقى التوافق الرجعي وMCP كما هما. عمليات EditorSession هنا
+// مبنية على واجهاته الداخلية المتاحة أصلاً (performPageEdit للتراجع
+// الموحّد، recordPageEditSnapshot لخطوة تراجع واحدة بعد حركة حية،
+// documents/scheduleSave للمعاينة الحية).
+//
+// قاعدة العضوية في التحديد (موحّدة لكل العمليات: نقل/تحجيم/لون/نسخ/
+// حذف/قص): العنصر داخل التحديد إن وقع مركزه داخل المستطيل أو غطّى
+// المستطيل نصف مساحته على الأقل — نفس قاعدة ضربات الحبر القائمة.
+// الاستثناء: نص جسم الصفحة (الكيبورد/المحوَّل من خط اليد) يُحدَّد
+// بالأسطر البصرية المتقاطعة مع المستطيل، لأن صندوقه يغطي الهامش كله.
+
+/// لوحة ألوان موحّدة لشريط التحديد العائم ولقائمة لون الشكل.
+enum SelectionPalette {
+    static let colors: [(name: String, color: UIColor)] = [
+        ("أسود", .black),
+        ("أحمر", .systemRed),
+        ("برتقالي", PagesTheme.uiAccent),
+        ("أزرق", .systemBlue),
+        ("أخضر", .systemGreen),
+        ("بنفسجي", .systemPurple),
+        ("وردي", .systemPink),
+        ("بني", .systemBrown),
+        ("رمادي", .systemGray),
+        ("أبيض", .white)
+    ]
+}
+
+/// زر لون دائري صغير بأسلوب Pages (حلقة زرقاء عند الاختيار).
+struct SelectionColorSwatch: View {
+    let color: UIColor
+    var selected: Bool = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Circle()
+                .fill(Color(uiColor: color))
+                .overlay(Circle().stroke(Color.primary.opacity(0.25), lineWidth: 1))
+                .overlay {
+                    if selected {
+                        Circle().stroke(PagesTheme.selection, lineWidth: 2.5).padding(-3)
+                    }
+                }
+                .frame(width: 28, height: 28)
+                .frame(width: 36, height: 40)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// حواف مستطيل التحديد المتحركة أثناء التحجيم؛ فارغة تعني نقل الكل.
+enum RegionSelectionEdge: Hashable {
+    case left, right, top, bottom
+}
+
+/// ملخص ما داخل مستطيل التحديد من كل الأنواع (لشريط الإجراءات).
+struct RegionSelectionSummary: Equatable {
+    var strokes = 0
+    var textBoxes = 0
+    var bodyLines = 0
+    var images = 0
+    var shapes = 0
+    var tables = 0
+    var videos = 0
+    var highlights = 0
+    var anchors = 0
+    var singleImageID: UUID?
+
+    var total: Int {
+        strokes + textBoxes + bodyLines + images + shapes + tables
+            + videos + highlights + anchors
+    }
+    var isEmpty: Bool { total == 0 }
+    /// ما يمكن تلوينه: حبر/نص/شكل/جدول/هايلايتر (لا صورة/فيديو/مرساة).
+    var hasColorable: Bool {
+        strokes + textBoxes + bodyLines + shapes + tables + highlights > 0
+    }
+}
+
+/// محتوى التحديد ملتقطاً مرة واحدة من حالة الصفحة عند بدء العملية،
+/// حتى لا تتغيّر العضوية أثناء الحركة الحية نفسها.
+struct RegionSelectionContents {
+    var strokeIndices: Set<Int> = []
+    var textIDs: Set<UUID> = []
+    var imageIDs: Set<UUID> = []
+    var shapeIDs: Set<UUID> = []
+    var tableIDs: Set<UUID> = []
+    var videoIDs: Set<UUID> = []
+    var highlightIDs: Set<UUID> = []
+    var anchorIDs: Set<UUID> = []
+    /// أسطر نص جسم الصفحة المحددة (مجالات حروف + صندوق مستخرج جاهز).
+    var bodyTextID: UUID?
+    var bodyLineRanges: [NSRange] = []
+    var bodyExtractedBox: BoardText?
+
+    var isEmpty: Bool {
+        strokeIndices.isEmpty && textIDs.isEmpty && imageIDs.isEmpty
+            && shapeIDs.isEmpty && tableIDs.isEmpty && videoIDs.isEmpty
+            && highlightIDs.isEmpty && anchorIDs.isEmpty
+            && bodyLineRanges.isEmpty
+    }
+}
+
+/// لقطة بدء سحب/تحجيم التحديد: كل تحديث حي يُحسب منها من جديد
+/// (لا تراكم إزاحات)، وعند الإفلات تُسجَّل خطوة تراجع واحدة.
+struct RegionSelectionBaseline {
+    let documentID: UUID
+    let pageIndex: Int
+    let rect: CGRect
+    let page: BoardPageData
+    let contents: RegionSelectionContents
+}
+
+/// حافظة التحديد الشاملة (كل الأنواع). منفصلة عن
+/// EditorSession.selectionClipboard القديمة المخصصة للحبر/MCP؛
+/// النسخ من الواجهة يملأ الاثنتين معاً (الحبر في القديمة توافقاً).
+private struct RegionSelectionClipboardPayload {
+    var strokes: [PKStroke] = []
+    var texts: [BoardText] = []
+    var images: [BoardImage] = []
+    var shapes: [BoardShapeObject] = []
+    var tables: [BoardTableObject] = []
+    var videos: [BoardVideo] = []
+    var highlights: [Highlight] = []
+    var anchors: [AudioAnchor] = []
+    var sourceRect: CGRect = .zero
+    var isEmpty: Bool {
+        strokes.isEmpty && texts.isEmpty && images.isEmpty && shapes.isEmpty
+            && tables.isEmpty && videos.isEmpty && highlights.isEmpty
+            && anchors.isEmpty
+    }
+}
+
+/// تُلمس من طرق EditorSession المعزولة على MainActor فقط.
+private final class RegionSelectionClipboardStore {
+    static let shared = RegionSelectionClipboardStore()
+    var payload: RegionSelectionClipboardPayload?
+    var pasteCount = 0
+}
+
+extension EditorSession {
+
+    // MARK: التقاط المحتوى
+
+    func regionSelectionSummary(rect: CGRect, documentID: UUID,
+                                pageIndex: Int) -> RegionSelectionSummary {
+        guard let doc = document(documentID),
+              doc.pages.indices.contains(pageIndex) else {
+            return RegionSelectionSummary()
+        }
+        let page = doc.pages[pageIndex]
+        let contents = Self.captureRegionContents(page: page, rect: rect)
+        var summary = RegionSelectionSummary()
+        summary.strokes = contents.strokeIndices.count
+        summary.textBoxes = contents.textIDs.count
+        summary.bodyLines = contents.bodyLineRanges.count
+        summary.images = contents.imageIDs.count
+        summary.shapes = contents.shapeIDs.count
+        summary.tables = contents.tableIDs.count
+        summary.videos = contents.videoIDs.count
+        summary.highlights = contents.highlightIDs.count
+        summary.anchors = contents.anchorIDs.count
+        summary.singleImageID = contents.imageIDs.count == 1
+            ? contents.imageIDs.first : nil
+        return summary
+    }
+
+    func regionSelectionBaseline(rect: CGRect, documentID: UUID,
+                                 pageIndex: Int) -> RegionSelectionBaseline? {
+        guard let doc = document(documentID),
+              doc.pages.indices.contains(pageIndex) else { return nil }
+        let page = doc.pages[pageIndex]
+        return RegionSelectionBaseline(
+            documentID: documentID, pageIndex: pageIndex,
+            rect: rect.standardized, page: page,
+            contents: Self.captureRegionContents(page: page, rect: rect))
+    }
+
+    private static func isRegionSelected(itemRect: CGRect,
+                                         by rect: CGRect) -> Bool {
+        let item = itemRect.standardized
+        guard item.intersects(rect) else { return false }
+        if rect.contains(CGPoint(x: item.midX, y: item.midY)) { return true }
+        let overlap = item.intersection(rect)
+        guard !overlap.isNull else { return false }
+        let area = max(item.width * item.height, 0.01)
+        return overlap.width * overlap.height >= area * 0.5
+    }
+
+    private static func captureRegionContents(
+        page: BoardPageData, rect rawRect: CGRect
+    ) -> RegionSelectionContents {
+        let rect = rawRect.standardized
+        var contents = RegionSelectionContents()
+        guard rect.width > 0, rect.height > 0 else { return contents }
+
+        for (index, stroke) in page.drawing.strokes.enumerated()
+        where isRegionSelected(itemRect: stroke.renderBounds, by: rect) {
+            contents.strokeIndices.insert(index)
+        }
+        let writable = page.writableRect
+        for text in page.extras.texts {
+            let isBody = text.id == page.id || text.rect == writable
+            if isBody {
+                let lines = selectedBodyLines(body: text, page: page, rect: rect)
+                if !lines.isEmpty {
+                    contents.bodyTextID = text.id
+                    contents.bodyLineRanges = lines.map { $0.range }
+                    contents.bodyExtractedBox = extractedBodyBox(
+                        body: text, lines: lines)
+                }
+            } else if !text.text.trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty,
+                      isRegionSelected(itemRect: text.rect, by: rect) {
+                contents.textIDs.insert(text.id)
+            }
+        }
+        for image in page.extras.images
+        where isRegionSelected(itemRect: image.rect, by: rect) {
+            contents.imageIDs.insert(image.id)
+        }
+        for shape in page.extras.shapes
+        where isRegionSelected(itemRect: shape.rect, by: rect) {
+            contents.shapeIDs.insert(shape.id)
+        }
+        for table in page.extras.tables
+        where isRegionSelected(itemRect: table.rect, by: rect) {
+            contents.tableIDs.insert(table.id)
+        }
+        for video in page.extras.videos
+        where isRegionSelected(itemRect: video.rect, by: rect) {
+            contents.videoIDs.insert(video.id)
+        }
+        for highlight in page.extras.highlights
+        where isRegionSelected(itemRect: highlight.rect, by: rect) {
+            contents.highlightIDs.insert(highlight.id)
+        }
+        for anchor in page.extras.audioAnchors
+        where rect.insetBy(dx: -12, dy: -12).contains(anchor.point) {
+            contents.anchorIDs.insert(anchor.id)
+        }
+        return contents
+    }
+
+    /// أسطر جسم الصفحة البصرية (بما فيها الأسطر الملتفّة) المتقاطعة
+    /// مع التحديد، بنفس تخطيط الرسم الفعلي (TextFlow + baselineShift).
+    private static func selectedBodyLines(
+        body: BoardText, page: BoardPageData, rect: CGRect
+    ) -> [(range: NSRange, rect: CGRect)] {
+        let source = body.text as NSString
+        guard source.length > 0,
+              !body.text.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty,
+              rect.intersects(body.rect) else { return [] }
+
+        let storage = NSTextStorage(attributedString: TextFlow.attributed(
+            body.text, font: body.font, spacing: page.lineSpacing,
+            color: .black, arabic: body.isArabic,
+            alignment: body.textAlignment))
+        let container = NSTextContainer(
+            size: CGSize(width: max(body.rect.width, 1),
+                         height: CGFloat.greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        let layout = NSLayoutManager()
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        layout.ensureLayout(for: container)
+
+        let shift = TextFlow.baselineShift(font: body.font,
+                                           spacing: page.lineSpacing)
+        var result: [(range: NSRange, rect: CGRect)] = []
+        layout.enumerateLineFragments(
+            forGlyphRange: NSRange(location: 0, length: layout.numberOfGlyphs)
+        ) { _, usedRect, _, glyphRange, _ in
+            let charRange = layout.characterRange(
+                forGlyphRange: glyphRange, actualGlyphRange: nil)
+            guard charRange.location != NSNotFound, charRange.length > 0,
+                  NSMaxRange(charRange) <= source.length else { return }
+            let lineText = source.substring(with: charRange)
+            guard !lineText.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty else { return }
+            let lineRect = usedRect.offsetBy(
+                dx: body.rect.minX, dy: body.rect.minY + shift)
+            let overlap = lineRect.intersection(rect)
+            guard !overlap.isNull,
+                  overlap.height >= min(lineRect.height * 0.4, 8),
+                  overlap.width >= min(12, lineRect.width * 0.25)
+            else { return }
+            result.append((charRange, lineRect))
+        }
+        return result
+    }
+
+    /// صندوق نص عائم يحمل أسطر الجسم المحددة بنفس التنسيق،
+    /// بمعرّف ثابت طوال الحركة الحية حتى لا تتكرر النسخ.
+    private static func extractedBodyBox(
+        body: BoardText, lines: [(range: NSRange, rect: CGRect)]
+    ) -> BoardText {
+        let source = body.text as NSString
+        var pieces: [(text: String, sourceRange: NSRange, offset: Int)] = []
+        var joined = ""
+        var previousEnd: Int?
+        var previousStrippedNewline = false
+        for line in lines {
+            var range = line.range
+            // إسقاط فاصل السطر الأخير من القطعة؛ الفواصل بين القطع
+            // تُبنى هنا صراحة حتى لا تتضاعف ولا تضيع فقرة.
+            var strippedNewline = false
+            while range.length > 0,
+                  source.character(at: NSMaxRange(range) - 1) == 0x0A {
+                range.length -= 1
+                strippedNewline = true
+            }
+            guard range.length > 0 else { continue }
+            if let previousEnd {
+                // سطر ملتفّ متصل بلا فاصل يلتحم مباشرة؛ فقرة جديدة
+                // أو قفزة فوق أسطر غير محددة تفصلها \n.
+                let wrappedContinuation = range.location == previousEnd
+                    && !previousStrippedNewline
+                joined += wrappedContinuation ? "" : "\n"
+            }
+            pieces.append((source.substring(with: range), range,
+                           (joined as NSString).length))
+            joined += source.substring(with: range)
+            previousEnd = NSMaxRange(line.range)
+            previousStrippedNewline = strippedNewline
+        }
+        var runs: [TextStyleRun] = []
+        for piece in pieces {
+            for var run in body.styleRuns {
+                guard let overlap = run.range.intersection(piece.sourceRange)
+                else { continue }
+                run.location = piece.offset
+                    + (overlap.location - piece.sourceRange.location)
+                run.length = overlap.length
+                runs.append(run)
+            }
+        }
+        let union = lines.map { $0.rect }.reduce(CGRect.null) { $0.union($1) }
+        let boxRect = union.isNull
+            ? body.rect
+            : CGRect(x: union.minX, y: union.minY,
+                     width: max(union.width, 60),
+                     height: max(union.height, body.fontSize))
+        return BoardText(
+            text: joined, rect: boxRect, languageCode: body.languageCode,
+            fontSize: body.fontSize, isBold: body.isBold,
+            isItalic: body.isItalic, isUnderlined: body.isUnderlined,
+            isStrikethrough: body.isStrikethrough,
+            alignment: body.alignment,
+            forceRightToLeft: body.forceRightToLeft,
+            styleRuns: runs, fontName: body.fontName)
+    }
+
+    /// تفريغ أسطر الجسم المحددة بمسافات بنفس الطول: يبقى تخطيط
+    /// بقية النص ثابتاً (لا انسياب مفاجئ) ويظهر مكانها فارغاً.
+    private static func blankBodyLines(in page: inout BoardPageData,
+                                       contents: RegionSelectionContents) {
+        guard let bodyID = contents.bodyTextID,
+              !contents.bodyLineRanges.isEmpty,
+              let index = page.extras.texts.firstIndex(
+                where: { $0.id == bodyID }) else { return }
+        let source = page.extras.texts[index].text as NSString
+        let mutable = NSMutableString(string: page.extras.texts[index].text)
+        for range in contents.bodyLineRanges
+        where NSMaxRange(range) <= source.length {
+            for location in range.location..<NSMaxRange(range)
+            where source.character(at: location) != 0x0A {
+                mutable.replaceCharacters(
+                    in: NSRange(location: location, length: 1), with: " ")
+            }
+        }
+        page.extras.texts[index].text = mutable as String
+    }
+}
+
+// MARK: - النقل والتحجيم الحيّان
+
+extension EditorSession {
+
+    /// تطبيق تحويل التحديد (من مستطيل البداية إلى المستطيل الحالي)
+    /// على نسخة من صفحة البداية وكتابتها حياً بلا خطوة تراجع؛
+    /// التراجع يُسجَّل مرة واحدة عند الإفلات في regionSelectionFinish.
+    func regionSelectionApplyLive(baseline: RegionSelectionBaseline,
+                                  to newRect: CGRect) {
+        guard !baseline.contents.isEmpty else { return }
+        guard let di = documents.firstIndex(
+                where: { $0.id == baseline.documentID }),
+              documents[di].pages.indices.contains(baseline.pageIndex)
+        else { return }
+        documents[di].pages[baseline.pageIndex] = Self.transformedRegionPage(
+            baseline: baseline, to: newRect.standardized)
+        documents[di].modifiedAt = Date()
+        scheduleSave()
+    }
+
+    /// خطوة تراجع/حفظ واحدة بعد انتهاء سحب النقل أو التحجيم.
+    func regionSelectionFinish(baseline: RegionSelectionBaseline,
+                               actionName: String) {
+        recordPageEditSnapshot(
+            documentID: baseline.documentID, pageIndex: baseline.pageIndex,
+            beforeExtras: baseline.page.extras,
+            beforeDrawingData: baseline.page.drawingData,
+            actionName: actionName)
+    }
+
+    /// تقييد مستطيل النقل: داخل الصفحة دائماً، وإن ضمّ جدولاً بقي
+    /// الجدول داخل الهامش تماماً (القاعدة لا تُكسر بالنقل الجماعي).
+    func regionSelectionClampedMoveRect(
+        baseline: RegionSelectionBaseline, proposed: CGRect
+    ) -> CGRect {
+        let pageRect = baseline.page.pageSize.rect
+        let writable = baseline.page.writableRect
+        var dx = proposed.minX - baseline.rect.minX
+        var dy = proposed.minY - baseline.rect.minY
+        dx = min(max(dx, pageRect.minX - baseline.rect.minX),
+                 max(pageRect.maxX - baseline.rect.maxX,
+                     pageRect.minX - baseline.rect.minX))
+        dy = min(max(dy, pageRect.minY - baseline.rect.minY),
+                 max(pageRect.maxY - baseline.rect.maxY,
+                     pageRect.minY - baseline.rect.minY))
+        for table in baseline.page.extras.tables
+        where baseline.contents.tableIDs.contains(table.id) {
+            dx = min(max(dx, writable.minX - table.rect.minX),
+                     max(writable.maxX - table.rect.maxX,
+                         writable.minX - table.rect.minX))
+            dy = min(max(dy, writable.minY - table.rect.minY),
+                     max(writable.maxY - table.rect.maxY,
+                         writable.minY - table.rect.minY))
+        }
+        return baseline.rect.offsetBy(dx: dx, dy: dy)
+    }
+
+    /// تقييد مستطيل التحجيم داخل الصفحة مع حد أدنى، والجهة المقابلة ثابتة.
+    func regionSelectionClampedResizeRect(
+        baseline: RegionSelectionBaseline, proposed: CGRect
+    ) -> CGRect {
+        let pageRect = baseline.page.pageSize.rect
+        var rect = proposed.standardized
+        rect.size.width = max(rect.width, 24)
+        rect.size.height = max(rect.height, 24)
+        // الجهة التي لم تتحرك عن الأصل تبقى مثبّتة عند التقييد.
+        if abs(rect.minX - baseline.rect.minX) < 0.5 {
+            rect.size.width = min(rect.width, pageRect.maxX - rect.minX)
+        } else if abs(rect.maxX - baseline.rect.maxX) < 0.5 {
+            let maxX = rect.maxX
+            rect.origin.x = max(rect.minX, pageRect.minX)
+            rect.size.width = maxX - rect.minX
+        } else {
+            rect.origin.x = min(max(rect.minX, pageRect.minX),
+                                max(pageRect.maxX - rect.width, pageRect.minX))
+        }
+        if abs(rect.minY - baseline.rect.minY) < 0.5 {
+            rect.size.height = min(rect.height, pageRect.maxY - rect.minY)
+        } else if abs(rect.maxY - baseline.rect.maxY) < 0.5 {
+            let maxY = rect.maxY
+            rect.origin.y = max(rect.minY, pageRect.minY)
+            rect.size.height = maxY - rect.minY
+        } else {
+            rect.origin.y = min(max(rect.minY, pageRect.minY),
+                                max(pageRect.maxY - rect.height, pageRect.minY))
+        }
+        rect.size.width = max(rect.width, 1)
+        rect.size.height = max(rect.height, 1)
+        return rect
+    }
+
+    /// التصاق Pages عند القرب فقط (عتبة ٨): حواف/وسط الهامش والصفحة
+    /// والعناصر غير المحددة. تُرجع المستطيل وخطوط الإرشاد الصفراء
+    /// (عمودية/أفقية) لعرضها أثناء السحب فقط. تباعد متساوٍ غير
+    /// مشمول للتحديد الجماعي (موثّق في التقرير).
+    func regionSelectionSnappedRect(
+        proposed: CGRect, baseline: RegionSelectionBaseline,
+        movingEdges: Set<RegionSelectionEdge>
+    ) -> (rect: CGRect, verticalGuides: [CGFloat],
+          horizontalGuides: [CGFloat]) {
+        let page = baseline.page
+        let writable = page.writableRect
+        let pageRect = page.pageSize.rect
+        let threshold: CGFloat = 8
+        let contents = baseline.contents
+
+        var others: [CGRect] = []
+        others += page.extras.images
+            .filter { !contents.imageIDs.contains($0.id) }.map(\.rect)
+        others += page.extras.shapes
+            .filter { !contents.shapeIDs.contains($0.id) }.map(\.rect)
+        others += page.extras.tables
+            .filter { !contents.tableIDs.contains($0.id) }.map(\.rect)
+        others += page.extras.videos
+            .filter { !contents.videoIDs.contains($0.id) }.map(\.rect)
+
+        // (القيمة، هل هي وسط؟) — يُحترم إعداد خطوط الإرشاد في الصفحة.
+        func targets(isX: Bool) -> [(CGFloat, Bool)] {
+            var list: [(CGFloat, Bool)] = []
+            func lo(_ r: CGRect) -> CGFloat { isX ? r.minX : r.minY }
+            func hi(_ r: CGRect) -> CGFloat { isX ? r.maxX : r.maxY }
+            func mid(_ r: CGRect) -> CGFloat { isX ? r.midX : r.midY }
+            if page.guides.showEdgeGuides {
+                list += [(lo(writable), false), (hi(writable), false)]
+                for other in others {
+                    list += [(lo(other), false), (hi(other), false)]
+                }
+            }
+            if page.guides.showCenterGuides {
+                list += [(mid(pageRect), true), (mid(writable), true)]
+                for other in others { list.append((mid(other), true)) }
+            }
+            return list
+        }
+
+        var rect = proposed.standardized
+        var vertical: [CGFloat] = []
+        var horizontal: [CGFloat] = []
+
+        func snapAxis(isX: Bool) -> (delta: CGFloat, guide: CGFloat)? {
+            let minEdge: RegionSelectionEdge = isX ? .left : .top
+            let maxEdge: RegionSelectionEdge = isX ? .right : .bottom
+            let resizing = !movingEdges.isEmpty
+            let minMoving = movingEdges.contains(minEdge)
+            let maxMoving = movingEdges.contains(maxEdge)
+            if resizing && !minMoving && !maxMoving { return nil }
+            func lo(_ r: CGRect) -> CGFloat { isX ? r.minX : r.minY }
+            func hi(_ r: CGRect) -> CGFloat { isX ? r.maxX : r.maxY }
+            func mid(_ r: CGRect) -> CGFloat { isX ? r.midX : r.midY }
+            func size(_ r: CGRect) -> CGFloat { isX ? r.width : r.height }
+            let anchors: [CGFloat] = resizing
+                ? [minMoving ? lo(rect) : hi(rect)]
+                : [lo(rect), mid(rect), hi(rect)]
+            var best: (delta: CGFloat, guide: CGFloat)?
+            for (target, _) in targets(isX: isX) {
+                for anchor in anchors {
+                    let delta = target - anchor
+                    guard abs(delta) <= threshold else { continue }
+                    if resizing {
+                        let newSize = minMoving
+                            ? size(rect) - delta : size(rect) + delta
+                        guard newSize >= 24 else { continue }
+                    }
+                    if best == nil || abs(delta) < abs(best!.delta) {
+                        best = (delta, target)
+                    }
+                }
+            }
+            return best
+        }
+
+        if let snap = snapAxis(isX: true) {
+            if movingEdges.isEmpty {
+                rect.origin.x += snap.delta
+            } else if movingEdges.contains(.left) {
+                rect.origin.x += snap.delta
+                rect.size.width -= snap.delta
+            } else if movingEdges.contains(.right) {
+                rect.size.width += snap.delta
+            }
+            vertical.append(snap.guide)
+        }
+        if let snap = snapAxis(isX: false) {
+            if movingEdges.isEmpty {
+                rect.origin.y += snap.delta
+            } else if movingEdges.contains(.top) {
+                rect.origin.y += snap.delta
+                rect.size.height -= snap.delta
+            } else if movingEdges.contains(.bottom) {
+                rect.size.height += snap.delta
+            }
+            horizontal.append(snap.guide)
+        }
+        return (rect, vertical, horizontal)
+    }
+
+    /// بناء الصفحة بعد تحويل التحديد من مستطيل البداية إلى الحالي:
+    /// مواضع وأحجام العناصر تناسبياً، خط النص بمعامل الارتفاع،
+    /// وضربات الحبر بتحويل نقاطها وحجمها عند التحجيم.
+    private static func transformedRegionPage(
+        baseline: RegionSelectionBaseline, to newRect: CGRect
+    ) -> BoardPageData {
+        var page = baseline.page
+        let from = baseline.rect
+        let contents = baseline.contents
+        guard from.width > 0, from.height > 0,
+              newRect.width > 0, newRect.height > 0 else { return page }
+        let sx = newRect.width / from.width
+        let sy = newRect.height / from.height
+        let moved = abs(newRect.minX - from.minX) > 0.5
+            || abs(newRect.minY - from.minY) > 0.5
+        let scaled = abs(sx - 1) > 0.001 || abs(sy - 1) > 0.001
+        guard moved || scaled else { return page }
+
+        func mapPoint(_ point: CGPoint) -> CGPoint {
+            CGPoint(x: newRect.minX + (point.x - from.minX) * sx,
+                    y: newRect.minY + (point.y - from.minY) * sy)
+        }
+        func mapRect(_ rect: CGRect) -> CGRect {
+            let origin = mapPoint(rect.origin)
+            return CGRect(x: origin.x, y: origin.y,
+                          width: rect.width * sx,
+                          height: rect.height * sy).standardized
+        }
+        func scaleFont(_ size: CGFloat) -> CGFloat {
+            min(max(size * sy, 6), 120)
+        }
+
+        if !contents.strokeIndices.isEmpty {
+            var drawing = page.drawing
+            for index in contents.strokeIndices
+            where drawing.strokes.indices.contains(index) {
+                drawing.strokes[index] = transformedRegionStroke(
+                    drawing.strokes[index], from: from, to: newRect,
+                    sx: sx, sy: sy)
+            }
+            page.drawing = drawing
+        }
+
+        for index in page.extras.texts.indices
+        where contents.textIDs.contains(page.extras.texts[index].id) {
+            page.extras.texts[index].setRect(
+                mapRect(page.extras.texts[index].rect))
+            page.extras.texts[index].fontSize = scaleFont(
+                page.extras.texts[index].fontSize)
+            for runIndex in page.extras.texts[index].styleRuns.indices {
+                if let size = page.extras.texts[index]
+                    .styleRuns[runIndex].fontSize {
+                    page.extras.texts[index].styleRuns[runIndex]
+                        .fontSize = scaleFont(size)
+                }
+            }
+        }
+
+        // أسطر الجسم تخرج صندوقاً عائماً عند أول حركة فعلية، ويُفرَّغ
+        // مكانها في الجسم حتى لا يتضاعف النص.
+        if let box = contents.bodyExtractedBox,
+           !contents.bodyLineRanges.isEmpty {
+            blankBodyLines(in: &page, contents: contents)
+            var movedBox = box
+            movedBox.setRect(mapRect(box.rect))
+            movedBox.fontSize = scaleFont(box.fontSize)
+            for runIndex in movedBox.styleRuns.indices {
+                if let size = movedBox.styleRuns[runIndex].fontSize {
+                    movedBox.styleRuns[runIndex].fontSize = scaleFont(size)
+                }
+            }
+            page.extras.texts.append(movedBox)
+        }
+
+        for index in page.extras.images.indices
+        where contents.imageIDs.contains(page.extras.images[index].id) {
+            var rect = mapRect(page.extras.images[index].rect)
+            rect.size.width = max(rect.width, 12)
+            rect.size.height = max(rect.height, 12)
+            page.extras.images[index].setRect(rect)
+        }
+        for index in page.extras.shapes.indices
+        where contents.shapeIDs.contains(page.extras.shapes[index].id) {
+            page.extras.shapes[index].setRect(
+                mapRect(page.extras.shapes[index].rect))
+        }
+        let writable = page.writableRect
+        for index in page.extras.tables.indices
+        where contents.tableIDs.contains(page.extras.tables[index].id) {
+            var rect = mapRect(page.extras.tables[index].rect)
+            // الجدول داخل الهامش دائماً ولو تجاوز مستطيل التحديد.
+            rect.size.width = min(max(rect.width, min(80, writable.width)),
+                                  writable.width)
+            rect.size.height = min(max(rect.height, min(50, writable.height)),
+                                   writable.height)
+            rect.origin.x = min(max(rect.minX, writable.minX),
+                                max(writable.maxX - rect.width, writable.minX))
+            rect.origin.y = min(max(rect.minY, writable.minY),
+                                max(writable.maxY - rect.height, writable.minY))
+            page.extras.tables[index].x = rect.minX
+            page.extras.tables[index].y = rect.minY
+            page.extras.tables[index].w = rect.width
+            page.extras.tables[index].h = rect.height
+            page.extras.tables[index].fontSize = min(
+                max(page.extras.tables[index].fontSize * sy, 8), 48)
+        }
+        for index in page.extras.videos.indices
+        where contents.videoIDs.contains(page.extras.videos[index].id) {
+            page.extras.videos[index].setRect(
+                mapRect(page.extras.videos[index].rect))
+        }
+        for index in page.extras.highlights.indices
+        where contents.highlightIDs.contains(page.extras.highlights[index].id) {
+            page.extras.highlights[index].setRect(
+                mapRect(page.extras.highlights[index].rect))
+        }
+        let pageRect = page.pageSize.rect
+        for index in page.extras.audioAnchors.indices
+        where contents.anchorIDs.contains(page.extras.audioAnchors[index].id) {
+            let point = mapPoint(page.extras.audioAnchors[index].point)
+            page.extras.audioAnchors[index].x = min(
+                max(point.x, pageRect.minX), pageRect.maxX)
+            page.extras.audioAnchors[index].y = min(
+                max(point.y, pageRect.minY), pageRect.maxY)
+        }
+        return page
+    }
+
+    /// تحويل ضربة حبر: نقل صرف عبر transform (المسار القائم)،
+    /// وتحجيم بإعادة بناء النقاط بمقاسات متناسبة حتى يكبر سمك
+    /// الخط مع الشكل كما في لاسو Notes/Pages.
+    private static func transformedRegionStroke(
+        _ stroke: PKStroke, from: CGRect, to newRect: CGRect,
+        sx: CGFloat, sy: CGFloat
+    ) -> PKStroke {
+        if abs(sx - 1) < 0.001, abs(sy - 1) < 0.001 {
+            var moved = stroke
+            moved.transform = stroke.transform.concatenating(
+                CGAffineTransform(
+                    translationX: newRect.minX - from.minX,
+                    y: newRect.minY - from.minY))
+            return moved
+        }
+        // ضربة ذات قناع (أجزاء ممحوّة جزئياً): التحويل الأفيني يحفظ
+        // القناع ومحاذاته، بينما إعادة بناء النقاط قد تُظهر الممحوّ.
+        if stroke.mask != nil {
+            var scaled = stroke
+            let affine = CGAffineTransform(
+                translationX: -from.minX, y: -from.minY)
+                .concatenating(CGAffineTransform(scaleX: sx, y: sy))
+                .concatenating(CGAffineTransform(
+                    translationX: newRect.minX, y: newRect.minY))
+            scaled.transform = stroke.transform.concatenating(affine)
+            return scaled
+        }
+        let path = stroke.path
+        guard path.count > 0 else { return stroke }
+        let sizeScale = min(max((sx + sy) / 2, 0.2), 5)
+        func mapped(_ point: PKStrokePoint) -> PKStrokePoint {
+            let location = point.location.applying(stroke.transform)
+            return PKStrokePoint(
+                location: CGPoint(
+                    x: newRect.minX + (location.x - from.minX) * sx,
+                    y: newRect.minY + (location.y - from.minY) * sy),
+                timeOffset: point.timeOffset,
+                size: CGSize(width: max(point.size.width * sizeScale, 0.5),
+                             height: max(point.size.height * sizeScale, 0.5)),
+                opacity: point.opacity, force: point.force,
+                azimuth: point.azimuth, altitude: point.altitude)
+        }
+        var points: [PKStrokePoint] = []
+        points.reserveCapacity(path.count)
+        var previous: PKStrokePoint?
+        for index in 0..<path.count {
+            let point = mapped(path[index])
+            // تكثيف عند التكبير حتى لا تتقطع الضربة.
+            if let previous, max(sx, sy) > 1.2 {
+                let distance = hypot(point.location.x - previous.location.x,
+                                     point.location.y - previous.location.y)
+                let steps = min(max(Int(distance / 4), 1), 24)
+                if steps > 1 {
+                    for step in 1..<steps {
+                        let t = CGFloat(step) / CGFloat(steps)
+                        points.append(PKStrokePoint(
+                            location: CGPoint(
+                                x: previous.location.x
+                                    + (point.location.x - previous.location.x) * t,
+                                y: previous.location.y
+                                    + (point.location.y - previous.location.y) * t),
+                            timeOffset: previous.timeOffset
+                                + (point.timeOffset - previous.timeOffset)
+                                * TimeInterval(t),
+                            size: point.size, opacity: point.opacity,
+                            force: point.force, azimuth: point.azimuth,
+                            altitude: point.altitude))
+                    }
+                }
+            }
+            points.append(point)
+            previous = point
+        }
+        guard points.count >= 2 else { return stroke }
+        return PKStroke(
+            ink: stroke.ink,
+            path: PKStrokePath(controlPoints: points,
+                               creationDate: path.creationDate))
+    }
+}
+
+// MARK: - لون/نسخ/قص/حذف/لصق التحديد الشامل
+
+extension EditorSession {
+
+    /// تغيير لون الحبر والنص (صندوق/أسطر جسم) وحد الشكل ونص الجدول
+    /// والهايلايتر داخل التحديد، خطوة تراجع واحدة.
+    func regionSelectionRecolor(rect: CGRect, color: UIColor,
+                                documentID: UUID, pageIndex: Int) {
+        guard let doc = document(documentID),
+              doc.pages.indices.contains(pageIndex) else { return }
+        let contents = Self.captureRegionContents(
+            page: doc.pages[pageIndex], rect: rect)
+        guard !contents.isEmpty else { return }
+        let hex = color.hexString
+        performPageEdit(documentID: documentID, pageIndex: pageIndex,
+                        actionName: "تغيير لون التحديد") { page in
+            if !contents.strokeIndices.isEmpty {
+                var drawing = page.drawing
+                for index in contents.strokeIndices
+                where drawing.strokes.indices.contains(index) {
+                    let stroke = drawing.strokes[index]
+                    var recolored = stroke
+                    recolored.ink = PKInk(stroke.ink.inkType, color: color)
+                    drawing.strokes[index] = recolored
+                }
+                page.drawing = drawing
+            }
+            for index in page.extras.texts.indices
+            where contents.textIDs.contains(page.extras.texts[index].id) {
+                let length = (page.extras.texts[index].text as NSString).length
+                guard length > 0 else { continue }
+                Self.applyRegionTextColor(
+                    &page.extras.texts[index],
+                    range: NSRange(location: 0, length: length), hex: hex)
+            }
+            if let bodyID = contents.bodyTextID,
+               let index = page.extras.texts.firstIndex(
+                where: { $0.id == bodyID }) {
+                for range in contents.bodyLineRanges {
+                    Self.applyRegionTextColor(
+                        &page.extras.texts[index], range: range, hex: hex)
+                }
+            }
+            for index in page.extras.shapes.indices
+            where contents.shapeIDs.contains(page.extras.shapes[index].id) {
+                page.extras.shapes[index].strokeHex = hex
+            }
+            for index in page.extras.tables.indices
+            where contents.tableIDs.contains(page.extras.tables[index].id) {
+                page.extras.tables[index].textColorHex = hex
+            }
+            for index in page.extras.highlights.indices
+            where contents.highlightIDs.contains(
+                page.extras.highlights[index].id) {
+                page.extras.highlights[index].colorHex = hex
+            }
+        }
+    }
+
+    /// لون جزء نص عبر styleRun أخير يفوز عند الرسم، مع حذف ألوان
+    /// سابقة لنفس المجال حتى لا تتراكم المجالات عند تكرار التلوين.
+    private static func applyRegionTextColor(_ text: inout BoardText,
+                                             range: NSRange, hex: String) {
+        let length = (text.text as NSString).length
+        let clipped = NSIntersectionRange(
+            range, NSRange(location: 0, length: length))
+        guard clipped.length > 0 else { return }
+        text.styleRuns.removeAll {
+            $0.range == clipped && $0.isBold == nil && $0.isItalic == nil
+                && $0.isUnderlined == nil && $0.isStrikethrough == nil
+                && $0.fontName == nil && $0.fontSize == nil
+        }
+        text.styleRuns.append(TextStyleRun(
+            location: clipped.location, length: clipped.length,
+            colorHex: hex))
+    }
+
+    var regionSelectionClipboardAvailable: Bool {
+        RegionSelectionClipboardStore.shared.payload != nil
+            || selectionClipboard != nil
+    }
+
+    /// نسخ كل ما داخل التحديد (كل الأنواع) إلى حافظة التحديد،
+    /// والنص/الصورة المفردة إلى حافظة النظام أيضاً.
+    @discardableResult
+    func regionSelectionCopy(rect: CGRect, documentID: UUID,
+                             pageIndex: Int) -> Bool {
+        guard let doc = document(documentID),
+              doc.pages.indices.contains(pageIndex) else { return false }
+        let page = doc.pages[pageIndex]
+        let contents = Self.captureRegionContents(page: page, rect: rect)
+        guard !contents.isEmpty else { return false }
+
+        var payload = RegionSelectionClipboardPayload()
+        payload.sourceRect = rect.standardized
+        let drawing = page.drawing
+        payload.strokes = contents.strokeIndices.sorted().compactMap {
+            drawing.strokes.indices.contains($0)
+                ? drawing.strokes[$0] : nil
+        }
+        payload.texts = page.extras.texts.filter {
+            contents.textIDs.contains($0.id)
+        }
+        if let box = contents.bodyExtractedBox { payload.texts.append(box) }
+        payload.images = page.extras.images.filter {
+            contents.imageIDs.contains($0.id)
+        }
+        payload.shapes = page.extras.shapes.filter {
+            contents.shapeIDs.contains($0.id)
+        }
+        payload.tables = page.extras.tables.filter {
+            contents.tableIDs.contains($0.id)
+        }
+        payload.videos = page.extras.videos.filter {
+            contents.videoIDs.contains($0.id)
+        }
+        payload.highlights = page.extras.highlights.filter {
+            contents.highlightIDs.contains($0.id)
+        }
+        payload.anchors = page.extras.audioAnchors.filter {
+            contents.anchorIDs.contains($0.id)
+        }
+        guard !payload.isEmpty else { return false }
+        RegionSelectionClipboardStore.shared.payload = payload
+        RegionSelectionClipboardStore.shared.pasteCount = 0
+        // توافق MCP/المسار القديم: الحبر وحده في الحافظة القديمة،
+        // وتُفرَّغ إن لم يكن في النسخ حبر حتى لا يُلصق حبر قديم خطأ.
+        selectionClipboard = payload.strokes.isEmpty
+            ? nil
+            : SelectionClipboard(texts: payload.texts,
+                                 highlights: payload.highlights,
+                                 images: payload.images,
+                                 strokes: payload.strokes,
+                                 audioAnchors: payload.anchors)
+        let plainText = payload.texts.map(\.text)
+            .filter { !$0.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty }
+            .joined(separator: "\n")
+        if !plainText.isEmpty {
+            UIPasteboard.general.string = plainText
+        } else if payload.images.count == 1,
+                  let image = payload.images[0].croppedImage {
+            UIPasteboard.general.image = image
+        }
+        return true
+    }
+
+    /// حذف كل ما داخل التحديد خطوة تراجع واحدة؛ أسطر الجسم تُفرَّغ
+    /// بمسافات فيبقى تخطيط بقية النص ثابتاً.
+    func regionSelectionDelete(rect: CGRect, documentID: UUID,
+                               pageIndex: Int) {
+        guard let doc = document(documentID),
+              doc.pages.indices.contains(pageIndex) else { return }
+        let contents = Self.captureRegionContents(
+            page: doc.pages[pageIndex], rect: rect)
+        guard !contents.isEmpty else { return }
+        performPageEdit(documentID: documentID, pageIndex: pageIndex,
+                        actionName: "حذف التحديد") { page in
+            if !contents.strokeIndices.isEmpty {
+                page.drawing = PKDrawing(strokes: page.drawing.strokes
+                    .enumerated()
+                    .filter { !contents.strokeIndices.contains($0.offset) }
+                    .map(\.element))
+            }
+            Self.blankBodyLines(in: &page, contents: contents)
+            page.extras.texts.removeAll { contents.textIDs.contains($0.id) }
+            page.extras.images.removeAll { contents.imageIDs.contains($0.id) }
+            page.extras.shapes.removeAll { contents.shapeIDs.contains($0.id) }
+            page.extras.tables.removeAll { contents.tableIDs.contains($0.id) }
+            page.extras.videos.removeAll { contents.videoIDs.contains($0.id) }
+            page.extras.highlights.removeAll {
+                contents.highlightIDs.contains($0.id)
+            }
+            page.extras.audioAnchors.removeAll {
+                contents.anchorIDs.contains($0.id)
+            }
+        }
+    }
+
+    /// قص = نسخ شامل ثم حذف شامل (تراجع واحد للحذف).
+    @discardableResult
+    func regionSelectionCut(rect: CGRect, documentID: UUID,
+                            pageIndex: Int) -> Bool {
+        guard regionSelectionCopy(rect: rect, documentID: documentID,
+                                  pageIndex: pageIndex) else { return false }
+        regionSelectionDelete(rect: rect, documentID: documentID,
+                              pageIndex: pageIndex)
+        return true
+    }
+
+    /// لصق حافظة التحديد الشاملة بمعرّفات جديدة وإزاحة متزايدة،
+    /// مقيَّدة بالصفحة (والجدول بالهامش). تُرجع مستطيل الملصوق
+    /// لتحديده فوراً، أو nil عند الرجوع لحافظة الحبر القديمة (MCP).
+    @discardableResult
+    func regionSelectionPaste(documentID: UUID, pageIndex: Int) -> CGRect? {
+        let store = RegionSelectionClipboardStore.shared
+        guard let payload = store.payload, !payload.isEmpty else {
+            _ = pasteSelection(documentID: documentID, pageIndex: pageIndex)
+            return nil
+        }
+        guard let doc = document(documentID),
+              doc.pages.indices.contains(pageIndex) else { return nil }
+        let page = doc.pages[pageIndex]
+        let pageRect = page.pageSize.rect
+        let writable = page.writableRect
+        store.pasteCount += 1
+        let step = CGFloat(store.pasteCount) * 24
+        var target = payload.sourceRect.offsetBy(dx: step, dy: step)
+        target.origin.x = min(max(target.minX, pageRect.minX),
+                              max(pageRect.maxX - target.width, pageRect.minX))
+        target.origin.y = min(max(target.minY, pageRect.minY),
+                              max(pageRect.maxY - target.height, pageRect.minY))
+        let dx = target.minX - payload.sourceRect.minX
+        let dy = target.minY - payload.sourceRect.minY
+
+        performPageEdit(documentID: documentID, pageIndex: pageIndex,
+                        actionName: "لصق التحديد") { page in
+            if !payload.strokes.isEmpty {
+                var drawing = page.drawing
+                for var stroke in payload.strokes {
+                    stroke.transform = stroke.transform.concatenating(
+                        CGAffineTransform(translationX: dx, y: dy))
+                    drawing.strokes.append(stroke)
+                }
+                page.drawing = drawing
+            }
+            for var text in payload.texts {
+                text.id = UUID()
+                text.setRect(text.rect.offsetBy(dx: dx, dy: dy))
+                page.extras.texts.append(text)
+            }
+            for var image in payload.images {
+                image.id = UUID()
+                image.setRect(image.rect.offsetBy(dx: dx, dy: dy))
+                page.extras.images.append(image)
+            }
+            for var shape in payload.shapes {
+                shape.id = UUID()
+                shape.setRect(shape.rect.offsetBy(dx: dx, dy: dy))
+                page.extras.shapes.append(shape)
+            }
+            for var table in payload.tables {
+                table.id = UUID()
+                var rect = table.rect.offsetBy(dx: dx, dy: dy)
+                rect.size.width = min(rect.width, writable.width)
+                rect.size.height = min(rect.height, writable.height)
+                rect.origin.x = min(
+                    max(rect.minX, writable.minX),
+                    max(writable.maxX - rect.width, writable.minX))
+                rect.origin.y = min(
+                    max(rect.minY, writable.minY),
+                    max(writable.maxY - rect.height, writable.minY))
+                table.x = rect.minX; table.y = rect.minY
+                table.w = rect.width; table.h = rect.height
+                page.extras.tables.append(table)
+            }
+            for var video in payload.videos {
+                // نفس ملف الفيديو بمرجع جديد؛ حذف أحدهما من الصفحة
+                // لا يحذف الملف (deleteVideo يزيل المرجع فقط).
+                video.id = UUID()
+                video.setRect(video.rect.offsetBy(dx: dx, dy: dy))
+                page.extras.videos.append(video)
+            }
+            for var highlight in payload.highlights {
+                highlight.id = UUID()
+                highlight.setRect(highlight.rect.offsetBy(dx: dx, dy: dy))
+                page.extras.highlights.append(highlight)
+            }
+            for var anchor in payload.anchors {
+                anchor.id = UUID()
+                anchor.x += dx
+                anchor.y += dy
+                page.extras.audioAnchors.append(anchor)
+            }
+        }
+        return target
+    }
+}
+
+// MARK: - اقتصاص صورة داخل التحديد + لون/تكرار الشكل
+
+extension EditorSession {
+
+    /// اقتصاص صورة إلى تقاطعها مع مستطيل التحديد (غير مدمّر:
+    /// cropRect + تصغير الإطار). الصور المدوّرة تُرفض هنا لأن
+    /// التقاطع المحوري لا يطابق مظهرها؛ ورقة الاقتصاص تتولاها.
+    @discardableResult
+    func regionSelectionCropImageToRect(imageID: UUID, rect: CGRect,
+                                        documentID: UUID,
+                                        pageIndex: Int) -> Bool {
+        guard let doc = document(documentID),
+              doc.pages.indices.contains(pageIndex),
+              let image = doc.pages[pageIndex].extras.images.first(
+                where: { $0.id == imageID }),
+              abs(sin(image.rotation)) < 0.01 else { return false }
+        let intersection = image.rect.intersection(rect.standardized)
+        guard !intersection.isNull,
+              intersection.width >= 12, intersection.height >= 12,
+              intersection.width < image.rect.width - 1
+                || intersection.height < image.rect.height - 1
+        else { return false }
+        let current = image.cropRect ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        let newCrop = CGRect(
+            x: current.minX + (intersection.minX - image.rect.minX)
+                / max(image.rect.width, 1) * current.width,
+            y: current.minY + (intersection.minY - image.rect.minY)
+                / max(image.rect.height, 1) * current.height,
+            width: intersection.width / max(image.rect.width, 1)
+                * current.width,
+            height: intersection.height / max(image.rect.height, 1)
+                * current.height)
+        performPageEdit(documentID: documentID, pageIndex: pageIndex,
+                        actionName: "اقتصاص صورة لمنطقة التحديد") { page in
+            if let index = page.extras.images.firstIndex(
+                where: { $0.id == imageID }) {
+                page.extras.images[index].setRect(intersection)
+                page.extras.images[index].cropRect = newCrop
+            }
+        }
+        return true
+    }
+
+    /// اقتصاص حر: يُخبز قناع المسار في بيانات الصورة الأصلية نفسها
+    /// بشفافية (النموذج لا يحمل قناعاً)، فيبقى متوافقاً مع كل
+    /// العارضات ويبقى cropRect القائم كما هو. النقاط معيّرة ٠...١
+    /// نسبة إلى الصورة الأصلية كما تظهر في ورقة الاقتصاص.
+    @discardableResult
+    func regionSelectionApplyFreeformCrop(
+        imageID: UUID, normalizedPoints: [CGPoint],
+        documentID: UUID, pageIndex: Int
+    ) -> Bool {
+        guard normalizedPoints.count >= 3,
+              let doc = document(documentID),
+              doc.pages.indices.contains(pageIndex),
+              let image = doc.pages[pageIndex].extras.images.first(
+                where: { $0.id == imageID }),
+              let source = image.image ?? image.croppedImage else { return false }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = source.scale
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: source.size,
+                                               format: format)
+        let masked = renderer.image { _ in
+            let path = UIBezierPath()
+            for (index, point) in normalizedPoints.enumerated() {
+                let scaled = CGPoint(x: point.x * source.size.width,
+                                     y: point.y * source.size.height)
+                if index == 0 { path.move(to: scaled) }
+                else { path.addLine(to: scaled) }
+            }
+            path.close()
+            path.addClip()
+            source.draw(in: CGRect(origin: .zero, size: source.size))
+        }
+        guard let data = masked.boardPNGData() ?? masked.pngData()
+        else { return false }
+        performPageEdit(documentID: documentID, pageIndex: pageIndex,
+                        actionName: "اقتصاص حر لصورة") { page in
+            if let index = page.extras.images.firstIndex(
+                where: { $0.id == imageID }) {
+                page.extras.images[index].pngData = data
+            }
+        }
+        return true
+    }
+
+    /// لون حد الشكل المحدد (خطوة تراجع واحدة).
+    func shapeSetStrokeColor(id: UUID, color: UIColor,
+                             documentID: UUID, pageIndex: Int) {
+        performPageEdit(documentID: documentID, pageIndex: pageIndex,
+                        actionName: "لون حد الشكل") { page in
+            if let index = page.extras.shapes.firstIndex(
+                where: { $0.id == id }) {
+                page.extras.shapes[index].strokeHex = color.hexString
+            }
+        }
+    }
+
+    /// لون تعبئة الشكل بشفافية Pages؛ nil = بلا تعبئة (ألفا صفر،
+    /// يقرؤها العارض والتصدير شفافة وتبقى صالحة في MCP كـ hex).
+    func shapeSetFillColor(id: UUID, color: UIColor?,
+                           documentID: UUID, pageIndex: Int) {
+        let hex = color?.withAlphaComponent(0.35).hexString
+            ?? UIColor.clear.hexString
+        performPageEdit(documentID: documentID, pageIndex: pageIndex,
+                        actionName: "لون تعبئة الشكل") { page in
+            if let index = page.extras.shapes.firstIndex(
+                where: { $0.id == id }) {
+                page.extras.shapes[index].fillHex = hex
+            }
+        }
+    }
+
+    /// تكرار الشكل المحدد بإزاحة صغيرة داخل الصفحة.
+    @discardableResult
+    func shapeDuplicate(id: UUID, documentID: UUID,
+                        pageIndex: Int) -> UUID? {
+        guard let doc = document(documentID),
+              doc.pages.indices.contains(pageIndex),
+              let shape = doc.pages[pageIndex].extras.shapes.first(
+                where: { $0.id == id }) else { return nil }
+        let pageRect = doc.pages[pageIndex].pageSize.rect
+        var copy = shape
+        copy.id = UUID()
+        var rect = shape.rect.offsetBy(dx: 24, dy: 24)
+        rect.origin.x = min(max(rect.minX, pageRect.minX),
+                            max(pageRect.maxX - rect.width, pageRect.minX))
+        rect.origin.y = min(max(rect.minY, pageRect.minY),
+                            max(pageRect.maxY - rect.height, pageRect.minY))
+        copy.setRect(rect)
+        performPageEdit(documentID: documentID, pageIndex: pageIndex,
+                        actionName: "تكرار شكل") { page in
+            page.extras.shapes.append(copy)
+        }
+        return copy.id
+    }
+}
+
+// MARK: - ورقة اقتصاص الصورة (مستطيل بمقابض + حر بالرسم)
+
+/// اقتصاص متقن بمقابض زرقاء تُسحب مباشرة على الصورة (بدل منزلقات)،
+/// مع نسب جاهزة، ووضع حر يُرسم فيه المسار بالإصبع/القلم. كل الأزرار
+/// في الأسفل؛ لا زر علوي. المستطيل غير مدمّر (cropRect)، والحر
+/// يُخبز بشفافية في بيانات الصورة عند التطبيق.
+struct RegionImageCropView: View {
+    let image: UIImage
+    let initialCropRect: CGRect?
+    let onCancel: () -> Void
+    let onConfirmRect: (CGRect?) -> Void
+    let onConfirmFreeform: ([CGPoint]) -> Void
+
+    private enum Mode: String, CaseIterable {
+        case rectangle = "مستطيل"
+        case freeform = "حر"
+    }
+
+    @State private var mode: Mode = .rectangle
+    @State private var crop: CGRect
+    @State private var dragStartCrop: CGRect?
+    @State private var freeformPoints: [CGPoint] = [] // معيّرة ٠...١
+
+    init(image: UIImage, initialCropRect: CGRect?,
+         onCancel: @escaping () -> Void,
+         onConfirmRect: @escaping (CGRect?) -> Void,
+         onConfirmFreeform: @escaping ([CGPoint]) -> Void) {
+        self.image = image
+        self.initialCropRect = initialCropRect
+        self.onCancel = onCancel
+        self.onConfirmRect = onConfirmRect
+        self.onConfirmFreeform = onConfirmFreeform
+        let initial = (initialCropRect ?? CGRect(x: 0, y: 0, width: 1, height: 1))
+            .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        _crop = State(initialValue: initial.isNull || initial.isEmpty
+            ? CGRect(x: 0, y: 0, width: 1, height: 1) : initial)
+    }
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Text("اقتصاص الصورة")
+                .font(.headline)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Picker("وضع الاقتصاص", selection: $mode) {
+                ForEach(Mode.allCases, id: \.self) { item in
+                    Text(item.rawValue).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            GeometryReader { geo in
+                let fitted = fittedRect(for: image.size, in: geo.size)
+                ZStack {
+                    Image(uiImage: image)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: fitted.width, height: fitted.height)
+                        .position(x: fitted.midX, y: fitted.midY)
+                    if mode == .rectangle {
+                        rectangleOverlay(fitted: fitted)
+                    } else {
+                        freeformOverlay(fitted: fitted)
+                    }
+                }
+                .frame(width: geo.size.width, height: geo.size.height)
+            }
+            .background(PagesTheme.card)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+
+            if mode == .rectangle {
+                HStack(spacing: 8) {
+                    aspectButton(title: "حر") {
+                        crop = CGRect(x: 0, y: 0, width: 1, height: 1)
+                    }
+                    aspectButton(title: "1:1") { applyAspect(1) }
+                    aspectButton(title: "4:3") { applyAspect(4.0 / 3.0) }
+                    aspectButton(title: "3:2") { applyAspect(3.0 / 2.0) }
+                    aspectButton(title: "16:9") { applyAspect(16.0 / 9.0) }
+                    Spacer()
+                    Text("\(Int(crop.width * 100))٪ × \(Int(crop.height * 100))٪")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .environment(\.layoutDirection, .leftToRight)
+            } else {
+                HStack(spacing: 8) {
+                    Text(freeformPoints.count >= 3
+                         ? "أغلق المسار ثم طبّق؛ ما خارجه يصبح شفافاً."
+                         : "ارسم حول الجزء المطلوب بالإصبع أو القلم.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("إعادة الرسم") { freeformPoints = [] }
+                        .buttonStyle(.bordered)
+                        .disabled(freeformPoints.isEmpty)
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(PagesTheme.groupedBackground)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            HStack(spacing: 12) {
+                Button("إلغاء") { onCancel() }
+                    .buttonStyle(.bordered)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                Button("تطبيق") { apply() }
+                    .buttonStyle(.borderedProminent)
+                    .tint(PagesTheme.accent)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .disabled(mode == .freeform && freeformPoints.count < 3)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 12)
+            .background(PagesTheme.groupedBackground)
+        }
+        .environment(\.layoutDirection, .rightToLeft)
+    }
+
+    private func apply() {
+        switch mode {
+        case .rectangle:
+            let isFull = crop.minX <= 0.001 && crop.minY <= 0.001
+                && crop.maxX >= 0.999 && crop.maxY >= 0.999
+            onConfirmRect(isFull ? nil : crop)
+        case .freeform:
+            onConfirmFreeform(freeformPoints)
+        }
+    }
+
+    private func aspectButton(title: String,
+                              action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .font(.caption.weight(.medium))
+            .buttonStyle(.bordered)
+            .tint(PagesTheme.accent)
+    }
+
+    /// نسبة عرض/ارتفاع بالبكسل حول مركز الاقتصاص الحالي.
+    private func applyAspect(_ aspect: CGFloat) {
+        guard image.size.width > 0, image.size.height > 0 else { return }
+        // crop.width/crop.height اللازمة لنسبة بكسل aspect.
+        let normalizedRatio = aspect * image.size.height / image.size.width
+        var width = crop.width
+        var height = width / max(normalizedRatio, 0.01)
+        if height > 1 {
+            height = 1
+            width = height * normalizedRatio
+        }
+        if width > 1 {
+            width = 1
+            height = width / max(normalizedRatio, 0.01)
+        }
+        let center = CGPoint(x: crop.midX, y: crop.midY)
+        crop = CGRect(
+            x: min(max(center.x - width / 2, 0), 1 - width),
+            y: min(max(center.y - height / 2, 0), 1 - height),
+            width: width, height: height)
+    }
+
+    private func fittedRect(for imageSize: CGSize,
+                            in bounds: CGSize) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0 else {
+            return CGRect(origin: .zero, size: bounds)
+        }
+        let scale = min(bounds.width / imageSize.width,
+                        bounds.height / imageSize.height)
+        let width = imageSize.width * scale
+        let height = imageSize.height * scale
+        return CGRect(x: (bounds.width - width) / 2,
+                      y: (bounds.height - height) / 2,
+                      width: width, height: height)
+    }
+
+    // MARK: مستطيل
+
+    @ViewBuilder
+    private func rectangleOverlay(fitted: CGRect) -> some View {
+        let inner = CGRect(
+            x: fitted.minX + fitted.width * crop.minX,
+            y: fitted.minY + fitted.height * crop.minY,
+            width: fitted.width * crop.width,
+            height: fitted.height * crop.height)
+        Path { path in
+            path.addRect(fitted)
+            path.addRect(inner)
+        }
+        .fill(Color.black.opacity(0.45), style: FillStyle(eoFill: true))
+        .allowsHitTesting(false)
+        // شبكة أثلاث داخل الاقتصاص.
+        Path { path in
+            for fraction in [1.0 / 3.0, 2.0 / 3.0] {
+                path.move(to: CGPoint(
+                    x: inner.minX + inner.width * CGFloat(fraction),
+                    y: inner.minY))
+                path.addLine(to: CGPoint(
+                    x: inner.minX + inner.width * CGFloat(fraction),
+                    y: inner.maxY))
+                path.move(to: CGPoint(
+                    x: inner.minX,
+                    y: inner.minY + inner.height * CGFloat(fraction)))
+                path.addLine(to: CGPoint(
+                    x: inner.maxX,
+                    y: inner.minY + inner.height * CGFloat(fraction)))
+            }
+        }
+        .stroke(Color.white.opacity(0.55), lineWidth: 0.75)
+        .allowsHitTesting(false)
+        Rectangle()
+            .stroke(PagesTheme.selection, lineWidth: 2)
+            .frame(width: inner.width, height: inner.height)
+            .position(x: inner.midX, y: inner.midY)
+            .allowsHitTesting(false)
+        // سحب جسم الاقتصاص لنقله، والمقابض الثمانية لتحجيمه.
+        Color.clear
+            .frame(width: inner.width, height: inner.height)
+            .contentShape(Rectangle())
+            .position(x: inner.midX, y: inner.midY)
+            .gesture(cropDragGesture(fitted: fitted, handle: nil))
+        ForEach(0..<8, id: \.self) { handle in
+            let fractions: [(CGFloat, CGFloat)] = [
+                (0, 0), (0.5, 0), (1, 0), (1, 0.5),
+                (1, 1), (0.5, 1), (0, 1), (0, 0.5)
+            ]
+            let fraction = fractions[handle]
+            Circle()
+                .fill(Color.white)
+                .overlay(Circle().stroke(PagesTheme.selection, lineWidth: 2))
+                .frame(width: 20, height: 20)
+                .frame(width: 40, height: 40)
+                .contentShape(Rectangle())
+                .position(x: inner.minX + fraction.0 * inner.width,
+                          y: inner.minY + fraction.1 * inner.height)
+                .highPriorityGesture(
+                    cropDragGesture(fitted: fitted, handle: handle))
+                .accessibilityLabel("مقبض اقتصاص")
+        }
+    }
+
+    /// handle nil = نقل الجسم؛ غير ذلك مقبض زاوية/منتصف ضلع
+    /// والجهة المقابلة ثابتة وحد أدنى ٥٪ من الصورة.
+    private func cropDragGesture(fitted: CGRect,
+                                 handle: Int?) -> some Gesture {
+        DragGesture(minimumDistance: 1)
+            .onChanged { value in
+                if dragStartCrop == nil { dragStartCrop = crop }
+                guard let start = dragStartCrop,
+                      fitted.width > 0, fitted.height > 0 else { return }
+                let dx = value.translation.width / fitted.width
+                let dy = value.translation.height / fitted.height
+                let minimum: CGFloat = 0.05
+                guard let handle else {
+                    crop = CGRect(
+                        x: min(max(start.minX + dx, 0), 1 - start.width),
+                        y: min(max(start.minY + dy, 0), 1 - start.height),
+                        width: start.width, height: start.height)
+                    return
+                }
+                let fractions: [(CGFloat, CGFloat)] = [
+                    (0, 0), (0.5, 0), (1, 0), (1, 0.5),
+                    (1, 1), (0.5, 1), (0, 1), (0, 0.5)
+                ]
+                let fraction = fractions[handle]
+                var minX = start.minX, maxX = start.maxX
+                var minY = start.minY, maxY = start.maxY
+                if fraction.0 == 0 { minX = min(max(start.minX + dx, 0),
+                                                 start.maxX - minimum) }
+                if fraction.0 == 1 { maxX = max(min(start.maxX + dx, 1),
+                                                 start.minX + minimum) }
+                if fraction.1 == 0 { minY = min(max(start.minY + dy, 0),
+                                                 start.maxY - minimum) }
+                if fraction.1 == 1 { maxY = max(min(start.maxY + dy, 1),
+                                                 start.minY + minimum) }
+                crop = CGRect(x: minX, y: minY,
+                              width: maxX - minX, height: maxY - minY)
+            }
+            .onEnded { _ in dragStartCrop = nil }
+    }
+
+    // MARK: حر
+
+    @ViewBuilder
+    private func freeformOverlay(fitted: CGRect) -> some View {
+        if freeformPoints.count >= 2 {
+            Path { path in
+                for (index, point) in freeformPoints.enumerated() {
+                    let scaled = CGPoint(
+                        x: fitted.minX + point.x * fitted.width,
+                        y: fitted.minY + point.y * fitted.height)
+                    if index == 0 { path.move(to: scaled) }
+                    else { path.addLine(to: scaled) }
+                }
+                if freeformPoints.count >= 3 { path.closeSubpath() }
+            }
+            .fill(PagesTheme.selection.opacity(0.18))
+            .overlay {
+                Path { path in
+                    for (index, point) in freeformPoints.enumerated() {
+                        let scaled = CGPoint(
+                            x: fitted.minX + point.x * fitted.width,
+                            y: fitted.minY + point.y * fitted.height)
+                        if index == 0 { path.move(to: scaled) }
+                        else { path.addLine(to: scaled) }
+                    }
+                    if freeformPoints.count >= 3 { path.closeSubpath() }
+                }
+                .stroke(PagesTheme.selection,
+                        style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+            }
+            .allowsHitTesting(false)
+        }
+        Color.clear
+            .frame(width: fitted.width, height: fitted.height)
+            .contentShape(Rectangle())
+            .position(x: fitted.midX, y: fitted.midY)
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        // location نسبة إلى إطار اللمس نفسه (حجم fitted).
+                        let normalized = CGPoint(
+                            x: min(max(value.location.x
+                                       / max(fitted.width, 1), 0), 1),
+                            y: min(max(value.location.y
+                                       / max(fitted.height, 1), 0), 1))
+                        if let last = freeformPoints.last,
+                           hypot(normalized.x - last.x,
+                                 normalized.y - last.y) < 0.004 {
+                            return
+                        }
+                        if value.translation == .zero {
+                            freeformPoints = [normalized]
+                        } else {
+                            freeformPoints.append(normalized)
+                        }
+                    })
+    }
+}
