@@ -1,4 +1,5 @@
 // Board support: shape detection and canvas helpers shared by the CivilBoard editor.
+// CI retry after macOS runner acquisition failure.
 import SwiftUI
 import UIKit
 import PencilKit
