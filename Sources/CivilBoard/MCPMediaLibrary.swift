@@ -609,7 +609,6 @@ struct LessonVideosSection: View {
             }
         }
         .onAppear { reload() }
-        .id(refreshToken)
         .sheet(isPresented: $showShareSheet) {
             if let shareURL { PageListShareSheet(items: [shareURL]) }
         }
@@ -630,8 +629,10 @@ struct LessonVideosSection: View {
             Text(url.lastPathComponent)
                 .font(.subheadline)
                 .lineLimit(1)
-            Spacer()
+                .truncationMode(.middle)
+            Spacer(minLength: 0)
         }
+        .frame(height: 44)
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
             if !inTrash {
                 Button {

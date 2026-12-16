@@ -176,11 +176,20 @@ final class PointerController: ObservableObject {
         selectionRect = CGRect(x: minX, y: start.y - selectionHeight / 2, width: width, height: selectionHeight)
     }
 
-    func endSelection() { selectionStart = nil }
+    /// انتهاء السحب ينهي التحديد فوراً: لا إطار أزرق عالق
+    /// بعد الإفلات، ولا وضع تحديد يبقى مفعّلاً بالخفاء.
+    func endSelection() {
+        selectionRect = nil
+        selectionStart = nil
+        selectionMode = false
+        isSelecting = false
+    }
 
     func clearSelection() {
         selectionRect = nil
         selectionStart = nil
+        selectionMode = false
+        isSelecting = false
     }
 }
 
@@ -250,18 +259,14 @@ struct MousePointerOverlay: View {
                                     }
                                 }
                             }
-                            .onEnded { value in
+                            .onEnded { _ in
                                 if controller.isDragging {
-                                    if controller.selectionMode && controller.isSelecting {
-                                        controller.endSelection()
-                                    }
+                                    // الإطار يختفي فور الإفلات.
+                                    controller.endSelection()
+                                } else if controller.selectionMode {
+                                    controller.clearSelection()
                                 } else {
-                                    if controller.selectionMode {
-                                        controller.clearSelection()
-                                        controller.selectionMode = false
-                                    } else {
-                                        controller.selectionMode = true
-                                    }
+                                    controller.selectionMode = true
                                 }
                                 controller.isDragging = false
                                 controller.isSelecting = false
@@ -277,6 +282,11 @@ struct MousePointerOverlay: View {
                     .onChange(of: geo.size) { _, newSize in
                         controller.mousePointerSize = mousePointerSize
                         controller.pageBounds = CGRect(origin: .zero, size: newSize)
+                    }
+                    .onDisappear {
+                        controller.clearSelection()
+                        controller.clearLaser()
+                        controller.isDragging = false
                     }
 
                 // أثر الليزر المتلاشي تحت السهم: يُعاد رسمه مع الوقت
@@ -295,10 +305,27 @@ struct MousePointerOverlay: View {
 
                 if let rect = controller.selectionRect, rect.width > 0.5 {
                     Rectangle()
-                        .fill(windowsBlue.opacity(0.35))
+                        .fill(windowsBlue.opacity(0.18))
+                        .overlay(Rectangle().stroke(windowsBlue,
+                                                    lineWidth: 1))
                         .frame(width: rect.width, height: rect.height)
                         .offset(x: rect.minX, y: rect.minY)
                         .allowsHitTesting(false)
+                }
+
+                if controller.selectionMode {
+                    Circle()
+                        .stroke(windowsBlue, lineWidth: 1.5)
+                        .frame(width: mousePointerSize * 0.9,
+                               height: mousePointerSize * 0.9)
+                        .offset(
+                            x: controller.pointerLocation.x
+                                - mousePointerSize * 0.55,
+                            y: controller.pointerLocation.y
+                                - mousePointerSize * 1.5
+                        )
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
 
                 CursorShapeView(size: mousePointerSize)

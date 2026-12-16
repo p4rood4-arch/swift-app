@@ -348,7 +348,9 @@ enum StrokeEraser {
         
         for point in points {
             let world = point.location.applying(transform)
-            let reach = max(point.size.width, point.size.height) * 0.25
+            // نصف قطر الحبر لا ربعه: نقطة مركزها خارج المربع بقليل
+            // وحبرها داخله كانت تبقى بقية مرئية على حافة المسحة.
+            let reach = max(point.size.width, point.size.height) * 0.5
             let hit = rects.contains { $0.insetBy(dx: -reach, dy: -reach).contains(world) }
             if hit {
                 touched = true
@@ -362,6 +364,13 @@ enum StrokeEraser {
         
         return runs.compactMap { run in
             guard run.count >= 2 else { return nil }
+            // فتات حبر قصير جداً على حافة المربع لا يبقى نقطة يتيمة.
+            var length: CGFloat = 0
+            for i in 1..<run.count {
+                length += hypot(run[i].location.x - run[i - 1].location.x,
+                                run[i].location.y - run[i - 1].location.y)
+            }
+            guard length >= 2.5 else { return nil }
             let path = PKStrokePath(controlPoints: run, creationDate: stroke.path.creationDate)
             return PKStroke(ink: stroke.ink, path: path, transform: transform, mask: stroke.mask)
         }
@@ -945,7 +954,9 @@ final class BoardCanvasHostView: UIView {
     let backgroundView = BackgroundView()
     let hiddenTextLayer = HiddenTextLayerView()
     private var hiddenOCRKey: String?
-    let liveHighlightView = UIView()
+    /// معاينة الهايلايتر الحية: شريط يتبع مسار الحركة نفسه (لا
+    /// مستطيل من نقطة البدء للحالية)، ويختفي فور رفع القلم/الإصبع.
+    let liveHighlightLayer = CAShapeLayer()
     let canvasView = ClippedCanvasView()
     let shapeHandles = ShapeHandlesOverlay()
     let eraserCursorView = UIView()
@@ -988,8 +999,10 @@ final class BoardCanvasHostView: UIView {
         hiddenTextLayer.frame = currentPageSize.rect
         hiddenTextLayer.pageSize = currentPageSize
         
-        liveHighlightView.isHidden = true
-        liveHighlightView.isUserInteractionEnabled = false
+        liveHighlightLayer.isHidden = true
+        liveHighlightLayer.fillColor = UIColor.clear.cgColor
+        liveHighlightLayer.lineCap = .round
+        liveHighlightLayer.lineJoin = .round
         
         canvasView.frame = currentPageSize.rect
         canvasView.backgroundColor = .clear
@@ -1021,8 +1034,9 @@ final class BoardCanvasHostView: UIView {
         addSubview(previewImageView)
         addSubview(backgroundView)
         addSubview(hiddenTextLayer)
-        addSubview(liveHighlightView)
         addSubview(canvasView)
+        // فوق خلفية الصفحة ونصها المطبوع، وتحت حبر القلم.
+        layer.insertSublayer(liveHighlightLayer, below: canvasView.layer)
         addSubview(shapeHandles)
         addSubview(eraserCursorView)
     }
@@ -1152,6 +1166,8 @@ final class BoardCanvasHostView: UIView {
         canvasView.contentSize = pageSize.cgSize
         canvasView.contentOffset = .zero
         shapeHandles.frame = pageSize.rect
+        liveHighlightLayer.frame = pageSize.rect
+        hideToolCursors()
         
         setNeedsLayout()
     }
@@ -1199,8 +1215,44 @@ final class BoardCanvasHostView: UIView {
         eraserCursorView.frame = CGRect(x: point.x - side / 2, y: point.y - side / 2, width: side, height: side)
         eraserCursorView.isHidden = false
     }
-    
+
     func hideEraser() { eraserCursorView.isHidden = true }
+
+    /// شريط هايلايتر حي يتبع نقاط الحركة باتجاهها، بعرض الأداة.
+    func showLiveHighlight(points: [CGPoint], width: CGFloat, color: UIColor) {
+        guard points.count >= 2 else { hideLiveHighlight(); return }
+        let path = UIBezierPath()
+        path.move(to: points[0])
+        for point in points.dropFirst() { path.addLine(to: point) }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        liveHighlightLayer.frame = currentPageSize.rect
+        liveHighlightLayer.path = path.cgPath
+        liveHighlightLayer.strokeColor = color.withAlphaComponent(0.34).cgColor
+        liveHighlightLayer.lineWidth = width
+        liveHighlightLayer.isHidden = false
+        CATransaction.commit()
+    }
+
+    func hideLiveHighlight() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        liveHighlightLayer.isHidden = true
+        liveHighlightLayer.path = nil
+        CATransaction.commit()
+    }
+
+    /// لا أثر أداة يبقى عالقاً على الصفحة أبداً: مربع الممحاة وشريط
+    /// الهايلايتر الحي يُخفَيان معاً عند أي انتهاء/إلغاء/تبديل.
+    func hideToolCursors() {
+        hideEraser()
+        hideLiveHighlight()
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil { hideToolCursors() }
+    }
     
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -1211,6 +1263,7 @@ final class BoardCanvasHostView: UIView {
         canvasView.frame = currentPageSize.rect
         canvasView.contentSize = currentPageSize.cgSize
         shapeHandles.frame = currentPageSize.rect
+        liveHighlightLayer.frame = currentPageSize.rect
     }
 }
 
@@ -1245,7 +1298,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
     let onDrawingDataChange: (Data, Bool) -> Void
     let onExtrasChange: (PageExtras, Bool) -> Void
     var onPageUndoSnapshot: ((PageExtras, Data, Data) -> Void)? = nil
-    /// نص مُتعرَّف عليه من خط اليد + موضعه في الصفحة ليُدرج ضمن نص الصفحة.
+    /// نص مُتعرَّف عليه من خط اليد + حافة حبره وخط أساسه ليُدرج صندوقاً مستقلاً عندهما.
     var onRecognizedText: ((String, CGPoint) -> Void)? = nil
     /// السماح بالكتابة بقلم Apple Pencil أثناء فتح الكيبورد (للتحويل إلى نص).
     var inkWhileTyping: Bool = false
@@ -1332,6 +1385,9 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             if host.canvasView.isUserInteractionEnabled { host.canvasView.isUserInteractionEnabled = false }
         }
         if effectiveTool != .pen { host.shapeHandles.hide() }
+        // أي تحديث عرض بلا تفاعل جارٍ يمسح أثر الأدوات: مربع ممحاة
+        // أو شريط هايلايتر عالق من لمسة انقطعت لا يبقى على الصفحة.
+        if !coordinator.isInteracting { host.hideToolCursors() }
         host.hiddenTextLayer.onTranslateRequest = coordinator.parent.onTranslateRequest
         
         coordinator.syncGestures(host: host, tool: effectiveTool, fingerDrawing: fingerDrawing)
@@ -1364,13 +1420,14 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         private var eraserLast: CGPoint?
         private var isErasing = false
         private var isHighlighting = false
+        private var highlightPoints: [CGPoint] = []
         /// نسخة العمل أثناء المسحة: كل خطوة تمسح منها وتُصدَّر، فلا
         /// تعيد خطوة لاحقة كلمة مُسحت قبلها إن تأخر تحديث parent.extras.
         private var eraserWorkingExtras: PageExtras?
         /// إصبع المسحة نفسه؛ لمسة إصبع ثانٍ أثناءها = تمرير/تكبير لا مسح.
         private weak var eraserTouch: UITouch?
         private var eraserPendingBefore: [PKStroke] = []
-        /// كلمات النص ومواضعها المقاسة (ذاكرة مؤقتة تُبطل بتغيّر النص).
+        /// حروف النص ومواضعها المقاسة (ذاكرة مؤقتة تُبطل بتغيّر النص).
         private var wordRectCache: [UUID: (key: String, words: [(range: NSRange, rect: CGRect, arabic: Bool)])] = [:]
         
         private var shapeIndex: Int?
@@ -1669,9 +1726,11 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 sweepEraser(to: point, from: previous)
                 
             case .ended, .cancelled, .failed:
+                // الإخفاء قبل أي حارس: مربع الممحاة لا يبقى عالقاً
+                // حتى لو وصل الانتهاء بعد إلغاء/إجهاض سابق.
+                host.hideEraser()
                 guard isErasing else { return }
                 isErasing = false
-                host.hideEraser()
                 eraserLast = nil
                 eraserTouch = nil
                 let finished = host.canvasView.drawing
@@ -1739,8 +1798,10 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         }
 
         private var eraserSide: CGFloat {
-            // NaN هنا كان ينتشر إلى Int(rawSteps) في sweepEraser فينهار.
-            BoardSafe.finite(parent.eraserSide, fallback: 36, min: 18, max: 200)
+            // حجم معقول ثابت تقريباً مهما كان عرض الهايلايتر الذي
+            // يغذّيه (كان يصل ٦٠pt فيبتلع كلمات كاملة): ٢٨-٣٦pt.
+            // NaN هنا كان ينتشر إلى Int(rawSteps) في sweepEraser.
+            BoardSafe.finite(parent.eraserSide, fallback: 32, min: 28, max: 36)
         }
         
         private func eraserRect(at point: CGPoint) -> CGRect {
@@ -1785,37 +1846,24 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             var extras = eraserWorkingExtras ?? parent.extras
             var extrasChanged = false
             if parent.eraseHighlighterWithEraser {
+                // طرح مستطيلات دقيق: يُحذف من الهايلايتر ما تحت
+                // المربع فقط، لا شريط عمودي كامل عند لمس طرفه.
                 var newHighlights: [Highlight] = []
                 var changedHighlights = false
                 for highlight in extras.highlights {
-                    let currentRect = highlight.rect
-                    var erasedParts: [CGRect] = []
-                    for eraserRect in rects where currentRect.intersects(eraserRect) {
-                        let intersection = eraserRect.intersection(currentRect)
-                        if !intersection.isNull && !intersection.isEmpty {
-                            erasedParts.append(intersection)
-                        }
+                    var pieces = [highlight.rect]
+                    for eraserRect in rects {
+                        pieces = pieces.flatMap { Self.subtract(eraserRect, from: $0) }
+                        if pieces.isEmpty { break }
                     }
-                    if erasedParts.isEmpty {
+                    if pieces == [highlight.rect] {
                         newHighlights.append(highlight)
                     } else {
                         changedHighlights = true
-                        let sortedParts = erasedParts.sorted { $0.minX < $1.minX }
-                        var currentX = currentRect.minX
-                        for part in sortedParts {
-                            let width = part.minX - currentX
-                            if width > 2 {
-                                var leftH = highlight
-                                leftH.setRect(CGRect(x: currentX, y: currentRect.minY, width: width, height: currentRect.height))
-                                newHighlights.append(leftH)
-                            }
-                            currentX = max(currentX, part.maxX)
-                        }
-                        let remainingWidth = currentRect.maxX - currentX
-                        if remainingWidth > 2 {
-                            var rightH = highlight
-                            rightH.setRect(CGRect(x: currentX, y: currentRect.minY, width: remainingWidth, height: currentRect.height))
-                            newHighlights.append(rightH)
+                        for piece in pieces where piece.width > 2 && piece.height > 2 {
+                            var part = highlight
+                            part.setRect(piece)
+                            newHighlights.append(part)
                         }
                     }
                 }
@@ -1834,32 +1882,60 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             }
         }
 
-        /// مسح كلمات النص المحوَّل/المطبوع التي يمر فوقها المربع
-        /// الأزرق: الكلمة وحدها تختفي ويحل محلها فراغ بنفس عرضها
-        /// المقاس (TextFlow.eraserPlaceholder)، فلا يتغير حجم الخط
-        /// ولا شكله ولا موضع أي كلمة أخرى ولا يحدث إعادة تدفق.
+        /// مستطيل ناقص مستطيل: حتى أربعة أجزاء حول التقاطع.
+        private static func subtract(_ cut: CGRect, from rect: CGRect) -> [CGRect] {
+            let hole = rect.intersection(cut)
+            guard !hole.isNull, !hole.isEmpty else { return [rect] }
+            var pieces: [CGRect] = []
+            if hole.minX > rect.minX {
+                pieces.append(CGRect(x: rect.minX, y: rect.minY,
+                                     width: hole.minX - rect.minX, height: rect.height))
+            }
+            if hole.maxX < rect.maxX {
+                pieces.append(CGRect(x: hole.maxX, y: rect.minY,
+                                     width: rect.maxX - hole.maxX, height: rect.height))
+            }
+            if hole.minY > rect.minY {
+                pieces.append(CGRect(x: hole.minX, y: rect.minY,
+                                     width: hole.width, height: hole.minY - rect.minY))
+            }
+            if hole.maxY < rect.maxY {
+                pieces.append(CGRect(x: hole.minX, y: hole.maxY,
+                                     width: hole.width, height: rect.maxY - hole.maxY))
+            }
+            return pieces
+        }
+
+        /// مسح حروف النص المحوَّل/المطبوع الواقعة تحت المربع فعلاً:
+        /// حرفاً حرفاً لا كلمة كاملة بلمس طرفها. الحرف يُمسح إن وقع
+        /// مركزه داخل المربع أو غطّى المربع أغلبه، ويحل محله فراغ
+        /// بنفس عرضه المقاس (TextFlow.eraserPlaceholder) فلا يتغير
+        /// حجم الخط ولا موضع أي حرف باقٍ ولا يحدث إعادة تدفق.
+        /// صندوق مستقل فرغ من الحروف يُحذف كله فلا تبقى بقايا.
         /// إطار النص وحجم خطه ومحاذاته لا تُمسّ أبداً هنا.
         private func eraseConvertedWords(in extras: inout PageExtras, along rects: [CGRect]) -> Bool {
             var anyChanged = false
+            var removeIndices: [Int] = []
             for index in extras.texts.indices {
                 let textItem = extras.texts[index]
-                let words = measuredWords(for: textItem)
-                guard !words.isEmpty else { continue }
-                let hits = words.filter { word in
+                let characters = measuredCharacters(for: textItem)
+                guard !characters.isEmpty else { continue }
+                let hits = characters.filter { character in
                     rects.contains { eraserRect in
-                        let overlap = eraserRect.intersection(word.rect)
+                        if eraserRect.contains(CGPoint(x: character.rect.midX,
+                                                       y: character.rect.midY)) {
+                            return true
+                        }
+                        let overlap = eraserRect.intersection(character.rect)
                         guard !overlap.isNull, !overlap.isEmpty else { return false }
-                        if eraserRect.contains(CGPoint(x: word.rect.midX, y: word.rect.midY)) { return true }
-                        // مرور واضح فوق الكلمة لا مجرد لمس حافتها، وبلا
-                        // حذف كلمات السطر المجاور عند المرور بين سطرين.
-                        return overlap.width >= min(word.rect.width * 0.5, eraserSide * 0.6)
-                            && overlap.height >= word.rect.height * 0.4
+                        return overlap.width >= character.rect.width * 0.6
+                            && overlap.height >= character.rect.height * 0.6
                     }
                 }
                 guard !hits.isEmpty else { continue }
                 var updated = textItem
                 let scaledFont = textItem.font.withSize(textItem.font.pointSize * parent.lineSpacing / 1.5)
-                // من الأخير إلى الأول حتى لا تنزاح مجالات الكلمات الباقية.
+                // من الأخير إلى الأول حتى لا تنزاح مجالات الحروف الباقية.
                 for hit in hits.sorted(by: { $0.range.location > $1.range.location }) {
                     let placeholder = TextFlow.eraserPlaceholder(width: hit.rect.width,
                                                                  font: scaledFont,
@@ -1870,15 +1946,29 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                         updated.styleRuns, replacing: hit.range,
                         withLength: (placeholder as NSString).length)
                 }
-                extras.texts[index] = updated
+                let hasLetters = updated.text.unicodeScalars.contains {
+                    CharacterSet.alphanumerics.contains($0)
+                }
+                // صندوق كلمة مستقل (ارتفاعه سطر/سطرين) فرغ: يُحذف.
+                // نص الجسم الطويل يبقى ببدائله حافظاً لمواضع أسطره.
+                if !hasLetters, textItem.rect.height <= PageMetrics.fontSize * parent.lineSpacing * 2.5 {
+                    removeIndices.append(index)
+                } else {
+                    extras.texts[index] = updated
+                }
                 anyChanged = true
+            }
+            for index in removeIndices.sorted(by: >) {
+                extras.texts.remove(at: index)
             }
             return anyChanged
         }
 
-        /// مواضع كلمات صندوق نص كما تُرسم فعلياً (نفس TextFlow ونفس
+        /// مواضع حروف صندوق نص كما تُرسم فعلياً (نفس TextFlow ونفس
         /// إزاحة خط الأساس في BoardText.draw)، بإحداثيات الصفحة.
-        private func measuredWords(for textItem: BoardText) -> [(range: NSRange, rect: CGRect, arabic: Bool)] {
+        /// الحروف وحدها (لا علامات الاتجاه/الوصل ولا بدائل الممحاة)
+        /// حتى لا تُمسح البدائل نفسها فتتضخم الفراغات.
+        private func measuredCharacters(for textItem: BoardText) -> [(range: NSRange, rect: CGRect, arabic: Bool)] {
             let source = textItem.text as NSString
             guard source.length > 0, textItem.rect.width > 4 else { return [] }
             let key = "\(source.length)|\(textItem.text.hashValue)|\(textItem.rect)|\(textItem.fontSize)|\(textItem.fontName ?? "")|\(textItem.isBold)|\(textItem.isItalic)|\(parent.lineSpacing)|\(textItem.alignment.rawValue)"
@@ -1900,103 +1990,186 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             let origin = CGPoint(x: textItem.rect.minX,
                                  y: textItem.rect.minY + TextFlow.baselineShift(font: textItem.font, spacing: parent.lineSpacing))
             let equations = TextFlow.equationRanges(in: source)
-            // ارتفاع بصري للكلمة أضيق من ارتفاع السطر الكامل، حتى لا
-            // يمسح المرور على سطر كلماتِ السطر الذي فوقه أو تحته.
+            // ارتفاع بصري للحرف أضيق من ارتفاع السطر الكامل، حتى لا
+            // يمسح المرور على سطر حروفَ السطر الذي فوقه أو تحته.
             let visualHeight = max(textItem.font.pointSize * parent.lineSpacing / 1.5 * 1.2, 6)
-            var words: [(range: NSRange, rect: CGRect, arabic: Bool)] = []
-            for range in TextFlow.wordRanges(in: source) {
-                if equations.contains(where: { NSIntersectionRange($0, range).length > 0 }) { continue }
-                let glyphRange = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
-                guard glyphRange.length > 0 else { continue }
-                var rect = layout.boundingRect(forGlyphRange: glyphRange, in: container)
-                rect = rect.offsetBy(dx: origin.x, dy: origin.y)
-                if rect.height > visualHeight {
-                    rect = CGRect(x: rect.minX, y: rect.midY - visualHeight / 2,
-                                  width: rect.width, height: visualHeight)
+            var characters: [(range: NSRange, rect: CGRect, arabic: Bool)] = []
+            for wordRange in TextFlow.wordRanges(in: source) {
+                if equations.contains(where: { NSIntersectionRange($0, wordRange).length > 0 }) { continue }
+                var location = wordRange.location
+                while location < NSMaxRange(wordRange) {
+                    let range = source.rangeOfComposedCharacterSequence(at: location)
+                    location = NSMaxRange(range)
+                    let piece = source.substring(with: range)
+                    guard piece.unicodeScalars.contains(where: {
+                        CharacterSet.alphanumerics.contains($0)
+                    }) else { continue }
+                    let glyphRange = layout.glyphRange(forCharacterRange: range,
+                                                       actualCharacterRange: nil)
+                    guard glyphRange.length > 0 else { continue }
+                    var rect = layout.boundingRect(forGlyphRange: glyphRange, in: container)
+                    rect = rect.offsetBy(dx: origin.x, dy: origin.y)
+                    guard rect.width > 0.5 else { continue }
+                    if rect.height > visualHeight {
+                        rect = CGRect(x: rect.minX, y: rect.midY - visualHeight / 2,
+                                      width: rect.width, height: visualHeight)
+                    }
+                    let arabic = piece.unicodeScalars.contains { (0x0600...0x06FF).contains($0.value) }
+                    characters.append((range, rect, arabic))
                 }
-                let word = source.substring(with: range)
-                let arabic = word.unicodeScalars.contains { (0x0600...0x06FF).contains($0.value) }
-                words.append((range, rect, arabic))
             }
             if wordRectCache.count > 24 { wordRectCache.removeAll() }
-            wordRectCache[textItem.id] = (key, words)
-            return words
+            wordRectCache[textItem.id] = (key, characters)
+            return characters
         }
 
+        /// الهايلايتر شريط شفاف خلف النص يتبع اتجاه الحركة: تُجمع
+        /// نقاط المسار، والمعاينة الحية ترسم المسار نفسه، والحفظ
+        /// يحوّله مقاطع شريطية على أسطر النص. نقرة/لمسة قصيرة بلا
+        /// حركة لا تصنع مربعاً أصفر (كان العرض الأدنى = الارتفاع
+        /// فيولد مربع ثابت)، ولا دمج باتحاد مستطيلات يبتلع الفجوات.
         @objc private func handleHighlighter(_ gesture: ImmediateStrokeGestureRecognizer) {
             // ضغط مطوّل ثم سحب = ممحاة، لا هايلايتر يبدأ معها.
-            guard let host, !isErasing else { return }
+            guard let host, !isErasing else {
+                isHighlighting = false
+                highlightPoints = []
+                host?.hideLiveHighlight()
+                return
+            }
             switch gesture.state {
-            case .began, .changed:
+            case .began:
                 isHighlighting = true
-                let rect = highlightRect(start: gesture.startPoint, current: gesture.currentPoint)
-                host.liveHighlightView.backgroundColor = parent.highlighterColor.withAlphaComponent(0.34)
-                host.liveHighlightView.frame = rect
-                host.liveHighlightView.isHidden = false
-                
+                highlightPoints = [gesture.startPoint, gesture.currentPoint]
+                host.showLiveHighlight(points: highlightPoints,
+                                       width: highlightBandHeight,
+                                       color: parent.highlighterColor)
+            case .changed:
+                isHighlighting = true
+                if highlightPoints.isEmpty { highlightPoints = [gesture.startPoint] }
+                if let last = highlightPoints.last,
+                   hypot(gesture.currentPoint.x - last.x,
+                         gesture.currentPoint.y - last.y) >= 2 {
+                    highlightPoints.append(gesture.currentPoint)
+                }
+                host.showLiveHighlight(points: highlightPoints,
+                                       width: highlightBandHeight,
+                                       color: parent.highlighterColor)
             case .ended:
                 isHighlighting = false
-                let rect = highlightRect(start: gesture.startPoint, current: gesture.currentPoint)
-                host.liveHighlightView.isHidden = true
-                guard rect.width >= 2, rect.height >= 2 else { return }
+                if let last = highlightPoints.last, last != gesture.currentPoint {
+                    highlightPoints.append(gesture.currentPoint)
+                }
+                let points = highlightPoints
+                highlightPoints = []
+                host.hideLiveHighlight()
+                let segments = highlightSegments(points: points)
+                guard !segments.isEmpty else { return }
                 let before = parent.extras
                 var newExtras = before
-                
-                let newHighlight = Highlight(rawRect: rect, color: parent.highlighterColor)
-                
-                var merged = false
-                for i in 0..<newExtras.highlights.count {
-                    var existing = newExtras.highlights[i]
-                    if existing.colorHex == newHighlight.colorHex && abs(existing.rect.midY - newHighlight.rect.midY) < existing.rect.height * 0.8 {
-                        let unionRect = existing.rect.union(newHighlight.rect)
-                        existing.setRect(unionRect)
-                        newExtras.highlights[i] = existing
-                        merged = true
-                        break
-                    }
+                for rect in segments {
+                    newExtras.highlights.append(
+                        Highlight(rawRect: rect, color: parent.highlighterColor))
                 }
-                
-                if !merged {
-                    newExtras.highlights.append(newHighlight)
-                }
-                
                 registerExtrasUndo(before: before)
                 parent.onExtrasChange(newExtras, true)
-                
             case .cancelled, .failed:
                 isHighlighting = false
-                host.liveHighlightView.isHidden = true
-                
+                highlightPoints = []
+                host.hideLiveHighlight()
             default:
                 break
             }
         }
-        
-        private func highlightRect(start: CGPoint, current: CGPoint) -> CGRect {
+
+        /// ارتفاع شريط الهايلايتر: عرض الأداة مقيداً بحد معقول، وعلى
+        /// الصفحة المسطّرة لا يتجاوز ارتفاع سطر واحد.
+        private var highlightBandHeight: CGFloat {
+            let safeWidth = BoardSafe.finite(parent.highlighterWidth,
+                                             fallback: 18, min: 8, max: 36)
+            let lined = parent.pageBackground.kind == .plain && parent.showsWritingGuides
+            return max(lined ? min(safeWidth, PageMetrics.lineHeight) : safeWidth, 4)
+        }
+
+        /// مقاطع الشريط المحفوظة من مسار الحركة: النقاط تُجمَّع على
+        /// سطر النص الذي تمر فوقه (أو شريط أفقي بارتفاع الأداة خارج
+        /// التسطير)، وكل مجموعة مستطيل بعرض ما غطّته الحركة فعلاً
+        /// على ذلك السطر وبارتفاع الشريط، خلف النص. مسار أقصر من
+        /// ٨ نقاط (نقرة) لا يحفظ شيئاً.
+        private func highlightSegments(points: [CGPoint]) -> [CGRect] {
+            guard points.count >= 2 else { return [] }
+            var pathLength: CGFloat = 0
+            for i in 1..<points.count {
+                pathLength += hypot(points[i].x - points[i - 1].x,
+                                    points[i].y - points[i - 1].y)
+            }
+            guard pathLength >= 8 else { return [] }
+
             let pageSize = parent.pageSize
             let lined = parent.pageBackground.kind == .plain && parent.showsWritingGuides
-            let area = lined ? PageMetrics.writableRect(for: pageSize, margins: parent.margins) : pageSize.rect
-            let safeWidth = BoardSafe.finite(parent.highlighterWidth, fallback: 18, min: 4, max: 200)
-            let height = max(lined ? min(safeWidth, PageMetrics.lineHeight) : safeWidth, 4)
-            
-            var y: CGFloat
-            if lined {
-                y = PageMetrics.nearestLineY(for: start.y, pageSize: pageSize, margins: parent.margins) - height * 0.72
-            } else {
-                y = start.y - height / 2
-            }
-            y = min(max(BoardSafe.coord(y, fallback: area.minY), area.minY),
-                    max(area.maxY - height, area.minY))
+            let area = lined ? PageMetrics.writableRect(for: pageSize, margins: parent.margins)
+                             : pageSize.rect
+            let height = highlightBandHeight
 
-            let startX = min(max(BoardSafe.coord(start.x, fallback: area.minX), area.minX), area.maxX)
-            let endX = min(max(BoardSafe.coord(current.x, fallback: area.minX), area.minX), area.maxX)
-            let width = max(abs(endX - startX), height)
-            var x = min(startX, endX)
-            if x + width > area.maxX { x = area.maxX - width }
-            x = max(x, area.minX)
-            return CGRect(x: x, y: y, width: min(width, area.width), height: height)
+            // عيّنات كل ~٣ نقاط حتى لا تقفز مجموعة فوق سطر بين نقطتين.
+            var samples: [CGPoint] = []
+            for i in 1..<points.count {
+                let a = points[i - 1], b = points[i]
+                let steps = max(1, Int((hypot(b.x - a.x, b.y - a.y) / 3).rounded(.up)))
+                for k in 0..<steps {
+                    let t = CGFloat(k) / CGFloat(steps)
+                    samples.append(CGPoint(x: a.x + (b.x - a.x) * t,
+                                           y: a.y + (b.y - a.y) * t))
+                }
+            }
+            if let last = points.last { samples.append(last) }
+
+            func bandY(for y: CGFloat) -> CGFloat {
+                if lined {
+                    return PageMetrics.nearestLineY(for: y, pageSize: pageSize,
+                                                    margins: parent.margins) - height * 0.72
+                }
+                return y - height / 2
+            }
+            func bandKey(for y: CGFloat) -> Int {
+                let top = bandY(for: y)
+                return Int((top / max(height, 1)).rounded())
+            }
+
+            var segments: [CGRect] = []
+            var groupKey: Int?
+            var groupMinX = CGFloat.greatestFiniteMagnitude
+            var groupMaxX = -CGFloat.greatestFiniteMagnitude
+            var groupTop: CGFloat = 0
+            func flushGroup() {
+                guard groupKey != nil, groupMaxX >= groupMinX else { return }
+                // هامش ٢pt لطرفي الشريط: حركة عمودية عبر أسطر تحفظ
+                // عموداً ضيقاً بدل لا شيء، بلا ابتلاع كلمة مجاورة.
+                let rect = CGRect(x: groupMinX - 2, y: groupTop,
+                                  width: groupMaxX - groupMinX + 4, height: height)
+                    .intersection(area)
+                if !rect.isNull, rect.width >= 4, rect.height >= 2 {
+                    segments.append(rect)
+                }
+            }
+            for sample in samples {
+                guard sample.x.isFinite, sample.y.isFinite else { continue }
+                let key = bandKey(for: sample.y)
+                if key != groupKey {
+                    flushGroup()
+                    groupKey = key
+                    groupMinX = sample.x
+                    groupMaxX = sample.x
+                    groupTop = min(max(bandY(for: sample.y), area.minY),
+                                   max(area.maxY - height, area.minY))
+                } else {
+                    groupMinX = min(groupMinX, sample.x)
+                    groupMaxX = max(groupMaxX, sample.x)
+                }
+            }
+            flushGroup()
+            return segments
         }
-        
+
         @objc private func handleShapeTap(_ gesture: UITapGestureRecognizer) {
             guard let host, parent.shapeRecognitionEnabled, !isErasing else { return }
             let point = gesture.location(in: host)
@@ -2401,9 +2574,13 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
 
         /// فجوة فصل الكلمات: أوسع بوضوح من فجوة بين حرفين متتاليين.
         private static func wordGapThreshold(rowHeight: CGFloat, main: [PKStroke]) -> CGFloat {
+            // سخية عمداً: كلمة تُكتب حرفاً حرفاً بفواصل واسعة
+            // (Khairy انقسمت Khai/ry) تبقى كلمة واحدة. إلحاق كلمتين
+            // متقاربتين بمجموعة واحدة أهون بكثير: OCR يقرأهما
+            // بمسافة ويُدرجان معاً عند موضع حبرهما.
             let row = safeRowHeight(rowHeight)
             let glyph = median(main.map { $0.renderBounds.height }, fallback: row)
-            return min(max(glyph * 1.7, row * 1.45, 20), 52)
+            return min(max(glyph * 2.2, row * 1.9, 30), 76)
         }
 
         /// هل تبدأ هذه الضربة كلمة/سطراً جديداً بعد المعلّقة فيُحوَّل ما
@@ -2441,9 +2618,12 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             let rowHeight = Self.safeRowHeight(PageMetrics.fontSize * parent.lineSpacing)
             let bounds = pendingHandwritingStrokes.map(\.renderBounds)
                 .reduce(CGRect.null) { $0.union($1) }
-            let stillStarting = pendingHandwritingStrokes.count <= 3
-                || bounds.isNull || bounds.width < rowHeight * 2.6
-            let delay: TimeInterval = stillStarting ? 1.05 : 0.5
+            let stillStarting = pendingHandwritingStrokes.count <= 4
+                || bounds.isNull || bounds.width < rowHeight * 3.2
+            // مهلة سخية: وقفة تفكير وسط الكلمة لا تقطعها نصفين
+            // (Khai ثم ry). بدء كلمة بعيدة/سطر جديد يحوّل فوراً
+            // بلا انتظار، فالمهلة لا تؤخر الكتابة المتواصلة.
+            let delay: TimeInterval = stillStarting ? 2.2 : 1.6
             let work = DispatchWorkItem { [weak self] in self?.flushHandwriting() }
             handwritingWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
@@ -2492,14 +2672,11 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             }
         }
 
-        /// نقطة إدراج النص المحوَّل: حافة الكلمة البادئة أفقياً (يمينها
-        /// عربياً، يسارها إنجليزياً) حتى لا يقع المؤشر وسط كلمة سابقة
-        /// فيشطرها، ومركز سطر الكتابة عمودياً لا خط أساس الحروف نفسه.
-        /// المستقبِل يحسب السطر بقسمة y على ارتفاع السطر (floor)،
-        /// فإرسال أسفل الحرف (maxY تقريباً) كان يعبر حد السطر كلما
-        /// نزلت الكتابة قليلاً فينزل الحرف الثاني سطراً جديداً. هنا y
-        /// أعلى خط الأساس بنصف سطر تقريباً وضمن شريط الحروف، فيبقى
-        /// على سطر الكتابة نفسه حتى مع انحراف نزولاً بجزء من سطر.
+        /// نقطة إدراج النص المحوَّل بعقد TextInsertion: x حافة
+        /// الحبر البادئة بالضبط (يساره إنجليزياً فيمتد النص يميناً،
+        /// ويمينه عربياً فيمتد يساراً) بلا أي إزاحة للداخل، وy خط
+        /// أساس الحبر فيجلس النص المحوَّل على خط الأساس نفسه.
+        /// الصندوق المستقل هناك لا ينجذب لهامش ولا يعاد ترتيبه.
         private static func insertionPoint(for word: [PKStroke], rowHeight: CGFloat,
                                            rightToLeft: Bool) -> CGPoint {
             let bounds = word.map(\.renderBounds).reduce(CGRect.null) { $0.union($1) }
@@ -2512,19 +2689,15 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             // واحد نازل (g/ج) لا يجرّ السطر كله معه.
             let bases = main.map { $0.renderBounds.maxY }.filter { $0.isFinite }.sorted()
             let baseline = bases.isEmpty ? bounds.maxY : bases[bases.count / 4]
-            let centerY = median(main.map { $0.renderBounds.midY }, fallback: bounds.midY)
-            let y = min(baseline - row * 0.5, centerY + row * 0.15)
-            let inset = min(4, bounds.width * 0.15)
-            let x = rightToLeft ? bounds.maxX - inset : bounds.minX + inset
-            return CGPoint(x: x, y: y)
+            let x = rightToLeft ? bounds.maxX : bounds.minX
+            return CGPoint(x: x, y: baseline)
         }
 
-        /// يحوّل كلمة واحدة ويدرجها على سطرها، ويعيد مفاتيح ضرباتها
-        /// المحوَّلة. أفضل تخمين يُقبل دائماً مهما هبطت ثقته، ولو حرفاً
-        /// واحداً؛ لا بوابات ثقة/حجم أبداً. فشل الكلمة كلها لا يوقف
-        /// شيئاً: تُجرَّب حروفها واحداً واحداً (بنقاطها) فيتحول ما
-        /// يمكن، وضربة فشلت وحدها تبقى حبراً بصمت تام — لا تُحذف،
-        /// ولا تنبيه، ولا تسمم تجميع ما بعدها لأنها خارج المعلّقة.
+        /// يحوّل كلمة واحدة ويدرجها صندوقاً مستقلاً عند حبرها،
+        /// ويعيد مفاتيح ضرباتها المحوَّلة. أفضل مرشح OCR يُقبل كما
+        /// هو مهما هبطت ثقته، ولو حرفاً واحداً؛ لا بوابات ثقة/حجم
+        /// ولا تقسيم لحروف. فشل الكلمة يبقيها حبراً بصمت تام — لا
+        /// تُحذف، ولا تنبيه، ولا تسمم تجميع ما بعدها.
         @MainActor
         private func convertWord(_ word: [PKStroke], in host: BoardCanvasHostView,
                                  language: String, rowHeight: CGFloat,
@@ -2538,30 +2711,22 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 .filter { !$0.isEmpty }
                 .joined(separator: " ")
             if clean.isEmpty {
-                // لا مرشح للكلمة مجتمعة: حروفها منفردة أسهل على OCR
-                // أحياناً (حروف متباعدة كتبها عمر حرفاً حرفاً). مجموعة
-                // واحدة = ضربة فاشلة تبقى حبراً كما هي وتنتهي هنا.
-                let subgroups = Self.letterSubgroups(word, rowHeight: rowHeight,
-                                                     rightToLeft: rightToLeft)
-                guard subgroups.count > 1 else { return [] }
-                var done: Set<StrokeKey> = []
-                for subgroup in subgroups {
-                    let converted = await convertWord(subgroup, in: host, language: language,
-                                                      rowHeight: rowHeight,
-                                                      rightToLeft: rightToLeft)
-                    done.formUnion(converted)
-                }
-                return done
+                // لا مرشح للكلمة مجتمعة: تبقى حبراً كما هي بصمت.
+                // تقسيمها حروفاً منفردة كان يحوّل ry إلى peg ونحوها،
+                // فالكلمة الواحدة لا تنقسم أبداً.
+                return []
             }
             // قد يكون عمر مسحها أثناء التعرّف نفسه.
             guard strokesStillPresent(word, in: host),
                   let onText = parent.onRecognizedText else { return [] }
-            let bounds = word.map(\.renderBounds).reduce(CGRect.null) { $0.union($1) }
+            // حافة الإدراج باتجاه النص المتعرَّف عليه نفسه لا بلغة
+            // التعرّف: كلمة إنجليزية ولغة التعرّف عربية تُثبَّت عند
+            // حافة حبرها اليسرى وتمتد يميناً، لا تُدفع بمقدار عرضها.
+            let textRightToLeft = TextFlow.isRightToLeft(clean) ?? rightToLeft
             let point = Self.insertionPoint(for: word, rowHeight: rowHeight,
-                                            rightToLeft: rightToLeft)
+                                            rightToLeft: textRightToLeft)
             let beforeExtras = parent.extras
             let beforeDrawing = host.canvasView.drawing
-            showConversionFlash(bounds)
             let keys = Set(word.map(StrokeKey.init))
             removeConvertedStrokes(word, in: host)
             let afterData = host.canvasView.drawing.dataRepresentation()
@@ -2577,35 +2742,6 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 onText(clean, point)
             }
             return keys
-        }
-
-        /// يقسم كلمة فشل تعرّفها مجتمعة إلى حروف بترتيب القراءة: كل
-        /// ضربة جسم حرف، والنقاط/الهمزات تلحق أقرب حرف إليها أفقياً
-        /// فلا تبقى نقطة يتيمة حبراً بعد تحويل حرفها.
-        private static func letterSubgroups(_ word: [PKStroke], rowHeight: CGFloat,
-                                            rightToLeft: Bool) -> [[PKStroke]] {
-            let main = word.filter { !isMark($0, rowHeight: rowHeight) }
-            guard main.count > 1 else { return [word] }
-            let ordered = main.sorted {
-                rightToLeft ? $0.renderBounds.midX > $1.renderBounds.midX
-                            : $0.renderBounds.midX < $1.renderBounds.midX
-            }
-            var groups: [[PKStroke]] = ordered.map { [$0] }
-            for mark in word where isMark(mark, rowHeight: rowHeight) {
-                let box = mark.renderBounds
-                var bestIndex = 0
-                var bestGap = CGFloat.greatestFiniteMagnitude
-                for (index, group) in groups.enumerated() {
-                    guard let body = group.first else { continue }
-                    let bodyBox = body.renderBounds
-                    let gap = max(bodyBox.minX - box.maxX, box.minX - bodyBox.maxX, 0)
-                    if gap < bestGap { bestGap = gap; bestIndex = index }
-                }
-                if groups.indices.contains(bestIndex) {
-                    groups[bestIndex].append(mark)
-                }
-            }
-            return groups
         }
 
         private func strokesStillPresent(_ word: [PKStroke], in host: BoardCanvasHostView) -> Bool {
@@ -2740,19 +2876,6 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 result.append(words)
             }
             return result
-        }
-
-        private func showConversionFlash(_ rect: CGRect) {
-            guard let host, !rect.isNull else { return }
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            let flash = UIView(frame: rect.insetBy(dx: -6, dy: -4))
-            flash.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.14)
-            flash.layer.cornerRadius = 8
-            flash.layer.borderColor = UIColor.systemBlue.withAlphaComponent(0.55).cgColor
-            flash.layer.borderWidth = 1.5
-            flash.isUserInteractionEnabled = false
-            host.addSubview(flash)
-            UIView.animate(withDuration: 0.55, animations: { flash.alpha = 0 }) { _ in flash.removeFromSuperview() }
         }
 
         private func apply(drawing: PKDrawing) {

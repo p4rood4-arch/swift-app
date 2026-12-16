@@ -43,7 +43,6 @@ struct ReactiveKeyButtonStyle: ButtonStyle {
                         .fill(PagesTheme.accent.opacity(active ? 0.45 : 0))
                         .allowsHitTesting(false)
                 )
-                .scaleEffect(active ? 1.08 : 1)
                 .animation(.easeOut(duration: 0.08), value: active)
                 .onChange(of: configuration.isPressed) { _, isPressed in
                     if isPressed {
@@ -82,6 +81,9 @@ struct GlobalKeyboardView: View {
     @State private var showsSymbols = false
     @StateObject private var dictation = SpeechDictation()
     @State private var fallbackBase: String?
+    /// يمنع أي رد متأخر (إملاء/مؤقت) من الكتابة بعد إغلاق
+    /// الكيبورد أو تبديل النص، فلا يظهر حرف مكرر عند إعادة الفتح.
+    @State private var isKeyboardActive = true
 
     // وضع المعادلات (الكتابة والمعاينة داخل الكيبورد)
     @State private var equationMode = false
@@ -225,57 +227,70 @@ struct GlobalKeyboardView: View {
         .ignoresSafeArea(.container, edges: .horizontal)
         .environment(\.layoutDirection, .leftToRight)
         .layoutPriority(1)
-        .onDisappear { dictation.stop() }
+        .onAppear { isKeyboardActive = true }
+        .onDisappear {
+            isKeyboardActive = false
+            fallbackBase = nil
+            dictation.stop()
+        }
+    }
+
+    /// حقل النص الوحيد المستهدف: المركّز فعلاً أولاً، وإلا آخر
+    /// حقل صفحة نشط. لا نكتب في الربط الاحتياطي ما دام حقل
+    /// الصفحة موجوداً، حتى لا يظهر الحرف في مكانين أو عند نهاية
+    /// النص بدل موضع المؤشر عند فقدان تركيز لحظي.
+    private var activeTextView: CustomTextView? {
+        (UIResponder.focused as? CustomTextView) ?? CustomTextView.current
     }
 
     /// شريط تنسيق مثل Pages: يُطبَّق على الجزء المحدد من النص فقط.
     private func formatBar(_ s: CGFloat) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 14 * s) {
-                formatButton("bold", s) { CustomTextView.current?.toggleBold() }
-                formatButton("italic", s) { CustomTextView.current?.toggleItalic() }
-                formatButton("underline", s) { CustomTextView.current?.toggleUnderline() }
-                formatButton("strikethrough", s) { CustomTextView.current?.toggleStrikethrough() }
+                formatButton("bold", s) { activeTextView?.toggleBold() }
+                formatButton("italic", s) { activeTextView?.toggleItalic() }
+                formatButton("underline", s) { activeTextView?.toggleUnderline() }
+                formatButton("strikethrough", s) { activeTextView?.toggleStrikethrough() }
                 Menu {
-                    Button("أسود") { CustomTextView.current?.applyTextColor(.black) }
-                    Button("أحمر") { CustomTextView.current?.applyTextColor(.systemRed) }
-                    Button("أزرق") { CustomTextView.current?.applyTextColor(.systemBlue) }
-                    Button("أخضر") { CustomTextView.current?.applyTextColor(.systemGreen) }
-                    Button("برتقالي") { CustomTextView.current?.applyTextColor(.systemOrange) }
-                    Button("بنفسجي") { CustomTextView.current?.applyTextColor(.systemPurple) }
+                    Button("أسود") { activeTextView?.applyTextColor(.black) }
+                    Button("أحمر") { activeTextView?.applyTextColor(.systemRed) }
+                    Button("أزرق") { activeTextView?.applyTextColor(.systemBlue) }
+                    Button("أخضر") { activeTextView?.applyTextColor(.systemGreen) }
+                    Button("برتقالي") { activeTextView?.applyTextColor(.systemOrange) }
+                    Button("بنفسجي") { activeTextView?.applyTextColor(.systemPurple) }
                 } label: {
                     Image(systemName: "paintpalette").font(.system(size: 34 * s, weight: .medium)).frame(width: 64 * s, height: 48 * s).contentShape(Rectangle())
                 }
                 .buttonStyle(ReactiveKeyButtonStyle())
                 Menu {
-                    Button("خط Apple (الافتراضي)") { CustomTextView.current?.applyFontName(nil) }
-                    Button("Times New Roman") { CustomTextView.current?.applyFontName("TimesNewRomanPSMT") }
-                    Button("Arial") { CustomTextView.current?.applyFontName("ArialMT") }
-                    Button("Georgia") { CustomTextView.current?.applyFontName("Georgia") }
-                    Button("Courier") { CustomTextView.current?.applyFontName("CourierNewPSMT") }
-                    Button("Helvetica") { CustomTextView.current?.applyFontName("HelveticaNeue") }
+                    Button("خط Apple (الافتراضي)") { activeTextView?.applyFontName(nil) }
+                    Button("Times New Roman") { activeTextView?.applyFontName("TimesNewRomanPSMT") }
+                    Button("Arial") { activeTextView?.applyFontName("ArialMT") }
+                    Button("Georgia") { activeTextView?.applyFontName("Georgia") }
+                    Button("Courier") { activeTextView?.applyFontName("CourierNewPSMT") }
+                    Button("Helvetica") { activeTextView?.applyFontName("HelveticaNeue") }
                 } label: {
                     Image(systemName: "textformat").font(.system(size: 34 * s, weight: .medium)).frame(width: 64 * s, height: 48 * s).contentShape(Rectangle())
                 }
                 .buttonStyle(ReactiveKeyButtonStyle())
                 Menu {
                     ForEach([8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36], id: \.self) { size in
-                        Button(size == 12 ? "12 (الافتراضي)" : "\(size)") { CustomTextView.current?.applyFontSize(CGFloat(size)) }
+                        Button(size == 12 ? "12 (الافتراضي)" : "\(size)") { activeTextView?.applyFontSize(CGFloat(size)) }
                     }
                 } label: {
                     Text("12").font(.system(size: 30 * s, weight: .semibold)).frame(width: 64 * s, height: 48 * s).contentShape(Rectangle())
                 }
                 .buttonStyle(ReactiveKeyButtonStyle())
-                formatButton("textformat.size.smaller", s) { CustomTextView.current?.adjustFontSize(by: -2) }
-                formatButton("textformat.size.larger", s) { CustomTextView.current?.adjustFontSize(by: 2) }
-                formatButton("text.alignright", s) { CustomTextView.current?.applyAlignment(.right) }
-                formatButton("text.aligncenter", s) { CustomTextView.current?.applyAlignment(.center) }
-                formatButton("text.alignleft", s) { CustomTextView.current?.applyAlignment(.left) }
-                formatButton("text.justify", s) { CustomTextView.current?.applyAlignment(.justified) }
-                formatButton("list.bullet", s) { CustomTextView.current?.toggleList(numbered: false) }
-                formatButton("list.number", s) { CustomTextView.current?.toggleList(numbered: true) }
+                formatButton("textformat.size.smaller", s) { activeTextView?.adjustFontSize(by: -2) }
+                formatButton("textformat.size.larger", s) { activeTextView?.adjustFontSize(by: 2) }
+                formatButton("text.alignright", s) { activeTextView?.applyAlignment(.right) }
+                formatButton("text.aligncenter", s) { activeTextView?.applyAlignment(.center) }
+                formatButton("text.alignleft", s) { activeTextView?.applyAlignment(.left) }
+                formatButton("text.justify", s) { activeTextView?.applyAlignment(.justified) }
+                formatButton("list.bullet", s) { activeTextView?.toggleList(numbered: false) }
+                formatButton("list.number", s) { activeTextView?.toggleList(numbered: true) }
                 formatButton("tablecells", s) { NotificationCenter.default.post(name: .civilBoardInsertTable, object: nil) }
-                formatButton("eraser", s) { CustomTextView.current?.clearFormatting() }
+                formatButton("eraser", s) { activeTextView?.clearFormatting() }
             }
             .padding(.horizontal, 16 * s)
             .foregroundStyle(Color.primary)
@@ -429,7 +444,7 @@ struct GlobalKeyboardView: View {
             let trimmed: String = latexText.trimmingCharacters(in: .whitespacesAndNewlines)
             if usesBindingOnly {
                 text.append(trimmed)
-            } else if let view = (UIResponder.focused as? CustomTextView) ?? CustomTextView.current {
+            } else if let view = activeTextView {
                 view.insertEquation(trimmed)
             }
         }
@@ -462,19 +477,24 @@ struct GlobalKeyboardView: View {
     // MARK: - Page typing
 
     private func handle(_ value: String) {
+        guard isKeyboardActive else { return }
         if equationMode { handleEquationKey(value); return }
         switch value {
         case "delete.left":
-            if !usesBindingOnly, let input = UIResponder.focused as? UIKeyInput { input.deleteBackward() }
-            else if !text.isEmpty { text.removeLast() }
+            if !usesBindingOnly, let view = activeTextView {
+                view.deleteBackward()
+            } else if !usesBindingOnly,
+                      let input = UIResponder.focused as? UIKeyInput {
+                input.deleteBackward()
+            } else if !text.isEmpty { text.removeLast() }
         case "shift": isShifted.toggle()
         case "globe": isArabic.toggle()
         case "abc", "ابج":
             if showsSymbols { showsSymbols = false } else { isArabic.toggle() }
         case ".?123": showsSymbols = true
         case "mic": dictation.toggle(arabic: isArabic) { applyDictation($0, final: $1) }
-        case "arrow.uturn.backward": (UIResponder.focused as? CustomTextView)?.undoTyping()
-        case "arrow.uturn.forward": (UIResponder.focused as? CustomTextView)?.redoTyping()
+        case "arrow.uturn.backward": activeTextView?.undoTyping()
+        case "arrow.uturn.forward": activeTextView?.redoTyping()
         case "return": insert("\n")
         case "arrow.right.to.line": insert("\t")
         case "keyboard.chevron.compact.down": onDone()
@@ -487,7 +507,8 @@ struct GlobalKeyboardView: View {
 
     /// الإملاء الصوتي: يُكتب مباشرة في الأسطر (وليس داخل الكيبورد) ويُحدَّث أثناء الكلام.
     private func applyDictation(_ value: String, final: Bool) {
-        if !usesBindingOnly, let view = UIResponder.focused as? CustomTextView {
+        guard isKeyboardActive else { return }
+        if !usesBindingOnly, let view = activeTextView {
             view.setDictation(value)
             if final { view.commitDictation() }
         } else {
@@ -498,8 +519,15 @@ struct GlobalKeyboardView: View {
     }
 
     private func insert(_ value: String) {
-        if !usesBindingOnly, let input = UIResponder.focused as? UIKeyInput { input.insertText(value) }
-        else { text.append(value) }
+        guard isKeyboardActive, !value.isEmpty else { return }
+        if !usesBindingOnly, let view = activeTextView {
+            view.insertText(value)
+        } else if !usesBindingOnly,
+                  let input = UIResponder.focused as? UIKeyInput {
+            input.insertText(value)
+        } else {
+            text.append(value)
+        }
     }
 }
 
@@ -522,6 +550,13 @@ struct KeyCap: View {
     @State private var selection = 0
     @State private var holdTask: Task<Void, Never>?
     @State private var caretMode = false
+    /// قيمة المفتاح كما كانت لحظة بدء الضغط: تبديل اللغة أو
+    /// Shift أثناء الضغط لا يغيّر الحرف ولا يكرره.
+    @State private var pressedOutput: String?
+    /// ضغطة واحدة = إدخال واحد: 0 خامل، 1 ضغط جارٍ،
+    /// 2 ملغي بالانزلاق خارج المفتاح حتى الإفلات.
+    @State private var pressPhase = 0
+    @State private var keySize: CGSize = .zero
 
     private var isSpace: Bool { spec.main == " " }
     private var isDelete: Bool { spec.main == "delete.left" }
@@ -551,12 +586,26 @@ struct KeyCap: View {
             RoundedRectangle(cornerRadius: corner)
                 .stroke(isActive ? PagesTheme.accent : Color.clear, lineWidth: 3 * scale)
         )
-        .scaleEffect(isActive ? 1.07 : 1)
         .shadow(color: isActive ? PagesTheme.accent.opacity(0.45) : Color.clear, radius: 10 * scale, y: 3 * scale)
         .animation(.easeOut(duration: 0.08), value: isActive)
         .overlay(alignment: .top) { popup }
         .zIndex(isActive ? 2 : 0)
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { keySize = geo.size }
+                    .onChange(of: geo.size) { _, newSize in
+                        keySize = newSize
+                    }
+            }
+        )
         .gesture(pressGesture)
+        .onAppear {
+            pressPhase = 0
+            pressed = false
+            showsAlternates = false
+        }
+        .onDisappear { cancelPress() }
     }
 
     private var keyWidth: CGFloat {
@@ -568,41 +617,10 @@ struct KeyCap: View {
 
     private var corner: CGFloat { scale * 16 }
 
-    /// بالون معاينة مثل كيبورد iOS: الحرف كبيراً فوق المفتاح أثناء الضغط.
-    @ViewBuilder private var previewBalloon: some View {
-        if pressed && !showsAlternates && !caretMode && spec.main != "gap" && !spec.main.isEmpty {
-            VStack(spacing: 0) {
-                if isSymbol {
-                    Image(systemName: spec.main).font(.system(size: 64 * scale, weight: .medium))
-                } else if isSpace {
-                    Text("مسافة").font(.system(size: 52 * scale, weight: .semibold))
-                } else {
-                    Text(output).font(.system(size: 84 * scale, weight: .semibold))
-                }
-            }
-            .foregroundStyle(Color.primary)
-            .frame(minWidth: 150 * scale)
-            .frame(height: 170 * scale)
-            .padding(.horizontal, 24 * scale)
-            .background(
-                RoundedRectangle(cornerRadius: 28 * scale)
-                    .fill(Color.white)
-                    .shadow(color: .black.opacity(0.28), radius: 10 * scale, y: 4 * scale)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 28 * scale)
-                    .stroke(PagesTheme.accent, lineWidth: 3 * scale)
-            )
-            .fixedSize()
-            .offset(y: -(height + 14 * scale))
-            .allowsHitTesting(false)
-            .transition(.opacity)
-        }
-    }
-
+    /// لا بالون معاينة للحرف: الحرف يظهر مرة واحدة عند موضع
+    /// المؤشر في النص فقط. تبقى بدائل الضغط المطوّل وحدها.
     @ViewBuilder private var popup: some View {
         ZStack {
-            previewBalloon
             if showsAlternates {
             HStack(spacing: 0) {
                 ForEach(alternates.indices, id: \.self) { i in
@@ -621,47 +639,114 @@ struct KeyCap: View {
 
     private var pressGesture: some Gesture {
         DragGesture(minimumDistance: 0)
-            .onChanged { value in changed(value.translation) }
-            .onEnded { value in ended(value.translation) }
+            .onChanged { value in
+                changed(translation: value.translation,
+                        location: value.location)
+            }
+            .onEnded { value in
+                ended(translation: value.translation,
+                      location: value.location)
+            }
     }
 
-    private func changed(_ translation: CGSize) {
+    /// هل ما زال الإصبع فوق المفتاح نفسه (بهامش صغير)؟
+    /// الانزلاق خارجه يلغي الإدخال بدل كتابة حرف لم يقصده عمر.
+    private func isInside(_ location: CGPoint) -> Bool {
+        guard keySize.width > 0, keySize.height > 0 else { return true }
+        let margin: CGFloat = 12
+        // السحب لأسفل على مفتاح له رمز علوي إيماءة إدخال
+        // مقصودة، فلا يُلغى بخروجه عن حد المفتاح السفلي.
+        let bottomMargin: CGFloat = spec.top.isEmpty ? margin : 48
+        return location.x >= -margin
+            && location.x <= keySize.width + margin
+            && location.y >= -margin
+            && location.y <= keySize.height + bottomMargin
+    }
+
+    private func changed(translation: CGSize, location: CGPoint) {
+        if pressPhase == 2 { return }
         if !pressed { begin() }
         if caretMode {
-            (UIResponder.focused as? CustomTextView)?.dragCaret(by: translation)
+            CustomTextView.current?.dragCaret(by: translation)
             return
         }
-        guard showsAlternates else { return }
-        let unit: CGFloat = scale * 80
-        let ratio: CGFloat = translation.width / unit
-        let middle: Int = alternates.count / 2
-        let proposed: Int = middle.advanced(by: Int(ratio.rounded()))
-        let last: Int = alternates.count.advanced(by: -1)
-        selection = min(max(proposed, 0), last)
+        if showsAlternates {
+            guard !alternates.isEmpty else { return }
+            let unit: CGFloat = max(scale * 80, 1)
+            let ratio: CGFloat = translation.width / unit
+            let middle: Int = alternates.count / 2
+            let proposed: Int = middle.advanced(by: Int(ratio.rounded()))
+            let last: Int = alternates.count.advanced(by: -1)
+            selection = min(max(proposed, 0), last)
+            return
+        }
+        // خرج الإصبع عن المفتاح قبل الإفلات: إلغاء فوري،
+        // ويتوقف تكرار الحذف أيضاً.
+        if !isInside(location) { cancelPress() }
     }
 
-    private func ended(_ translation: CGSize) {
+    private func ended(translation: CGSize, location: CGPoint) {
         holdTask?.cancel()
         holdTask = nil
         if caretMode {
-            (UIResponder.focused as? CustomTextView)?.endCaretDrag()
+            CustomTextView.current?.endCaretDrag()
             caretMode = false
+            pressPhase = 0
             pressed = false
+            pressedOutput = nil
             lingerHighlight()
             return
         }
+        guard pressed, pressPhase == 1 else {
+            pressPhase = 0
+            pressed = false
+            showsAlternates = false
+            pressedOutput = nil
+            return
+        }
+        pressPhase = 0
         if isDelete {
             pressed = false
+            pressedOutput = nil
             lingerHighlight()
+            return
+        }
+        // الإفلات خارج المفتاح إلغاء، إلا في بدائل الضغط
+        // المطوّل حيث الانزلاق الأفقي هو طريقة الاختيار.
+        guard showsAlternates || isInside(location) else {
+            pressed = false
+            showsAlternates = false
+            pressedOutput = nil
             return
         }
         let flicked: Bool = translation.height > 20 && !spec.top.isEmpty
-        if showsAlternates { onInput(alternates[selection]) }
-        else if flicked { onInput(spec.top) }
-        else { onInput(output) }
+        if showsAlternates, alternates.indices.contains(selection) {
+            onInput(alternates[selection])
+        } else if flicked {
+            onInput(spec.top)
+        } else if let pressedOutput {
+            onInput(pressedOutput)
+        }
         pressed = false
         showsAlternates = false
+        pressedOutput = nil
         lingerHighlight()
+    }
+
+    /// إلغاء نظيف عند الانزلاق خارج المفتاح أو اختفاء الكيبورد:
+    /// لا مؤقتات عالقة، لا بدائل عالقة، لا تكرار حذف بعد الإغلاق.
+    private func cancelPress() {
+        holdTask?.cancel()
+        holdTask = nil
+        releaseTask?.cancel()
+        releaseTask = nil
+        if caretMode { CustomTextView.current?.endCaretDrag() }
+        caretMode = false
+        pressed = false
+        lingering = false
+        showsAlternates = false
+        pressedOutput = nil
+        pressPhase = 2
     }
 
     /// يُبقي تظليل المفتاح ~120ms بعد رفع الإصبع.
@@ -679,6 +764,8 @@ struct KeyCap: View {
         releaseTask?.cancel()
         lingering = false
         pressed = true
+        pressPhase = 1
+        pressedOutput = output
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         onPress()
         if isDelete {
@@ -702,7 +789,7 @@ struct KeyCap: View {
                 try? await Task.sleep(for: .milliseconds(350))
                 guard !Task.isCancelled else { return }
                 caretMode = true
-                (UIResponder.focused as? CustomTextView)?.beginCaretDrag()
+                CustomTextView.current?.beginCaretDrag()
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             }
             return

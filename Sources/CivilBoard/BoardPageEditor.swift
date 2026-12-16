@@ -519,11 +519,11 @@ struct BoardPageEditor: View {
             textsLayer(page: page)
             imagesLayer(page: page)
             videosLayer(page: page)
-            selectionLayer(page: page)
+            selectionLayer(page: page, displayScale: displayScale)
             // الأشكال تُنقر وتُحدَّد في كل الأدوات بما فيها أداة التحديد
             // نفسها (كان حجب اللمس فيها يخفي زر الحذف عن عمر)؛ سحب
             // جسمها معطّل في أداة التحديد وحدها حتى لا يسرق سحب المنطقة.
-            shapesLayer(page: page)
+            shapesLayer(page: page, displayScale: displayScale)
             tablesLayer(page: page).allowsHitTesting(tool != .select)
             anchorsLayer(page: page).allowsHitTesting(tool != .select)
             guidesAndOverlaysLayer(page: page)
@@ -683,7 +683,7 @@ struct BoardPageEditor: View {
     }
 
     @ViewBuilder
-    private func selectionLayer(page: BoardPageData) -> some View {
+    private func selectionLayer(page: BoardPageData, displayScale: CGFloat) -> some View {
             if let rect = liveSelectionRect {
                 Rectangle().fill(PagesTheme.selection.opacity(0.12)).overlay(Rectangle().stroke(PagesTheme.selection, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))).frame(width: rect.width, height: rect.height).position(x: rect.midX, y: rect.midY).allowsHitTesting(false)
             }
@@ -709,10 +709,7 @@ struct BoardPageEditor: View {
                     .zIndex(900)
                 ForEach(0..<8, id: \.self) { handle in
                     let fraction = Self.shapeHandleFractions[handle]
-                    Circle().fill(Color.white)
-                        .overlay(Circle().stroke(PagesTheme.selection, lineWidth: 2))
-                        .frame(width: 20, height: 20)
-                        .frame(width: 38, height: 38)
+                    SelectionHandleView(displayScale: displayScale)
                         .contentShape(Rectangle())
                         .position(x: rect.minX + fraction.0 * rect.width,
                                   y: rect.minY + fraction.1 * rect.height)
@@ -730,9 +727,9 @@ struct BoardPageEditor: View {
                 }
                 if regionBaseline == nil {
                     let barHalfHeight: CGFloat = showRegionPalette ? 54 : 30
-                    let barY = rect.minY > barHalfHeight + 34
-                        ? rect.minY - barHalfHeight - 6
-                        : min(rect.maxY + barHalfHeight + 6, page.pageSize.height - barHalfHeight - 4)
+                    let barY = SelectionChromeLayout.actionBarCenterY(
+                        selection: rect, pageHeight: page.pageSize.height,
+                        barHeight: barHalfHeight * 2)
                     let barHalfWidth = min(210, max(page.pageSize.width / 2 - 8, 60))
                     regionActionBar(rect: rect, page: page)
                         .position(x: min(max(rect.midX, barHalfWidth), max(page.pageSize.width - barHalfWidth, barHalfWidth)),
@@ -855,7 +852,7 @@ struct BoardPageEditor: View {
     }
 
     @ViewBuilder
-    private func shapesLayer(page: BoardPageData) -> some View {
+    private func shapesLayer(page: BoardPageData, displayScale: CGFloat) -> some View {
             // أشكال هندسية مثل Pages: نقرة للتحديد، ٨ مقابض (زوايا +
             // منتصفات أضلاع) للتحجيم الحي، سحب الجسم للتحريك.
             ForEach(page.extras.shapes) { shape in
@@ -873,10 +870,7 @@ struct BoardPageEditor: View {
                                                        style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
                                     ForEach(0..<8, id: \.self) { handle in
                                         let fraction = Self.shapeHandleFractions[handle]
-                                        Circle().fill(Color.white)
-                                            .overlay(Circle().stroke(PagesTheme.selection, lineWidth: 2))
-                                            .frame(width: 20, height: 20)
-                                            .frame(width: 36, height: 36)
+                                        SelectionHandleView(displayScale: displayScale)
                                             .contentShape(Rectangle())
                                             .position(x: fraction.0 * geo.size.width,
                                                       y: fraction.1 * geo.size.height)
@@ -2312,10 +2306,8 @@ struct BoardPageEditor: View {
     private func insertRecognizedText(_ text: String, at point: CGPoint, page: BoardPageData) {
         let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
         let local = CGPoint(x: point.x - writable.minX, y: point.y - writable.minY)
-        if activeTextId == page.id, let view = CustomTextView.current, view.isFirstResponder {
-            view.insertRecognized(text, at: local)
-            return
-        }
+        // دائماً صندوق مستقل عند موضع الحبر، حتى والكيبورد مفتوح،
+        // حتى لا يقفز النص للهامش أو يعيد ترتيبه تدفق نص الجسم.
         session.insertRecognizedText(text, at: local, documentID: documentID, pageIndex: pageIndex)
     }
     

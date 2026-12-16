@@ -4,25 +4,27 @@ import AVFoundation
 import Photos
 import CoreImage
 
-// MARK: - محرر فيديو مثل VN/CapCut
+// MARK: - محرر فيديو مطابق بصرياً لصورة VN
 // النافذة العائمة تبقى مشغَّلة أثناء التمرير في الصفحات، ولا تتوقف
 // إلا إذا أوقفها المستخدم بنفسه.
 //
-// واجهة داكنة مثل VN: معاينة كبيرة تملأ العرض، شريط نقل أسفلها
-// (الزمن يساراً، بداية/تشغيل/نهاية بالمنتصف، تراجع/إعادة يميناً)،
-// وخط زمني سفلي بمسارات (موسيقى/ترجمة/ملصق «انقر للإضافة») ومسار
-// فيديو رئيسي بمصغرات متصلة وشارة مدة، ومسطرة ثوانٍ أسفل الخط تُنقر
-// للقفز لأي ثانية. المؤشر الأبيض ثابت في المنتصف ويمتد عبر المسارات،
-// والخط نفسه ينزلق تحته بإيماءة مخصصة (لا ScrollView): سحب من أي
-// مكان بقصور طبيعي والتصاق خفيف بحدود المقاطع، وقرص للتكبير حول
-// المؤشر، والمعاينة تتبع الإطار عند المؤشر لحظياً. كل الأدوات في
-// الأسفل فقط (لا أي زر علوي). القص بمقابض بيضاء على المقطع المحدد،
-// تقسيم عند المؤشر، حذف، نسخ، إعادة ترتيب بالضغط المطوّل، إضافة
-// فيديو/صورة من الصور أو الملفات (المنتقيات الموجودة في MediaSupport
-// كما هي)، والصورة مقطع بمدة قابلة للضبط. التصدير
-// AVMutableComposition إلى MP4 واحد في Documents/CivilBoard/Videos،
-// ثم مشاركة/حفظ في الصور/إدراج في الصفحة الحالية/تشغيل في النافذة
-// العائمة.
+// مطابقة صورة VN: خلفية #111 في كل المحرر، معاينة كبيرة في النصف
+// العلوي بإطار أسود حول الفيديو، شريط نقل رفيع تحتها (زمن حالي/كلي
+// بأجزاء المئة يساراً، بداية/تشغيل/نهاية بالمنتصف، تراجع/إعادة
+// يميناً)، ثلاث مسارات رمادية داكنة بعرض الشاشة (موسيقى/ترجمة/ملصق
+// «انقر للإضافة» بأيقونة يسار كل مسار)، مسار فيديو رئيسي بمصغرات
+// filmstrip متصلة بلا فجوات وشارة مدة أسفل يسار كل مقطع وزر + أبيض
+// صغير بين المقاطع وفي نهايتها، مسار صوت أصفر رفيع تحت الفيديو،
+// ومسطرة ثوانٍ 00:00 00:02 أسفل الخط. المؤشر الأبيض الرفيع ثابت
+// بالمنتصف ويمتد من شريط النقل حتى المسطرة، والخط ينزلق تحته
+// بإيماءة مخصصة (لا ScrollView): سحب بقصور طبيعي والتصاق خفيف
+// بحدود المقاطع، وقرص للتكبير حول المؤشر، والمعاينة تتبع الإطار
+// عند المؤشر لحظياً. شريط أدوات سفلي أسود بأيقونات خطية بيضاء
+// وعناوين صغيرة قابلة للتمرير أفقياً. بلا أي زر علوي أبداً رغم
+// أزرار صورة VN العلوية؛ قاعدة Omar تسبق. القص بمقابض بيضاء،
+// تقسيم عند المؤشر، حذف، نسخ، ترتيب بالضغط المطوّل، إضافة
+// فيديو/صورة، صورة بمدة قابلة للضبط، وتصدير AVMutableComposition
+// إلى MP4 ثم مشاركة/حفظ في الصور/إدراج في الصفحة/نافذة عائمة.
 
 // MARK: نموذج المقطع
 
@@ -1156,14 +1158,64 @@ final class VideoEditorModel: ObservableObject {
     }
 }
 
-// MARK: - واجهة المحرر (تصميم VN الداكن)
+// MARK: - واجهة المحرر (مطابقة صورة VN)
 
-/// ورقة محرر فيديو بمظهر VN: خلفية سوداء، معاينة كبيرة تملأ
-/// العرض في الأعلى (بلا أي زر علوي)، شريط نقل قرب الخط الزمني،
-/// خط زمني داكن بمصغرات متصلة ومؤشر تشغيل أبيض ثابت في المنتصف
-/// يُسحب الخط نفسه تحته، تحديد بإطار أبيض سميك ومقابض قص بيضاء،
-/// زر + في نهاية الخط، وشريط أدوات سفلي بأيقونات وعناوين عربية.
-/// الإغلاق والتصدير والمشاركة كلها في الأسفل فقط.
+/// ألوان صورة VN: خلفية #111 موحدة، مسارات رمادية داكنة، شريط
+/// أدوات أسود، وأصفر مسار الصوت.
+private enum VideoEditorPalette {
+    static let background = Color(red: 17 / 255, green: 17 / 255, blue: 17 / 255)
+    static let toolbar = Color(red: 5 / 255, green: 5 / 255, blue: 5 / 255)
+    static let track = Color(red: 46 / 255, green: 46 / 255, blue: 46 / 255)
+    static let pill = Color(red: 38 / 255, green: 38 / 255, blue: 38 / 255)
+    static let yellow = Color(red: 1.0, green: 0.80, blue: 0.08)
+    static let hairline = Color.white.opacity(0.08)
+}
+
+/// نسب صورة VN محسوبة من ارتفاع الشاشة: المعاينة النصف العلوي،
+/// وتحتَها شريط نقل رفيع ومسارات ومسار فيديو كبير ومسار صوت أصفر
+/// رفيع ومسطرة، وشريط أدوات سفلي. ما يفيض من الارتفاع (شاشات
+/// طويلة) يبقى فراغاً داكناً بين المسطرة وشريط الأدوات حتى لا
+/// تنكسر النسب.
+private struct VideoEditorMetrics {
+    let previewHeight: CGFloat
+    let transportHeight: CGFloat
+    let trackHeight: CGFloat
+    let clipHeight: CGFloat
+    let audioHeight: CGFloat
+    let rulerHeight: CGFloat
+    let toolbarHeight: CGFloat
+
+    var tracksHeight: CGFloat { trackHeight * 3 + 6 }
+    var timelineHeight: CGFloat {
+        tracksHeight + 6 + clipHeight + 2 + audioHeight + 2 + rulerHeight
+    }
+    init(size: CGSize) {
+        let height: CGFloat = size.height.isFinite ? max(size.height, 320) : 800
+        func clamped(_ value: CGFloat, _ low: CGFloat, _ high: CGFloat) -> CGFloat {
+            min(max(value, low), high)
+        }
+        transportHeight = clamped(height * 0.052, 40, 54)
+        trackHeight = clamped(height * 0.037, 24, 40)
+        clipHeight = clamped(height * 0.096, 58, 104)
+        audioHeight = clamped(height * 0.020, 11, 20)
+        rulerHeight = clamped(height * 0.029, 19, 30)
+        toolbarHeight = clamped(height * 0.070, 54, 72)
+        let timeline: CGFloat = trackHeight * 3 + 6 + 6 + clipHeight
+            + 2 + audioHeight + 2 + rulerHeight
+        let bottom: CGFloat = transportHeight + timeline + toolbarHeight
+        // المعاينة نصف الشاشة العلوي، وتتقلص فقط إن ضاق الارتفاع
+        // عن استيعاب بقية النسب (شاشة قصيرة/أفقية صغيرة).
+        previewHeight = max(min(height * 0.5, height - bottom), 150)
+    }
+}
+
+/// ورقة محرر فيديو بمظهر صورة VN حرفياً في التوزيع: معاينة النصف
+/// العلوي بإطار أسود، شريط نقل رفيع، مسارات رمادية بعرض الشاشة،
+/// مسار فيديو بمصغرات متصلة ومسار صوت أصفر ومسطرة ثوانٍ، ومؤشر
+/// أبيض ثابت بالمنتصف من شريط النقل حتى المسطرة، وشريط أدوات
+/// سفلي أسود قابل للتمرير فيه كل شيء بما فيه التصدير والإغلاق.
+/// لا أي زر علوي. رسائل الحالة وإجراءات ما بعد التصدير ولوحة مدة
+/// الصورة عناصر عائمة فوق شريط الأدوات حتى لا تزحزح النسب.
 struct VideoEditorView: View {
 
     /// فيديو يُفتح به المحرر (مضمّن/تسجيل)؛ nil لبدء مشروع فارغ.
@@ -1183,45 +1235,23 @@ struct VideoEditorView: View {
     @State private var showImageDuration = false
     @State private var imageDurationDraft: Double = 3
 
-    // ألوان CapCut الداكنة.
-    private let editorBackground = Color(red: 0.04, green: 0.04, blue: 0.045)
-    private let panelBackground = Color(red: 0.09, green: 0.09, blue: 0.10)
-    private let toolbarBackground = Color(red: 0.10, green: 0.10, blue: 0.11)
-    private let capCutYellow = Color(red: 1.0, green: 0.84, blue: 0.04)
-    private let hairline = Color.white.opacity(0.09)
-
     var body: some View {
         GeometryReader { geometry in
-            let compact = geometry.size.height < 540
-            VStack(spacing: 0) {
-                preview
-                transportRow(width: geometry.size.width)
-                if !compact {
-                    contextRow
-                }
-                VideoEditorTimeline(model: model,
-                                    pixelsPerSecond: $pixelsPerSecond,
-                                    width: geometry.size.width,
-                                    clipHeight: compact ? 50 : 56,
-                                    showTracks: !compact) {
-                    showAddMenu = true
-                }
-                if showImageDuration, let clip = model.selectedClip, clip.isImage {
-                    imageDurationPanel(clip: clip)
-                }
-                statusStrip
-                if model.exportedURL != nil {
-                    exportedRow
-                }
-                toolsRow
-                actionBar
+            let metrics = VideoEditorMetrics(size: geometry.size)
+            ZStack(alignment: .topLeading) {
+                mainColumn(metrics: metrics, width: geometry.size.width)
+                    .overlay(alignment: .bottom) {
+                        floatingOverlays(metrics: metrics)
+                    }
+                playheadLine(metrics: metrics, width: geometry.size.width)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(width: geometry.size.width, height: geometry.size.height)
         }
-        .background(editorBackground)
+        .background(VideoEditorPalette.background)
         .presentationDetents([.large])
-        .presentationDragIndicator(.visible)
-        .presentationBackground(editorBackground)
+        // لا مؤشر سحب علوي ولا أي زر علوي؛ الإغلاق من الشريط السفلي.
+        .presentationDragIndicator(.hidden)
+        .presentationBackground(VideoEditorPalette.background)
         .preferredColorScheme(.dark)
         .environment(\.layoutDirection, .rightToLeft)
         .task {
@@ -1229,6 +1259,14 @@ struct VideoEditorView: View {
             didLoadInitial = true
             if let initialFileURL {
                 await model.addVideo(url: initialFileURL, title: initialTitle)
+            }
+        }
+        .task(id: model.statusMessage) {
+            // رسالة الحالة عائمة مؤقتة؛ لا تحجب المسطرة طويلاً.
+            guard let message = model.statusMessage, !model.isExporting else { return }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if model.statusMessage == message {
+                model.statusMessage = nil
             }
         }
         .onDisappear {
@@ -1294,14 +1332,81 @@ struct VideoEditorView: View {
         }
     }
 
+    /// عمود المحرر بنسب الصورة: معاينة النصف العلوي، شريط نقل،
+    /// خط زمني، فراغ داكن فائض إن وجد، شريط أدوات سفلي ملتصق
+    /// بالأسفل.
+    private func mainColumn(metrics: VideoEditorMetrics,
+                            width: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            preview(height: metrics.previewHeight)
+            transportRow(height: metrics.transportHeight)
+            VideoEditorTimeline(model: model,
+                                pixelsPerSecond: $pixelsPerSecond,
+                                width: width,
+                                metrics: metrics) {
+                showAddMenu = true
+            }
+            Spacer(minLength: 0)
+            toolsRow(height: metrics.toolbarHeight)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(VideoEditorPalette.background)
+    }
+
+    /// المؤشر الأبيض الرفيع الثابت بالمنتصف، يمتد من شريط النقل
+    /// حتى مسطرة الثواني، والخط ينزلق تحته.
+    private func playheadLine(metrics: VideoEditorMetrics,
+                              width: CGFloat) -> some View {
+        Rectangle()
+            .fill(Color.white)
+            .frame(width: 1.5,
+                   height: metrics.transportHeight + metrics.timelineHeight)
+            .shadow(color: Color.black.opacity(0.55), radius: 1.5)
+            .offset(x: width / 2 - 0.75, y: metrics.previewHeight)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
+    /// عناصر عائمة فوق شريط الأدوات (مدة صورة/ما بعد التصدير/
+    /// حالة) حتى تبقى نسب الصورة ثابتة عند ظهورها واختفائها.
+    private var hasFloatingContent: Bool {
+        (showImageDuration && model.selectedClip?.isImage == true)
+            || model.exportedURL != nil
+            || model.exportProgress != nil
+            || model.errorMessage != nil
+            || model.statusMessage != nil
+    }
+
+    @ViewBuilder
+    private func floatingOverlays(metrics: VideoEditorMetrics) -> some View {
+        if hasFloatingContent {
+            floatingStack(metrics: metrics)
+        }
+    }
+
+    private func floatingStack(metrics: VideoEditorMetrics) -> some View {
+        VStack(spacing: 8) {
+            if showImageDuration, let clip = model.selectedClip, clip.isImage {
+                imageDurationPanel(clip: clip)
+            }
+            if model.exportedURL != nil {
+                exportedRow
+            }
+            statusPill
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, metrics.toolbarHeight + 10)
+        .frame(maxWidth: .infinity)
+    }
+
     /// تأجيل فتح المنتقي حتى يختفي حوار الاختيار، وإلا قد لا يظهر.
     private func presentPicker(_ open: @escaping () -> Void) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { open() }
     }
 
-    // MARK: المعاينة (بلا أزرار)
+    // MARK: المعاينة (النصف العلوي، إطار أسود، بلا أزرار)
 
-    private var preview: some View {
+    private func preview(height: CGFloat) -> some View {
         ZStack {
             Color.black
             if model.clips.isEmpty {
@@ -1309,7 +1414,7 @@ struct VideoEditorView: View {
                     Image(systemName: "film.stack")
                         .font(.system(size: 40, weight: .light))
                         .foregroundStyle(Color.white.opacity(0.45))
-                    Text("أضف فيديو أو صورة من زر + في نهاية الخط الزمني")
+                    Text("أضف فيديو أو صورة من زر + على الخط الزمني")
                         .font(.subheadline)
                         .foregroundStyle(Color.white.opacity(0.75))
                         .multilineTextAlignment(.center)
@@ -1325,95 +1430,88 @@ struct VideoEditorView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black)
+        // إطار أسود حول الفيديو داخل خلفية #111 كما في الصورة.
+        .padding(6)
+        .frame(height: height)
+        .frame(maxWidth: .infinity)
+        .background(VideoEditorPalette.background)
         .accessibilityLabel("معاينة الفيديو")
     }
 
-    // MARK: شريط النقل قرب الخط الزمني
+    // MARK: شريط النقل الرفيع تحت المعاينة
 
-    private func transportRow(width: CGFloat) -> some View {
-        let narrow = width < 560
-        return HStack(spacing: 4) {
-            Text("\(Self.formatTime(model.playhead)) / \(Self.formatTime(model.totalDuration))")
-                .font(.system(size: narrow ? 11 : 13, weight: .medium).monospacedDigit())
-                .foregroundStyle(Color.white.opacity(0.9))
-                .frame(width: narrow ? 100 : 132, alignment: .leading)
-            Spacer(minLength: 0)
-            VideoEditorTransportButton(systemImage: "backward.end.fill",
-                                       label: "إلى البداية",
-                                       enabled: !model.clips.isEmpty) {
-                model.seek(to: 0)
+    /// مثل الصورة: الزمن الحالي/الكلي بأجزاء المئة يساراً،
+    /// بداية/تشغيل/نهاية بالمنتصف تماماً، تراجع/إعادة يميناً.
+    private func transportRow(height: CGFloat) -> some View {
+        ZStack {
+            HStack(spacing: 2) {
+                transportTimeText
+                Spacer(minLength: 0)
+                VideoEditorTransportButton(systemImage: "arrow.uturn.backward",
+                                           label: "تراجع",
+                                           enabled: model.canUndo) {
+                    model.undo()
+                }
+                VideoEditorTransportButton(systemImage: "arrow.uturn.forward",
+                                           label: "إعادة",
+                                           enabled: model.canRedo) {
+                    model.redo()
+                }
             }
-            Button {
-                model.togglePlay()
-            } label: {
-                Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 19, weight: .bold))
-                    .foregroundStyle(Color.black)
-                    .frame(width: 46, height: 46)
-                    .background(Color.white, in: Circle())
-            }
-            .buttonStyle(.plain)
-            .disabled(model.clips.isEmpty)
-            .opacity(model.clips.isEmpty ? 0.35 : 1)
-            .accessibilityLabel(model.isPlaying ? "إيقاف مؤقت" : "تشغيل المعاينة")
-            VideoEditorTransportButton(systemImage: "forward.end.fill",
-                                       label: "إلى النهاية",
-                                       enabled: !model.clips.isEmpty) {
-                model.seek(to: model.totalDuration)
-            }
-            Spacer(minLength: 0)
-            VideoEditorTransportButton(systemImage: "arrow.uturn.backward",
-                                       label: "تراجع",
-                                       enabled: model.canUndo) {
-                model.undo()
-            }
-            VideoEditorTransportButton(systemImage: "arrow.uturn.forward",
-                                       label: "إعادة",
-                                       enabled: model.canRedo) {
-                model.redo()
+            HStack(spacing: 16) {
+                VideoEditorTransportButton(systemImage: "backward.end.fill",
+                                           label: "إلى البداية",
+                                           enabled: !model.clips.isEmpty) {
+                    model.seek(to: 0)
+                }
+                playButton
+                VideoEditorTransportButton(systemImage: "forward.end.fill",
+                                           label: "إلى النهاية",
+                                           enabled: !model.clips.isEmpty) {
+                    model.seek(to: model.totalDuration)
+                }
             }
         }
         // شريط نقل VN يساراً لليمين: الزمن يساراً والتراجع/الإعادة يميناً.
         .environment(\.layoutDirection, .leftToRight)
         .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(panelBackground)
+        .frame(height: height)
+        .background(VideoEditorPalette.background)
         .overlay(alignment: .bottom) {
-            Rectangle().fill(hairline).frame(height: 0.5)
+            Rectangle().fill(VideoEditorPalette.hairline).frame(height: 0.5)
         }
     }
 
-    // MARK: سطر معلومات المقطع المحدد
-
-    private var contextRow: some View {
-        HStack(spacing: 10) {
-            selectedClipInfoText
-                .frame(maxWidth: .infinity, alignment: .leading)
+    private var transportTimeText: some View {
+        HStack(spacing: 5) {
+            Text(Self.formatTransportTime(model.playhead))
+                .foregroundStyle(Color.white)
+            Text("/ \(Self.formatTransportTime(model.totalDuration))")
+                .foregroundStyle(Color.white.opacity(0.45))
         }
-        .padding(.horizontal, 12)
-        .frame(height: 30)
-        .background(editorBackground)
+        .font(.system(size: 13, weight: .medium).monospacedDigit())
+        .lineLimit(1)
+        .fixedSize()
+        .accessibilityLabel("الزمن الحالي \(Self.formatTransportTime(model.playhead)) من \(Self.formatTransportTime(model.totalDuration))")
     }
 
-    @ViewBuilder
-    private var selectedClipInfoText: some View {
-        if let clip = model.selectedClip {
-            Text(clip.isImage
-                 ? "\(clip.title) · مدة \(Self.formatTime(clip.duration))"
-                 : "\(clip.title) · \(Self.formatTime(clip.duration)) (قص \(Self.formatTime(clip.trimStart)) – \(Self.formatTime(clip.trimEnd)))")
-                .font(.system(size: 11))
-                .foregroundStyle(Color.white.opacity(0.55))
-                .lineLimit(1)
-        } else if model.clips.isEmpty {
-            Text("الخط الزمني فارغ")
-                .font(.system(size: 11))
-                .foregroundStyle(Color.white.opacity(0.4))
-        } else {
-            Text("اسحب الشريط السفلي لأي ثانية، وانقر مسطرة الثواني للقفز، واضغط مطولاً على مقطع لترتيبه")
-                .font(.system(size: 11))
-                .foregroundStyle(Color.white.opacity(0.4))
-                .lineLimit(1)
+    private var playButton: some View {
+        Button {
+            model.togglePlay()
+        } label: {
+            Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
+                .font(.system(size: 21, weight: .semibold))
+                .foregroundStyle(Color.white)
+                .frame(width: 44, height: 44)
+                // خلفية بلون الشريط تحجب خط المؤشر خلف أيقونة التشغيل.
+                .background(VideoEditorPalette.background)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .disabled(model.clips.isEmpty)
+        .opacity(model.clips.isEmpty ? 0.3 : 1)
+        .accessibilityLabel(model.isPlaying ? "إيقاف مؤقت" : "تشغيل المعاينة")
     }
 
     // MARK: مدة الصورة
@@ -1430,31 +1528,34 @@ struct VideoEditorView: View {
                     model.setImageDuration(id: clip.id, seconds: imageDurationDraft)
                 }
             }
-            .tint(capCutYellow)
+            .tint(VideoEditorPalette.yellow)
             Text(Self.formatTime(imageDurationDraft))
                 .font(.subheadline.monospacedDigit())
                 .foregroundStyle(Color.white.opacity(0.85))
                 .frame(width: 56)
             Button("تم") { showImageDuration = false }
                 .font(.subheadline.weight(.bold))
-                .foregroundStyle(capCutYellow)
+                .foregroundStyle(VideoEditorPalette.yellow)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(panelBackground)
-        .overlay(alignment: .top) {
-            Rectangle().fill(hairline).frame(height: 0.5)
+        .background(VideoEditorPalette.pill,
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(VideoEditorPalette.hairline, lineWidth: 0.5)
         }
     }
 
-    // MARK: الحالة والتقدم
+    // MARK: الحالة والتقدم (عائمة فوق شريط الأدوات)
 
     @ViewBuilder
-    private var statusStrip: some View {
+    private var statusPill: some View {
         if let progress = model.exportProgress {
             HStack(spacing: 12) {
                 ProgressView(value: progress.isFinite ? min(max(progress, 0), 1) : 0)
-                    .tint(capCutYellow)
+                    .tint(VideoEditorPalette.yellow)
+                    .frame(width: 170)
                 Text("\(Int((min(max(progress.isFinite ? progress : 0, 0), 1) * 100).rounded()))٪")
                     .font(.footnote.monospacedDigit())
                     .foregroundStyle(Color.white)
@@ -1464,23 +1565,37 @@ struct VideoEditorView: View {
                 .font(.footnote.weight(.semibold))
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-            .background(panelBackground)
+            .padding(.vertical, 10)
+            .background(VideoEditorPalette.pill, in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(VideoEditorPalette.hairline, lineWidth: 0.5)
+            }
         } else if let error = model.errorMessage {
-            statusText(error, color: Color.red.opacity(0.95))
+            statusPillButton(error, color: Color.red.opacity(0.95))
         } else if let status = model.statusMessage {
-            statusText(status, color: Color.white.opacity(0.65))
+            statusPillButton(status, color: Color.white.opacity(0.88))
         }
     }
 
-    private func statusText(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.footnote)
-            .foregroundStyle(color)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 6)
-            .background(panelBackground)
+    private func statusPillButton(_ text: String, color: Color) -> some View {
+        Button {
+            model.errorMessage = nil
+            model.statusMessage = nil
+        } label: {
+            Text(text)
+                .font(.footnote)
+                .foregroundStyle(color)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .background(VideoEditorPalette.pill, in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(VideoEditorPalette.hairline, lineWidth: 0.5)
+                }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(text)
+        .accessibilityHint("انقر للإخفاء")
     }
 
     // MARK: إجراءات ما بعد التصدير
@@ -1521,12 +1636,14 @@ struct VideoEditorView: View {
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 10)
             .padding(.vertical, 8)
         }
-        .background(panelBackground)
-        .overlay(alignment: .top) {
-            Rectangle().fill(hairline).frame(height: 0.5)
+        .background(VideoEditorPalette.pill,
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(VideoEditorPalette.hairline, lineWidth: 0.5)
         }
     }
 
@@ -1544,116 +1661,84 @@ struct VideoEditorView: View {
         model.clips.firstIndex(where: { $0.id == model.selectedID })
     }
 
-    private var toolsRow: some View {
+    /// شريط أدوات سفلي أسود مثل الصورة: أيقونات خطية بيضاء
+    /// وعناوين صغيرة تحتها، مرتبة أفقياً قابلة للتمرير، وفيه
+    /// التصدير والإغلاق (لا شريط إجراءات منفصل ولا أزرار علوية).
+    private func toolsRow(height: CGFloat) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 2) {
                 VideoEditorToolButton(title: "إضافة", systemImage: "plus",
-                                      enabled: true) {
+                                      height: height, enabled: true) {
                     showAddMenu = true
                 }
                 VideoEditorToolButton(title: "تقسيم", systemImage: "scissors",
+                                      height: height,
                                       enabled: !model.clips.isEmpty) {
                     model.splitAtPlayhead()
                 }
-                VideoEditorToolButton(title: "قص البداية",
+                VideoEditorToolButton(title: "قص بداية",
                                       systemImage: "arrow.right.to.line",
+                                      height: height,
                                       enabled: model.selectedClip != nil) {
                     model.trimSelectedToPlayhead(keepAfter: true)
                 }
-                VideoEditorToolButton(title: "قص النهاية",
+                VideoEditorToolButton(title: "قص نهاية",
                                       systemImage: "arrow.left.to.line",
+                                      height: height,
                                       enabled: model.selectedClip != nil) {
                     model.trimSelectedToPlayhead(keepAfter: false)
                 }
-                VideoEditorToolButton(title: "نسخ", systemImage: "doc.on.doc",
-                                      enabled: model.selectedClip != nil) {
-                    model.copySelected()
-                }
                 VideoEditorToolButton(title: "حذف", systemImage: "trash",
+                                      height: height,
                                       enabled: model.selectedClip != nil) {
                     model.deleteSelected()
                 }
+                VideoEditorToolButton(title: "نسخ", systemImage: "doc.on.doc",
+                                      height: height,
+                                      enabled: model.selectedClip != nil) {
+                    model.copySelected()
+                }
                 VideoEditorToolButton(title: "تقديم", systemImage: "arrow.left",
+                                      height: height,
                                       enabled: (selectedIndex ?? 0) > 0) {
                     model.moveSelected(by: -1)
                 }
                 VideoEditorToolButton(title: "تأخير", systemImage: "arrow.right",
+                                      height: height,
                                       enabled: selectedIndex != nil
                                           && (selectedIndex ?? 0) < model.clips.count - 1) {
                     model.moveSelected(by: 1)
                 }
-                if let clip = model.selectedClip, clip.isImage {
-                    VideoEditorToolButton(title: "مدة الصورة", systemImage: "timer",
-                                          enabled: true) {
+                VideoEditorToolButton(title: "مدة صورة", systemImage: "timer",
+                                      height: height,
+                                      enabled: model.selectedClip?.isImage == true) {
+                    if let clip = model.selectedClip, clip.isImage {
                         imageDurationDraft = clip.duration
                         showImageDuration.toggle()
                     }
                 }
+                VideoEditorToolButton(title: "تصدير",
+                                      systemImage: "square.and.arrow.up",
+                                      height: height,
+                                      enabled: !model.clips.isEmpty
+                                          && !model.isExporting,
+                                      showsDoneBadge: model.exportedURL != nil) {
+                    model.export()
+                }
+                VideoEditorToolButton(title: "إغلاق", systemImage: "xmark",
+                                      height: height, enabled: true) {
+                    onClose()
+                }
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 4)
         }
-        .background(toolbarBackground)
+        .frame(height: height)
+        .background(VideoEditorPalette.toolbar)
         .overlay(alignment: .top) {
-            Rectangle().fill(hairline).frame(height: 0.5)
+            Rectangle().fill(VideoEditorPalette.hairline).frame(height: 0.5)
         }
-    }
-
-    // MARK: الشريط السفلي الرئيسي (إغلاق + تصدير)
-
-    private var actionBar: some View {
-        HStack(spacing: 12) {
-            Button(action: onClose) {
-                HStack(spacing: 6) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .bold))
-                    Text("إغلاق")
-                        .font(.headline)
-                }
-                .foregroundStyle(Color.white)
-                .padding(.horizontal, 18)
-                .padding(.vertical, 12)
-                .background(Color.white.opacity(0.12),
-                            in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("إغلاق المحرر")
-
-            Spacer(minLength: 0)
-
-            if model.exportedURL != nil {
-                HStack(spacing: 4) {
-                    Image(systemName: "checkmark.circle.fill")
-                    Text("تم التصدير")
-                        .font(.subheadline.weight(.semibold))
-                }
-                .foregroundStyle(Color.green)
-            }
-
-            Button {
-                model.export()
-            } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: "square.and.arrow.down")
-                        .font(.system(size: 15, weight: .bold))
-                    Text(model.isExporting ? "جارٍ التصدير…" : "تصدير")
-                        .font(.headline)
-                }
-                .foregroundStyle(Color.black)
-                .padding(.horizontal, 28)
-                .padding(.vertical, 12)
-                .background(capCutYellow,
-                            in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .disabled(model.clips.isEmpty || model.isExporting)
-            .opacity(model.clips.isEmpty || model.isExporting ? 0.4 : 1)
-            .accessibilityLabel("دمج المقاطع وتصدير الفيديو MP4")
-        }
-        .padding(.horizontal, 14)
-        .padding(.top, 8)
-        .padding(.bottom, 12)
-        .background(toolbarBackground)
+        // ترتيب الأدوات يساراً لليمين كما في الصورة.
+        .environment(\.layoutDirection, .leftToRight)
     }
 
     private static func formatTime(_ seconds: Double) -> String {
@@ -1663,25 +1748,35 @@ struct VideoEditorView: View {
         let rest = clamped - Double(minutes * 60)
         return String(format: "%d:%04.1f", minutes, rest)
     }
+
+    /// زمن شريط النقل بصيغة الصورة: 0:11.49 (أجزاء المئة).
+    private static func formatTransportTime(_ seconds: Double) -> String {
+        let clamped = seconds.isFinite ? min(max(seconds, 0), 604_800) : 0
+        let centiseconds = Int((clamped * 100).rounded())
+        return String(format: "%d:%02d.%02d",
+                      centiseconds / 6000,
+                      (centiseconds % 6000) / 100,
+                      centiseconds % 100)
+    }
 }
 
 // MARK: - الخط الزمني (VN): مؤشر ثابت والخط ينزلق تحته
 
-/// الخط الزمني السفلي مثل VN، بإيماءة مخصصة لا ScrollView:
-/// المؤشر الأبيض ثابت في منتصف الشاشة ويمتد عبر المسارات، والمحتوى
-/// (مقاطع بمصغرات + مسطرة ثوانٍ أسفلها) ينزلق تحته بإزاحة محسوبة من
-/// زمن العرض. السحب من أي مكان على الشريط يحرّك الخط ١:١ مع الإصبع
-/// ثم يكمل بقصور طبيعي (تباطؤ أسي مثل UIScrollView) ويلتصق بخفة
-/// بحدود المقاطع، والقرص يغيّر مقياس الزمن حول المؤشر، والنقر على
-/// مسطرة الثواني يقفز لتلك الثانية، وأثناء التشغيل يتحرك الخط تحت
-/// المؤشر بإطار-بإطار من زمن المشغّل نفسه. مسارات الموسيقى/الترجمة/
-/// الملصق صفوف «انقر للإضافة» ثابتة كما في VN (غير مفعّلة بعد).
+/// الخط الزمني السفلي مثل صورة VN، بإيماءة مخصصة لا ScrollView:
+/// ثلاث مسارات رمادية داكنة بعرض الشاشة (موسيقى/ترجمة/ملصق
+/// «انقر للإضافة» بأيقونة يسار كل مسار)، مسار فيديو رئيسي بمصغرات
+/// متصلة بلا فجوات وزر + أبيض صغير بين المقاطع وفي نهايتها،
+/// مسار صوت أصفر رفيع تحت الفيديو، ومسطرة ثوانٍ 00:00 00:02
+/// أسفل الخط تُنقر للقفز لأي ثانية. المؤشر الأبيض ثابت بالمنتصف
+/// (ترسمه الواجهة الأم من شريط النقل حتى المسطرة) والمحتوى ينزلق
+/// تحته بإزاحة محسوبة من زمن العرض: سحب من أي مكان بقصور طبيعي
+/// والتصاق خفيف بحدود المقاطع، وقرص للتكبير حول المؤشر، وأثناء
+/// التشغيل يتحرك الخط تحت المؤشر بإطار-بإطار من زمن المشغّل.
 private struct VideoEditorTimeline: View {
     @ObservedObject var model: VideoEditorModel
     @Binding var pixelsPerSecond: CGFloat
     let width: CGFloat
-    let clipHeight: CGFloat
-    let showTracks: Bool
+    let metrics: VideoEditorMetrics
     let onAdd: () -> Void
 
     /// زمن المؤشر المعروض بصرياً؛ إزاحة المحتوى مشتقة منه، فأي تغيير
@@ -1704,39 +1799,26 @@ private struct VideoEditorTimeline: View {
     @State private var zoomStartPPS: CGFloat?
     @State private var isZooming = false
 
-    private let timelineBackground = Color(red: 0.07, green: 0.07, blue: 0.075)
-    private let capCutYellow = Color(red: 1.0, green: 0.84, blue: 0.04)
-    private let hairline = Color.white.opacity(0.09)
-    private let clipSpacing: CGFloat = 2
-    private let addButtonWidth: CGFloat = 46
-    private let rulerHeight: CGFloat = 24
-    private let trackRowHeight: CGFloat = 24
+    /// المصغرات متصلة بلا أي فجوة بين المقاطع كما في الصورة.
+    private let clipSpacing: CGFloat = 0
+    private var clipHeight: CGFloat { metrics.clipHeight }
+    private var trackRowHeight: CGFloat { metrics.trackHeight }
+    private var audioHeight: CGFloat { metrics.audioHeight }
+    private var rulerHeight: CGFloat { metrics.rulerHeight }
     /// مسافة الالتصاق بحدود المقاطع بالنقاط.
     private let snapThreshold: CGFloat = 9
 
-    private var totalHeight: CGFloat {
-        let tracks = showTracks ? trackRowHeight * 3 + 8 + 5 : 0
-        return tracks + clipHeight + 2 + rulerHeight + 12
-    }
+    private var totalHeight: CGFloat { metrics.timelineHeight }
 
     var body: some View {
-        ZStack {
-            VStack(spacing: 5) {
-                if showTracks {
-                    trackRows
-                }
-                movingContent
-            }
-            .padding(.vertical, 6)
-            centerPlayhead
+        VStack(spacing: 6) {
+            trackRows
+            movingContent
         }
         .frame(height: totalHeight)
-        .background(timelineBackground)
-        .overlay(alignment: .top) {
-            Rectangle().fill(hairline).frame(height: 0.5)
-        }
+        .background(VideoEditorPalette.background)
         .overlay(alignment: .bottom) {
-            Rectangle().fill(hairline).frame(height: 0.5)
+            Rectangle().fill(VideoEditorPalette.hairline).frame(height: 0.5)
         }
         .clipped()
         // الخط الزمني يسير يساراً لليمين مثل VN حتى مع واجهة عربية.
@@ -1814,37 +1896,41 @@ private struct VideoEditorTimeline: View {
         ZStack(alignment: .topLeading) {
             VStack(alignment: .leading, spacing: 2) {
                 clipsRow
+                audioTrack
                 ruler
             }
             .offset(x: width / 2 - currentShift)
         }
-        .frame(width: width, height: clipHeight + 2 + rulerHeight,
+        .frame(width: width,
+               height: clipHeight + 2 + audioHeight + 2 + rulerHeight,
                alignment: .topLeading)
     }
 
-    /// مؤشر التشغيل الأبيض الثابت في المنتصف، يمتد عبر المسارات كلها.
-    private var centerPlayhead: some View {
-        ZStack(alignment: .top) {
-            Rectangle()
-                .fill(Color.white)
-                .frame(width: 2, height: totalHeight)
-                .shadow(color: Color.black.opacity(0.6), radius: 2)
-            Circle()
-                .fill(Color.white)
-                .frame(width: 11, height: 11)
-                .overlay {
-                    Circle().stroke(Color.black.opacity(0.35), lineWidth: 1)
-                }
-                .offset(y: 2)
+    /// مسار الصوت الأصفر الرفيع تحت مسار الفيديو، ينزلق معه.
+    private var audioTrack: some View {
+        VideoEditorAudioTrack(segments: audioSegments,
+                              width: timelineContentWidth,
+                              height: audioHeight)
+            .equatable()
+    }
+
+    private var audioSegments: [VideoEditorAudioSegment] {
+        if model.clips.isEmpty {
+            return [VideoEditorAudioSegment(x: 0, width: 200, isImage: true)]
         }
-        .frame(maxWidth: .infinity, alignment: .center)
-        .allowsHitTesting(false)
+        let frames = clipFrames
+        return model.clips.enumerated().map { index, clip in
+            let frame = frames.indices.contains(index)
+                ? frames[index] : (id: clip.id, x: 0, width: 0)
+            return VideoEditorAudioSegment(x: frame.x, width: frame.width,
+                                           isImage: clip.isImage)
+        }
     }
 
     // MARK: مسارات VN (موسيقى/ترجمة/ملصق)
 
     private var trackRows: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 3) {
             trackRow(title: "موسيقى", systemImage: "music.note",
                      message: "مسار الموسيقى غير مفعّل بعد؛ أضف مقاطع الفيديو والصورة من زر +.")
             trackRow(title: "ترجمة", systemImage: "captions.bubble",
@@ -1852,30 +1938,27 @@ private struct VideoEditorTimeline: View {
             trackRow(title: "ملصق", systemImage: "face.smiling",
                      message: "مسار الملصقات غير مفعّل بعد.")
         }
-        .padding(.horizontal, 10)
     }
 
+    /// مسار رمادي داكن بعرض الشاشة كاملاً: أيقونة يساراً ونص
+    /// «انقر لإضافة …» بالمنتصف، بلا حدود منقّطة ولا حواف مدوّرة.
     private func trackRow(title: String, systemImage: String,
                           message: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "plus")
-                .font(.system(size: 10, weight: .bold))
-            Image(systemName: systemImage)
-                .font(.system(size: 11, weight: .medium))
-            Text("\(title) · انقر للإضافة")
-                .font(.system(size: 11, weight: .medium))
-            Spacer(minLength: 0)
+        ZStack {
+            Text("انقر لإضافة \(title)")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Color.white.opacity(0.5))
+            HStack(spacing: 0) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 15, weight: .regular))
+                    .foregroundStyle(Color.white.opacity(0.75))
+                    .frame(width: 38)
+                Spacer(minLength: 0)
+            }
         }
-        .foregroundStyle(Color.white.opacity(0.65))
-        .padding(.horizontal, 10)
+        .frame(maxWidth: .infinity)
         .frame(height: trackRowHeight)
-        .background(Color.white.opacity(0.05),
-                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.14),
-                              style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-        }
+        .background(VideoEditorPalette.track)
         .contentShape(Rectangle())
         .onTapGesture {
             stopMotionForTap()
@@ -2169,7 +2252,7 @@ private struct VideoEditorTimeline: View {
 
     private var rulerLabelStep: Int {
         for multiplier in [1, 2, 3, 5, 10, 20]
-        where CGFloat(rulerStep * multiplier) * pixelsPerSecond >= 64 {
+        where CGFloat(rulerStep * multiplier) * pixelsPerSecond >= 54 {
             return rulerStep * multiplier
         }
         return rulerStep * 20
@@ -2193,6 +2276,7 @@ private struct VideoEditorTimeline: View {
             labelStep: rulerLabelStep,
             width: timelineContentWidth,
             height: rulerHeight)
+            .equatable()
             .contentShape(Rectangle())
             .gesture(rulerGesture)
             .accessibilityLabel("مسطرة الثواني، انقرها للقفز لتلك الثانية")
@@ -2237,53 +2321,64 @@ private struct VideoEditorTimeline: View {
                         clipView(clip)
                     }
                 }
-                addClipButton
-                    .padding(.leading, 6)
+                // مساحة لزر + في نهاية الخط حتى يبقى داخل حدود الصف.
+                Color.clear.frame(width: 11, height: clipHeight)
             }
             if let dropTargetIndex, draggingClipID != nil {
                 Rectangle()
-                    .fill(capCutYellow)
+                    .fill(VideoEditorPalette.yellow)
                     .frame(width: 3, height: clipHeight + 6)
                     .offset(x: dropBoundaryX(index: dropTargetIndex) - 1.5, y: -3)
                     .allowsHitTesting(false)
             }
+            plusButtons
         }
         .frame(height: clipHeight)
     }
 
-    private var emptyTimelineStrip: some View {
-        RoundedRectangle(cornerRadius: 6, style: .continuous)
-            .strokeBorder(Color.white.opacity(0.25),
-                          style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
-            .background(Color.white.opacity(0.04),
-                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .frame(width: 200, height: clipHeight)
+    /// مواضع أزرار + البيضاء الصغيرة: عند كل حد بين مقطعين وفي
+    /// نهاية الخط، كما في الصورة.
+    private var plusButtonPositions: [CGFloat] {
+        if model.clips.isEmpty { return [200] }
+        return Array(clipFrames.dropFirst().map { $0.x })
+            + [timelineContentWidth]
     }
 
-    /// زر + الواضح في نهاية الخط الزمني كما في VN. نقرة لا Button
-    /// حتى يبدأ سحب الخط أيضاً من فوقه.
-    private var addClipButton: some View {
-        VStack(spacing: 2) {
+    private var plusButtons: some View {
+        ForEach(Array(plusButtonPositions.enumerated()), id: \.offset) { _, x in
+            plusButton
+                .offset(x: x - 11, y: clipHeight / 2 - 11)
+        }
+    }
+
+    /// زر + أبيض صغير على حد المقطع. نقرة لا Button حتى يبدأ سحب
+    /// الخط أيضاً من فوقه.
+    private var plusButton: some View {
+        ZStack {
+            Circle()
+                .fill(Color.white)
             Image(systemName: "plus")
-                .font(.system(size: 20, weight: .semibold))
-            Text("إضافة")
-                .font(.system(size: 9, weight: .medium))
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(Color.black)
         }
-        .foregroundStyle(Color.white)
-        .frame(width: addButtonWidth, height: clipHeight)
-        .background(Color.white.opacity(0.13),
-                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .stroke(Color.white.opacity(0.35), lineWidth: 1)
-        }
-        .contentShape(Rectangle())
+        .frame(width: 22, height: 22)
+        .shadow(color: Color.black.opacity(0.5), radius: 2)
+        .contentShape(Circle())
         .onTapGesture {
             stopMotionForTap()
             onAdd()
         }
         .accessibilityLabel("إضافة فيديو أو صورة")
         .accessibilityAddTraits(.isButton)
+    }
+
+    private var emptyTimelineStrip: some View {
+        RoundedRectangle(cornerRadius: 4, style: .continuous)
+            .strokeBorder(Color.white.opacity(0.25),
+                          style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+            .background(Color.white.opacity(0.04),
+                        in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .frame(width: 200, height: clipHeight)
     }
 
     /// موضع خط الإفلات عند ترتيب المقاطع بالسحب.
@@ -2304,6 +2399,7 @@ private struct VideoEditorTimeline: View {
                                     height: clipHeight,
                                     selected: selected,
                                     isDragging: isDragging)
+            .equatable()
             .overlay(alignment: .leading) {
                 if selected {
                     trimHandle(clip: clip, isStart: true)
@@ -2319,7 +2415,7 @@ private struct VideoEditorTimeline: View {
                     radius: isDragging ? 8 : 0, y: isDragging ? 4 : 0)
             .offset(x: isDragging ? dragTranslationX : 0)
             .zIndex(isDragging ? 2 : 0)
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
             .onTapGesture {
                 stopMotionForTap()
                 model.select(clip)
@@ -2334,9 +2430,9 @@ private struct VideoEditorTimeline: View {
     private func trimHandle(clip: VideoEditorClip, isStart: Bool) -> some View {
         ZStack(alignment: isStart ? .leading : .trailing) {
             Color.clear
-            RoundedRectangle(cornerRadius: 5, style: .continuous)
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
                 .fill(Color.white)
-                .frame(width: 18, height: clipHeight)
+                .frame(width: 16, height: clipHeight)
                 .overlay {
                     Image(systemName: isStart ? "chevron.left" : "chevron.right")
                         .font(.system(size: 11, weight: .heavy))
@@ -2510,14 +2606,16 @@ private struct VideoEditorClipStrip: View, Equatable {
         ZStack(alignment: .bottomLeading) {
             filmstrip
             durationChip
-                .padding(4)
+                .padding(.leading, 5)
+                .padding(.bottom, 5)
         }
         .frame(width: width, height: height)
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        // حواف شبه حادة حتى تتصل المصغرات بلا فجوات كما في الصورة.
+        .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .stroke(selected || isDragging ? Color.white : Color.black.opacity(0.4),
-                        lineWidth: selected || isDragging ? 3 : 1)
+            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                .stroke(selected || isDragging ? Color.white : Color.black.opacity(0.45),
+                        lineWidth: selected || isDragging ? 2.5 : 1)
         }
     }
 
@@ -2587,7 +2685,8 @@ private struct VideoEditorClipStrip: View, Equatable {
         .foregroundStyle(Color.white)
         .padding(.horizontal, 5)
         .padding(.vertical, 2)
-        .background(Color.black.opacity(0.55), in: Capsule())
+        .background(Color.black.opacity(0.6),
+                    in: RoundedRectangle(cornerRadius: 4, style: .continuous))
         .environment(\.layoutDirection, .leftToRight)
     }
 
@@ -2599,8 +2698,85 @@ private struct VideoEditorClipStrip: View, Equatable {
     }
 }
 
-/// مسطرة ثوانٍ أسفل الخط الزمني. Equatable حتى لا يعاد رسم علاماتها
-/// مع كل إطار حركة للخط.
+/// مقطع من مسار الصوت الأصفر أسفل مسار الفيديو.
+private struct VideoEditorAudioSegment: Equatable {
+    let x: CGFloat
+    let width: CGFloat
+    /// مقطع صورة: لا صوت له فيظهر رمادياً داكناً بلا موجة.
+    let isImage: Bool
+}
+
+/// مسار صوت أصفر رفيع بموجة صوتية تحت مسار الفيديو كما في
+/// الصورة. Equatable حتى لا يعاد رسم موجته مع كل إطار حركة.
+private struct VideoEditorAudioTrack: View, Equatable {
+    let segments: [VideoEditorAudioSegment]
+    let width: CGFloat
+    let height: CGFloat
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
+                Rectangle()
+                    .fill(segment.isImage
+                          ? Color(red: 0.16, green: 0.16, blue: 0.16)
+                          : VideoEditorPalette.yellow)
+                    .frame(width: max(segment.width, 0), height: height)
+                    .offset(x: segment.x)
+            }
+            waveform
+            ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
+                if segment.x > 0 {
+                    Rectangle()
+                        .fill(Color.black.opacity(0.35))
+                        .frame(width: 1, height: height)
+                        .offset(x: segment.x - 0.5)
+                }
+            }
+        }
+        .frame(width: width, height: height, alignment: .topLeading)
+        .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
+    }
+
+    /// أعمدة موجة ثابتة الشكل (حتمية من موضعها) فوق الأصفر.
+    private var waveform: some View {
+        let barStep: CGFloat = 3
+        let rawCount: CGFloat = width.isFinite ? width / barStep : 0
+        let barCount: Int = min(max(Int(min(max(rawCount, 0), 600)), 0), 600)
+        return ZStack(alignment: .topLeading) {
+            ForEach(0..<barCount, id: \.self) { index in
+                bar(index: index, step: barStep)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func bar(index: Int, step: CGFloat) -> some View {
+        let x: CGFloat = CGFloat(index) * step + 0.7
+        if isAudible(atX: x) {
+            let fraction: CGFloat = Self.barFraction(index: index)
+            let barHeight: CGFloat = max(height * fraction, 2)
+            Rectangle()
+                .fill(Color(red: 0.52, green: 0.36, blue: 0.02).opacity(0.8))
+                .frame(width: 1.6, height: barHeight)
+                .offset(x: x, y: (height - barHeight) / 2)
+        }
+    }
+
+    private func isAudible(atX x: CGFloat) -> Bool {
+        segments.contains { segment in
+            !segment.isImage && x >= segment.x && x < segment.x + segment.width
+        }
+    }
+
+    private static func barFraction(index: Int) -> CGFloat {
+        let wave = abs(sin(Double(index) * 0.55) * 0.6
+                       + sin(Double(index) * 0.13 + 1.7) * 0.4)
+        return CGFloat(0.3 + 0.62 * min(max(wave, 0), 1))
+    }
+}
+
+/// مسطرة ثوانٍ أسفل الخط الزمني بصيغة 00:00 00:02. Equatable حتى
+/// لا يعاد رسم علاماتها مع كل إطار حركة للخط.
 private struct VideoEditorRuler: View, Equatable {
     let seconds: [Int]
     let positions: [CGFloat]
@@ -2627,8 +2803,8 @@ private struct VideoEditorRuler: View, Equatable {
                 .frame(width: 1, height: isLabel ? 7 : 5)
             if isLabel {
                 Text(Self.formatRulerTime(second))
-                    .font(.system(size: 9).monospacedDigit())
-                    .foregroundStyle(Color.white.opacity(0.55))
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundStyle(Color.white.opacity(0.6))
                     .fixedSize()
             } else {
                 Color.clear.frame(height: 11)
@@ -2639,31 +2815,41 @@ private struct VideoEditorRuler: View, Equatable {
     }
 
     private static func formatRulerTime(_ seconds: Int) -> String {
-        String(format: "%d:%02d", seconds / 60, seconds % 60)
+        String(format: "%02d:%02d", seconds / 60, seconds % 60)
     }
 }
 
 // MARK: - عناصر صغيرة
 
-/// زر أداة سفلي: أيقونة وعنوان عربي صغير تحتها مثل CapCut.
+/// زر أداة سفلي: أيقونة خطية بيضاء وعنوان صغير تحتها مثل الصورة.
 private struct VideoEditorToolButton: View {
     let title: String
     let systemImage: String
+    let height: CGFloat
     let enabled: Bool
+    var showsDoneBadge: Bool = false
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 4) {
+            VStack(spacing: 5) {
                 Image(systemName: systemImage)
-                    .font(.system(size: 20, weight: .regular))
-                    .frame(height: 24)
+                    .font(.system(size: 21, weight: .regular))
+                    .frame(height: 25)
+                    .overlay(alignment: .topTrailing) {
+                        if showsDoneBadge {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Color.green)
+                                .offset(x: 9, y: -4)
+                        }
+                    }
                 Text(title)
                     .font(.system(size: 10, weight: .medium))
                     .lineLimit(1)
             }
-            .foregroundStyle(Color.white.opacity(enabled ? 0.92 : 0.28))
-            .frame(width: 64, height: 54)
+            .foregroundStyle(Color.white.opacity(enabled ? 0.94 : 0.28))
+            .frame(width: 62, height: height)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -2682,9 +2868,9 @@ private struct VideoEditorTransportButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(.system(size: 17, weight: .medium))
-                .foregroundStyle(Color.white.opacity(enabled ? 0.9 : 0.28))
-                .frame(width: 40, height: 44)
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(Color.white.opacity(enabled ? 0.92 : 0.28))
+                .frame(width: 38, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -2708,6 +2894,6 @@ private struct VideoEditorChipLabel: View {
         .foregroundStyle(Color.white)
         .padding(.horizontal, 13)
         .padding(.vertical, 9)
-        .background(Color.white.opacity(0.12), in: Capsule())
+        .background(Color.white.opacity(0.10), in: Capsule())
     }
 }

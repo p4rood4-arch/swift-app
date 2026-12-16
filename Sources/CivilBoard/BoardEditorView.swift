@@ -38,13 +38,11 @@ struct BoardEditorView: View {
     @State private var sameDocumentInSplit = true
     @State private var splitRatio: CGFloat = 0.5
     @GestureState private var dragSplitRatio: CGFloat? = nil
-    @State private var showSplitOptions = false
     @State private var showSecondDocPicker = false
     @AppStorage("CivilBoard.YT.Open") private var showYouTube = false
     @State private var showPhotos = false
     @State private var showCamera = false
     @State private var capturedPhotoAwaitingChoice: PendingCapturedPhoto?
-    @State private var pendingCapturedPhoto: PendingCapturedPhoto?
     @AppStorage("CivilBoard.PageZoom") private var pageZoom: Double = 1
     @State private var showRecordings = false
     @State private var showAudioClips = false
@@ -71,13 +69,20 @@ struct BoardEditorView: View {
     @StateObject private var audioRecorder = AudioAnchorRecorder.shared
     @AppStorage("CivilBoard.ToolbarOrder") private var toolbarOrderString: String = "pages,split,record,audioRecord,camera,insert,shapes,tables,select,pen,handwriting,highlighter,pointer,search,muse,settings"
     @State private var deleteSelectionRequest = 0
+    /// ورقة تالية تنتظر انتهاء إغلاق الورقة الحالية فعلاً،
+    /// بدل مؤقّت ثابت قد يفتحها مبكراً فتضيع أو متأخراً فتبدو
+    /// النقرة ميتة.
+    @State private var pendingSheetOpen: (() -> Void)?
+    @State private var pendingSheetDeadline: Date?
     @State private var activePane = 0
-    @State private var message: String?
     
     // Text editing states
     @State private var activeTextId: UUID? = nil
     @State private var activeTextString: String = ""
     @State private var activeTextPageIndex: Int = 0
+    /// مستند النص النشط نفسه: الإغلاق يحفظ فيه هو، لا في أي
+    /// لوحة/مستند صار نشطاً بعد فتح الكيبورد.
+    @State private var activeTextDocumentID: UUID? = nil
     
     @StateObject private var recorder = ScreenRecorder()
     @StateObject private var pointerController = PointerController()
@@ -141,21 +146,24 @@ struct BoardEditorView: View {
 
     var body: some View {
         editorWithSheets
-        .alert("Board", isPresented: Binding(get: { audioRecorder.errorMessage != nil }, set: { if !$0 { audioRecorder.errorMessage = nil } })) { Button("حسناً", role: .cancel) {} } message: { Text(audioRecorder.errorMessage ?? "") }
-        .sheet(isPresented: $showPhotos) {
+        .sheet(isPresented: $showPhotos, onDismiss: { runPendingSheetOpen() }) {
             BoardPhotoVideoImporter(onPickImage: { image in
                 showPhotos = false
                 insertImage(image)
             }, onPickVideo: { fileName, aspectRatio in
                 showPhotos = false
                 insertVideo(fileName: fileName, aspectRatio: aspectRatio)
-            }, onReject: { showPhotos = false; message = "تعذّر تحميل العنصر المحدد." })
+            }, onReject: { showPhotos = false })
         }
         .fullScreenCover(isPresented: $showCamera, onDismiss: {
+            // بلا حوار وسيط: الصورة الملتقطة تدخل الصفحة الحالية
+            // مباشرة فور إغلاق الكاميرا.
             if let capturedPhotoAwaitingChoice {
-                pendingCapturedPhoto = capturedPhotoAwaitingChoice
+                insertCapturedPhoto(capturedPhotoAwaitingChoice,
+                                    asNewPage: false)
                 self.capturedPhotoAwaitingChoice = nil
             }
+            runPendingSheetOpen()
         }) {
             BoardVideoCameraCapture(onCaptureImage: { image in prepareCapturedPhotoChoice(image) },
                                     onCaptureVideo: { fileName, aspectRatio in
@@ -166,32 +174,7 @@ struct BoardEditorView: View {
                 showCamera = false
             }).ignoresSafeArea()
         }
-        .confirmationDialog("أين أضيف الصورة؟",
-                            isPresented: Binding(get: { pendingCapturedPhoto != nil },
-                                                 set: { if !$0 { pendingCapturedPhoto = nil } }),
-                            titleVisibility: .visible,
-                            presenting: pendingCapturedPhoto) { captured in
-            Button("إضافتها داخل الصفحة الحالية") {
-                insertCapturedPhoto(captured, asNewPage: false)
-                pendingCapturedPhoto = nil
-            }
-            Button("إضافتها صفحة بعد الصفحة الحالية") {
-                insertCapturedPhoto(captured, asNewPage: true)
-                pendingCapturedPhoto = nil
-            }
-            Button("إلغاء", role: .cancel) { pendingCapturedPhoto = nil }
-        } message: { _ in
-            Text("اختر مكان الصورة التي التقطتها الآن.")
-        }
-        .alert("Board", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) { Button("حسناً", role: .cancel) {} } message: { Text(message ?? "") }
-        .alert("Board", isPresented: Binding(get: { recorder.errorMessage != nil }, set: { if !$0 { recorder.errorMessage = nil } })) { Button("حسناً", role: .cancel) {} } message: { Text(recorder.errorMessage ?? "") }
-        .alert("اكتمل فيديو شرح Muse", isPresented: $lessonRecorder.showCompletion) {
-            if lessonRecorder.lastFileURL != nil {
-                Button("مشاركة / حفظ") { lessonRecorder.showShare = true }
-            }
-            Button("حسناً", role: .cancel) {}
-        } message: { Text(lessonRecorder.lastSummary) }
-        .sheet(isPresented: $lessonRecorder.showShare) {
+        .sheet(isPresented: $lessonRecorder.showShare, onDismiss: { runPendingSheetOpen() }) {
             if let url = lessonRecorder.lastFileURL { LessonShareSheet(fileURL: url) }
         }
         .overlay(alignment: .bottom) {
@@ -206,8 +189,10 @@ struct BoardEditorView: View {
                 .padding(.bottom, 18)
             }
         }
+        .onChange(of: lessonRecorder.showCompletion) { _, shown in
+            if shown { lessonRecorder.showCompletion = false }
+        }
         .onChange(of: session.documents) { library.syncDocuments(session.documents) }
-        .onChange(of: showPageList) { _, newValue in if newValue { showDeletedPages = false } }
         .onReceive(NotificationCenter.default.publisher(for: .civilBoardSettingsControl)) { note in
             let info = note.userInfo ?? [:]
             // fingerDrawing من MCP/قيم قديمة يُتجاهل عمداً: الإطفاء من إعدادات القلم فقط.
@@ -243,7 +228,7 @@ struct BoardEditorView: View {
             MCPBridge.shared.setToolHandler = { newTool in tool = newTool }
         }
         .onChange(of: activeDocumentForPane) { _, _ in loadLastToolForActiveDocument() }
-        .onChange(of: tool) { _, newTool in if newTool != .mouse { pointerController.clearLaser() }; if let documentID = activeDocumentForPane { session.setLastTool(newTool, for: documentID) } }
+        .onChange(of: tool) { _, newTool in if newTool != .mouse { pointerController.clearLaser(); pointerController.clearSelection() }; if let documentID = activeDocumentForPane { session.setLastTool(newTool, for: documentID) } }
         // عقد تحرير فيديو مضمّن/تسجيل: BoardVideoPlaybackCenter.requestEdit
         .onReceive(NotificationCenter.default.publisher(for: .civilBoardEditVideo)) { note in
             let info = note.userInfo ?? [:]
@@ -267,19 +252,10 @@ struct BoardEditorView: View {
 
     private var editorWithSheets: some View {
         editorCore
-        .sheet(isPresented: $showPenSettings) { PenSettingsView(penColor: $penColor, pencilOnlyWriting: $pencilOnlyWriting, shapeRecognitionEnabled: $shapeRecognitionEnabled, handwritingEnabled: $handwritingEnabled, recognitionLanguage: $recognitionLanguage, highlighterWidthReadOnly: highlighterWidth, toolbarOrderString: $toolbarOrderString) }
-        .sheet(isPresented: $showHighlighterSettings) { HighlighterSettingsView(highlighterColor: $highlighterColor, highlighterWidth: $highlighterWidth, eraseHighlighterWithEraser: $eraseHighlighterWithEraser) }
-        .sheet(isPresented: $showPageSettings) { if let docID = activeDocumentForPane { PageSettingsView(session: session, documentID: docID, pageIndex: activeIndex) } }
-        .confirmationDialog("تقسيم الشاشة", isPresented: $showSplitOptions, titleVisibility: .visible) {
-            if splitEnabled {
-                Button("إلغاء التقسيم", role: .destructive) { splitEnabled = false; activePane = 0 }
-            } else {
-                Button("تقسيم بنفس الملف") { sameDocumentInSplit = true; splitEnabled = true }
-                Button("تقسيم مع ملف آخر…") { sameDocumentInSplit = false; showSecondDocPicker = true }
-            }
-            Button("إلغاء", role: .cancel) {}
-        }
-        .sheet(isPresented: $showSecondDocPicker) {
+        .sheet(isPresented: $showPenSettings, onDismiss: { runPendingSheetOpen() }) { PenSettingsView(penColor: $penColor, pencilOnlyWriting: $pencilOnlyWriting, shapeRecognitionEnabled: $shapeRecognitionEnabled, handwritingEnabled: $handwritingEnabled, recognitionLanguage: $recognitionLanguage, highlighterWidthReadOnly: highlighterWidth, toolbarOrderString: $toolbarOrderString) }
+        .sheet(isPresented: $showHighlighterSettings, onDismiss: { runPendingSheetOpen() }) { HighlighterSettingsView(highlighterColor: $highlighterColor, highlighterWidth: $highlighterWidth, eraseHighlighterWithEraser: $eraseHighlighterWithEraser) }
+        .sheet(isPresented: $showPageSettings, onDismiss: { runPendingSheetOpen() }) { if let docID = activeDocumentForPane { PageSettingsView(session: session, documentID: docID, pageIndex: activeIndex) } }
+        .sheet(isPresented: $showSecondDocPicker, onDismiss: { runPendingSheetOpen() }) {
             SecondDocumentPickerView(session: session, onPick: { id in
                 session.secondaryDocumentID = id
                 session.secondaryPageIndex = 0
@@ -288,15 +264,15 @@ struct BoardEditorView: View {
                 showSecondDocPicker = false
             }, onClose: { showSecondDocPicker = false })
         }
-        .sheet(isPresented: $showRecordings) { RecordingLibraryView(recorder: recorder) }
-        .sheet(isPresented: $showAudioClips) { AudioClipsLibraryView() }
-        .sheet(isPresented: $showShapeGallery) {
+        .sheet(isPresented: $showRecordings, onDismiss: { runPendingSheetOpen() }) { RecordingLibraryView(recorder: recorder) }
+        .sheet(isPresented: $showAudioClips, onDismiss: { runPendingSheetOpen() }) { AudioClipsLibraryView() }
+        .sheet(isPresented: $showShapeGallery, onDismiss: { runPendingSheetOpen() }) {
             BoardShapeGalleryView { kind in
                 commitPageText()
                 if let documentID = activeDocumentForPane { session.addShape(kind: kind, documentID: documentID, pageIndex: activeIndex) }
             }
         }
-        .sheet(isPresented: $showInsertMenu) {
+        .sheet(isPresented: $showInsertMenu, onDismiss: { runPendingSheetOpen() }) {
             InsertMenuView(
                 onShapes: { presentSheet { commitPageText(); showShapeGallery = true } },
                 onTables: { showInsertMenu = false; insertTableNow() },
@@ -329,28 +305,28 @@ struct BoardEditorView: View {
                 onClose: { showInsertMenu = false }
             )
         }
-        .sheet(isPresented: $showGalleryImporter) {
+        .sheet(isPresented: $showGalleryImporter, onDismiss: { runPendingSheetOpen() }) {
             BoardGalleryImporter(onPickImages: { images in
                 showGalleryImporter = false
                 insertGalleryImages(images)
-            }, onReject: { showGalleryImporter = false; message = "تعذّر تحميل الصور المحددة." })
+            }, onReject: { showGalleryImporter = false })
         }
-        .sheet(isPresented: $showFileImporter) {
+        .sheet(isPresented: $showFileImporter, onDismiss: { runPendingSheetOpen() }) {
             BoardFileImporter(onPickImage: { image in
                 showFileImporter = false
                 insertImage(image)
             }, onPickVideo: { fileName, aspectRatio in
                 showFileImporter = false
                 insertVideo(fileName: fileName, aspectRatio: aspectRatio)
-            }, onReject: { showFileImporter = false; message = "تعذّر تحميل الملف المحدد." })
+            }, onReject: { showFileImporter = false })
         }
-        .sheet(isPresented: $showDrawingInsert) {
+        .sheet(isPresented: $showDrawingInsert, onDismiss: { runPendingSheetOpen() }) {
             DrawingInsertView(onInsert: { image in
                 showDrawingInsert = false
                 insertImage(image)
             }, onCancel: { showDrawingInsert = false })
         }
-        .sheet(isPresented: $showVideoEditor) {
+        .sheet(isPresented: $showVideoEditor, onDismiss: { runPendingSheetOpen() }) {
             VideoEditorView(
                 initialFileURL: videoEditorInitialURL,
                 initialTitle: videoEditorInitialTitle,
@@ -360,7 +336,7 @@ struct BoardEditorView: View {
                 },
                 onClose: { showVideoEditor = false })
         }
-        .sheet(isPresented: $showSearch) {
+        .sheet(isPresented: $showSearch, onDismiss: { runPendingSheetOpen() }) {
             LibrarySearchView(session: session) { documentID, pageIndex in
                 session.openDocument(documentID)
                 session.activePageIndex = pageIndex
@@ -376,7 +352,7 @@ struct BoardEditorView: View {
             ZStack(alignment: .bottom) {
                 Color(uiColor: .systemGroupedBackground).ignoresSafeArea()
                 if showPageList, let docID = activeDocumentForPane {
-                    PageListView(session: session, documentID: docID, selectedPageIndex: activePane == 0 ? $session.activePageIndex : $session.secondaryPageIndex, showDeletedPages: $showDeletedPages, onClose: { withAnimation { showPageList = false } })
+                    PageListView(session: session, documentID: docID, selectedPageIndex: activePane == 0 ? $session.activePageIndex : $session.secondaryPageIndex, showDeletedPages: $showDeletedPages, onClose: { showPageList = false })
                 } else {
                     editorArea
                 }
@@ -414,13 +390,13 @@ struct BoardEditorView: View {
         }
         .preferredColorScheme(.light)
         .environment(\.layoutDirection, .rightToLeft)
+        .animation(.easeInOut(duration: 0.25),
+                   value: activeTextId != nil)
         .onReceive(NotificationCenter.default.publisher(for: .civilBoardSplitControl)) { note in
             let info = note.userInfo ?? [:]
-            withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
-                if let enabled = info["enabled"] as? Bool { splitEnabled = enabled; if !enabled { activePane = 0 } }
-                if let same = info["sameDocument"] as? Bool { sameDocumentInSplit = same }
-                if let ratio = info["ratio"] as? Double { splitRatio = CGFloat(min(max(ratio, 0.1), 0.9)) }
-            }
+            if let enabled = info["enabled"] as? Bool { splitEnabled = enabled; if !enabled { activePane = 0 } }
+            if let same = info["sameDocument"] as? Bool { sameDocumentInSplit = same }
+            if let ratio = info["ratio"] as? Double { splitRatio = CGFloat(min(max(ratio, 0.1), 0.9)) }
         }
     }
 
@@ -497,11 +473,64 @@ struct BoardEditorView: View {
             }
     }
     
+    /// تقسيم مباشر بنقرة واحدة بلا حوار: تفعيل بنفس الملف أو
+    /// إلغاء. اختيار ملف آخر من الضغط المطوّل على الزر نفسه.
+    private func toggleSplit() {
+        commitPageText()
+        if splitEnabled {
+            splitEnabled = false
+            activePane = 0
+        } else {
+            sameDocumentInSplit = true
+            splitEnabled = true
+        }
+    }
+
     private func commitPageText() {
-        guard let id = activeTextId, let docID = activeDocumentForPane else { return }
-        session.updateText(id: id, text: activeTextString, documentID: docID, pageIndex: activeTextPageIndex)
+        guard let id = activeTextId else { return }
+        if let docID = activeTextDocumentID ?? activeDocumentForPane {
+            session.updateText(id: id, text: activeTextString,
+                               documentID: docID,
+                               pageIndex: activeTextPageIndex)
+        }
         activeTextId = nil
         activeTextString = ""
+        activeTextDocumentID = nil
+    }
+
+    /// ربط النص النشط للوحة واحدة فقط: اللوحة غير النشطة ترى
+    /// nil دائماً، فلا يُنشأ محرر نص ثانٍ ولا مؤشر ثانٍ عند
+    /// تقسيم الشاشة بنفس الملف/الصفحة. الكتابة من لوحة أخرى
+    /// تنقل النشاط إليها بعد حفظ النص السابق.
+    private func activeTextBinding(pane: Int, documentID: UUID,
+                                   index: Int) -> Binding<UUID?> {
+        Binding(
+            get: { pane == activePane ? activeTextId : nil },
+            set: { newValue in
+                if let newValue {
+                    if pane != activePane, activeTextId != nil,
+                       activeTextId != newValue {
+                        commitPageText()
+                    }
+                    activePane = pane
+                    activeTextId = newValue
+                    activeTextDocumentID = documentID
+                    activeTextPageIndex = index
+                } else if pane == activePane,
+                          activeTextDocumentID == documentID,
+                          activeTextPageIndex == index {
+                    activeTextId = nil
+                }
+            })
+    }
+
+    /// أي تفاعل في لوحة أخرى أثناء فتح الكيبورد يحفظ النص
+    /// ويغلقه أولاً، فلا يبقى مؤشر في لوحة ومحرر في أخرى.
+    private func activatePane(_ pane: Int) {
+        if pane != activePane {
+            if activeTextId != nil { commitPageText() }
+            activePane = pane
+        }
     }
 
     /// إدراج جدول فوري بنقرة واحدة في الصفحة الحالية (الشريط السفلي،
@@ -577,7 +606,7 @@ struct BoardEditorView: View {
                 // لذلك يتوقف تمرير الصفحات مؤقتاً أثناء هاتين الأداتين فقط.
                 .scrollDisabled(tool == .select || tool == .mouse)
                 .contentShape(Rectangle())
-                .onTapGesture { activePane = pane }
+                .onTapGesture { activatePane(pane) }
             } else {
                 BoardEmptyState(title: "تعذّر فتح الصفحة", systemImage: "doc.badge.exclamationmark")
             }
@@ -602,11 +631,19 @@ struct BoardEditorView: View {
     }
 
     private func singlePageEditor(documentID: UUID, index: Int, activeIndex: Int, pane: Int) -> some View {
-        BoardPageEditor(session: session, documentID: documentID, pageIndex: .constant(index), tool: $tool, activeTextId: $activeTextId, activeTextString: $activeTextString, penColor: penColor, highlighterColor: highlighterColor, highlighterWidth: highlighterWidth, eraseHighlighterWithEraser: eraseHighlighterWithEraser, pencilOnlyWriting: pencilOnlyWriting, shapeRecognitionEnabled: shapeRecognitionEnabled, handwritingEnabled: handwritingEnabled, recognitionLanguage: recognitionLanguage, pointerController: pointerController, deleteSelectionRequest: deleteSelectionRequest, reportMessage: { newMessage in message = newMessage }, onTextTap: { rect, textId in
+        BoardPageEditor(session: session, documentID: documentID, pageIndex: .constant(index), tool: $tool, activeTextId: activeTextBinding(pane: pane, documentID: documentID, index: index), activeTextString: $activeTextString, penColor: penColor, highlighterColor: highlighterColor, highlighterWidth: highlighterWidth, eraseHighlighterWithEraser: eraseHighlighterWithEraser, pencilOnlyWriting: pencilOnlyWriting, shapeRecognitionEnabled: shapeRecognitionEnabled, handwritingEnabled: handwritingEnabled, recognitionLanguage: recognitionLanguage, pointerController: pointerController, deleteSelectionRequest: deleteSelectionRequest, reportMessage: { _ in }, onTextTap: { rect, textId in
             activePane = pane
             activeTextId = textId; activeTextPageIndex = index
+            activeTextDocumentID = documentID
             if let doc = session.document(documentID), doc.pages.indices.contains(index), let textItem = doc.pages[index].extras.texts.first(where: { $0.id == textId }) { activeTextString = textItem.text } else { activeTextString = "" }
-        }, onDoneEditing: { if let id = activeTextId { session.updateText(id: id, text: activeTextString, documentID: documentID, pageIndex: index) }; activeTextId = nil; activeTextString = "" }, isActivePage: index == activeIndex, onInteraction: { activePane = pane })
+        }, onDoneEditing: {
+            // إغلاق من صفحة/لوحة غير صاحبة النص يُتجاهل، فلا
+            // يمسح نصاً نشطاً في مكان آخر ولا يكرره.
+            guard pane == activePane,
+                  activeTextDocumentID == documentID,
+                  activeTextPageIndex == index else { return }
+            commitPageText()
+        }, isActivePage: pane == activePane && index == activeIndex, onInteraction: { activatePane(pane) })
     }
 
     private func addBlankPageAfterLast(documentID: UUID, pageIndex: Binding<Int>, pane: Int) {
@@ -635,7 +672,7 @@ struct BoardEditorView: View {
             }
             Spacer(minLength: 0)
             if !showPageList { pageNavigationCluster }
-        }.padding(.horizontal, 16).frame(maxWidth: .infinity, minHeight: 50).background(PagesTheme.groupedBackground).shadow(color: .black.opacity(0.08), radius: 10, y: -2).environment(\.layoutDirection, .leftToRight)
+        }.padding(.horizontal, 16).frame(maxWidth: .infinity, minHeight: 54).background(PagesTheme.groupedBackground).shadow(color: .black.opacity(0.08), radius: 10, y: -2).environment(\.layoutDirection, .leftToRight)
     }
 
     /// أُلغيت أزرار تقليب الصفحات؛ التقليب الآن بالتمرير العمودي الحر.
@@ -647,11 +684,11 @@ struct BoardEditorView: View {
         }
     }
     
-    private var pageListTrashButton: some View { Button { withAnimation { showDeletedPages.toggle() } } label: { Image(systemName: showDeletedPages ? "doc.text" : "trash").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40).background(showDeletedPages ? PagesTheme.accent : Color(uiColor: .secondarySystemBackground)).foregroundStyle(showDeletedPages ? Color.white : Color.primary).clipShape(Circle()) } }
+    private var pageListTrashButton: some View { Button { showDeletedPages.toggle() } label: { Image(systemName: showDeletedPages ? "doc.text" : "trash").font(.system(size: 17, weight: .medium)).frame(width: 44, height: 44).background(showDeletedPages ? PagesTheme.accent : Color(uiColor: .secondarySystemBackground)).foregroundStyle(showDeletedPages ? Color.white : Color.primary).clipShape(Circle()) } }
     @ViewBuilder private func toolbarItemView(_ item: ToolbarItemID) -> some View {
         switch item {
-        case .pages: editorToolbarButton(selected: showPageList, icon: "square.grid.2x2", action: { withAnimation { showPageList = true } }, longPress: { session.save(); library.syncDocuments(session.documents); onBackToLibrary() })
-        case .split: editorToolbarButton(selected: splitEnabled, icon: "rectangle.split.1x2", action: { showSplitOptions = true }, longPress: { sameDocumentInSplit.toggle() })
+        case .pages: editorToolbarButton(selected: showPageList, icon: "square.grid.2x2", action: { if activeDocumentForPane != nil { showDeletedPages = false; showPageList = true } }, longPress: { session.save(); library.syncDocuments(session.documents); onBackToLibrary() })
+        case .split: editorToolbarButton(selected: splitEnabled, icon: "rectangle.split.1x2", action: { toggleSplit() }, longPress: { commitPageText(); showSecondDocPicker = true })
         case .record: editorToolbarButton(selected: recorder.isRecording, icon: recorder.isRecording ? "stop.circle.fill" : "record.circle", action: { recorder.toggleRecording() }, longPress: { showRecordings = true })
         case .audioRecord: editorToolbarButton(selected: audioRecorder.isRecording, icon: audioRecorder.isRecording ? "stop.circle.fill" : AudioAnchorIcon.systemName, action: { toggleAudioRecording() }, longPress: { showAudioClips = true })
         case .camera: editorToolbarButton(selected: false, icon: "camera", action: { openCamera() }, longPress: { commitPageText(); showPhotos = true })
@@ -667,7 +704,6 @@ struct BoardEditorView: View {
             handwritingEnabled.toggle()
             if handwritingEnabled { tool = .pen }
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            message = handwritingEnabled ? "تحويل خط اليد مفعّل: اكتب كلمة، وابتعد عنها بمقدار مربع الممحاة لكتابة الكلمة التالية، وستتحول لنص مباشرة." : "أُوقف تحويل خط اليد."
         }, longPress: { tool = .pen; showPenSettings = true })
         case .highlighter: editorToolbarButton(selected: tool == .highlighter, icon: BoardTool.highlighter.systemImage, action: { tool = (tool == .highlighter) ? .none : .highlighter }, longPress: { tool = .highlighter; showHighlighterSettings = true })
         case .pointer: pointerToolbarButton
@@ -682,7 +718,6 @@ struct BoardEditorView: View {
             }, longPress: {
                 mcpServer.start()
                 mcpServer.copyConnectionInfo()
-                message = "نُسخت معلومات الربط التلقائي كاملة (الرمز + موضوعا ntfy). الصقها عند Muse في أول ربط فقط؛ بعدها يعمل الربط تلقائياً بلا نفق عند فتح التطبيق."
             })
             .overlay(alignment: .topTrailing) {
                 Circle().fill(museRelay.isConnected ? Color.green : Color.gray.opacity(0.6))
@@ -691,7 +726,7 @@ struct BoardEditorView: View {
                     .offset(x: 2, y: -2)
             }
             .accessibilityLabel("Muse MCP")
-        case .settings: editorToolbarButton(selected: false, icon: "slider.horizontal.3", action: { showPageSettings = true }, longPress: nil)
+        case .settings: editorToolbarButton(selected: false, icon: "slider.horizontal.3", action: { if activeDocumentForPane != nil { showPageSettings = true } }, longPress: nil)
         }
     }
 }
@@ -733,7 +768,7 @@ extension BoardEditorView {
 
     private func openCamera() {
         commitPageText()
-        guard UIImagePickerController.isSourceTypeAvailable(.camera) else { message = "الكاميرا غير متاحة على هذا الجهاز."; return }
+        guard UIImagePickerController.isSourceTypeAvailable(.camera) else { showPhotos = true; return }
         showCamera = true
     }
 
@@ -793,8 +828,6 @@ extension BoardEditorView {
                 } else {
                     session.secondaryPageIndex = insertedIndex
                 }
-            } else {
-                message = "تعذّرت إضافة الصورة كصفحة جديدة."
             }
         } else {
             session.addImage(captured.image,
@@ -831,18 +864,43 @@ struct NavigationButtonView: View {
     let tap: () -> Void
     var longPress: (() -> Void)? = nil
 
+    /// لحظة نجاح الضغط المطوّل: تُكبح نقرة الإفلات التي تليه
+    /// حتى لا يعمل الإجراءان معاً، وتنتهي الكبحة بعد 0.4 ثانية
+    /// حتى لا تموت النقرة التالية إن انزلق الإصبع خارج الزر.
+    @State private var longPressAt: Date?
+
     var body: some View {
-        Image(systemName: icon)
-            .font(.system(size: compact ? 13 : 17, weight: .medium))
-            .frame(width: 40, height: compact ? 23 : 40)
-            .foregroundStyle(selected ? Color.white : Color.primary)
-            .background(selected ? PagesTheme.accent : Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
-            .shadow(color: selected ? PagesTheme.accent.opacity(0.35) : .clear, radius: 6, y: 2)
-            .scaleEffect(selected ? 1.06 : 1)
-            .animation(.spring(response: 0.3, dampingFraction: 0.7), value: selected)
-            .contentShape(Rectangle())
-            .onTapGesture(perform: tap)
-            .onLongPressGesture { longPress?() }
+        Button {
+            if let longPressAt,
+               Date().timeIntervalSince(longPressAt) < 0.4 {
+                self.longPressAt = nil
+                return
+            }
+            longPressAt = nil
+            tap()
+        } label: {
+            Image(systemName: icon)
+                .font(.system(size: compact ? 13 : 17, weight: .medium))
+                .frame(width: 44, height: 44)
+                .foregroundStyle(selected ? Color.white : Color.primary)
+                .background(
+                    selected ? PagesTheme.accent
+                        : Color(uiColor: .secondarySystemBackground),
+                    in: RoundedRectangle(cornerRadius: 12))
+                .shadow(color: selected
+                        ? PagesTheme.accent.opacity(0.35) : .clear,
+                        radius: 6, y: 2)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45)
+                .onEnded { _ in
+                    guard let longPress else { return }
+                    longPressAt = Date()
+                    longPress()
+                }
+        )
     }
 }
 
@@ -884,7 +942,7 @@ extension BoardEditorView {
 
     private var anySheetOpen: Bool {
         showPenSettings || showHighlighterSettings || showPageSettings
-            || showSplitOptions || showSecondDocPicker || showRecordings
+            || showSecondDocPicker || showRecordings
             || showAudioClips || showShapeGallery
             || showSearch || showPhotos || showCamera
             || showInsertMenu || showGalleryImporter || showFileImporter
@@ -893,7 +951,7 @@ extension BoardEditorView {
 
     private func closeSheets() {
         showPenSettings = false; showHighlighterSettings = false
-        showPageSettings = false; showSplitOptions = false
+        showPageSettings = false
         showSecondDocPicker = false; showRecordings = false
         showAudioClips = false; showShapeGallery = false
         showSearch = false
@@ -903,15 +961,27 @@ extension BoardEditorView {
         showVideoEditor = false
     }
 
-    /// يغلق أي نافذة مفتوحة أولاً حتى تظهر الجديدة فعلاً.
+    /// يغلق أي نافذة مفتوحة أولاً، وتُفتح الجديدة من onDismiss
+    /// فور انتهاء الإغلاق فعلاً: لا تأخير ثابت ولا ورقة ضائعة.
     private func presentSheet(_ open: @escaping () -> Void) {
-        let wasOpen = anySheetOpen
-        closeSheets()
-        if wasOpen {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { open() }
+        if anySheetOpen {
+            pendingSheetOpen = open
+            pendingSheetDeadline = Date().addingTimeInterval(2)
+            closeSheets()
         } else {
             open()
         }
+    }
+
+    private func runPendingSheetOpen() {
+        guard let open = pendingSheetOpen else { return }
+        pendingSheetOpen = nil
+        let deadline = pendingSheetDeadline
+        pendingSheetDeadline = nil
+        // طلب قديم لم يُنفَّذ (أُلغي إغلاق الورقة) لا يفاجئ
+        // عمر بورقة بعد إغلاق يدوي لاحق.
+        guard let deadline, Date() <= deadline else { return }
+        open()
     }
 
     func handleUIControl(_ info: [AnyHashable: Any]) {
@@ -930,10 +1000,12 @@ extension BoardEditorView {
             }
         case "screen": openEditorScreen(value)
         case "dismiss":
+            pendingSheetOpen = nil
+            pendingSheetDeadline = nil
             closeSheets()
-            withAnimation { showPageList = false }
+            showPageList = false
         case "message":
-            presentSheet { message = value }
+            break // لا تنبيهات منبثقة أبداً
         default:
             break // أفعال المكتبة يعالجها LibraryView
         }
@@ -943,16 +1015,15 @@ extension BoardEditorView {
         switch screen {
         case "editor":
             closeSheets()
-            withAnimation { showPageList = false }
+            showPageList = false
         case "page_list":
             closeSheets()
-            withAnimation { showPageList = true }
+            showDeletedPages = false
+            showPageList = true
         case "deleted_pages":
             closeSheets()
-            withAnimation { showPageList = true }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                showDeletedPages = true
-            }
+            showDeletedPages = true
+            showPageList = true
         case "recordings": presentSheet { showRecordings = true }
         case "audio_clips": presentSheet { showAudioClips = true }
         case "insert": presentSheet { commitPageText(); showInsertMenu = true }
@@ -961,7 +1032,7 @@ extension BoardEditorView {
         case "search": presentSheet { commitPageText(); showSearch = true }
         case "photos": presentSheet { commitPageText(); showPhotos = true }
         case "camera": presentSheet { openCamera() }
-        case "split_options": presentSheet { showSplitOptions = true }
+        case "split_options": toggleSplit()
         case "second_document": presentSheet { showSecondDocPicker = true }
         case "video_editor": presentSheet {
             commitPageText()
@@ -982,11 +1053,12 @@ extension BoardEditorView {
                 onBackToLibrary()
             } else {
                 closeSheets()
-                withAnimation { showPageList = true }
+                showDeletedPages = false
+                showPageList = true
             }
         case "split":
-            if longPress { sameDocumentInSplit.toggle() }
-            else { presentSheet { showSplitOptions = true } }
+            if longPress { presentSheet { showSecondDocPicker = true } }
+            else { toggleSplit() }
         case "record":
             if longPress { presentSheet { showRecordings = true } }
             else { recorder.toggleRecording() }
@@ -1011,9 +1083,6 @@ extension BoardEditorView {
             } else {
                 handwritingEnabled.toggle()
                 if handwritingEnabled { tool = .pen }
-                message = handwritingEnabled
-                    ? "تحويل خط اليد مفعّل: اكتب كلمة، وابتعد عنها بمقدار مربع الممحاة لكتابة الكلمة التالية، وستتحول لنص مباشرة."
-                    : "أُوقف تحويل خط اليد."
             }
         case "highlighter":
             if longPress {
@@ -1031,7 +1100,6 @@ extension BoardEditorView {
             mcpServer.start()
             if longPress {
                 mcpServer.copyConnectionInfo()
-                message = "نُسخت معلومات الربط التلقائي كاملة (الرمز + موضوعا ntfy)."
             } else {
                 commitPageText()
                 withAnimation { museWindow.isVisible.toggle() }

@@ -261,6 +261,8 @@ final class BoardVideoPlaybackCenter: ObservableObject {
     /// تشغيل أي ملف فيديو (تسجيل شاشة، ناتج محرر...) في النافذة العائمة.
     /// هذا هو العقد الذي تستعمله التسجيلات والمحرر بدل نظام منافس.
     func playFloating(url: URL, title: String) {
+        // ملف محذوف/منقول: لا مشغّل ميت يصبح «النشط» ويعلّق النافذة.
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
         let id = urlVideoIDs[url.path] ?? UUID()
         urlVideoIDs[url.path] = id
         floatingForced = true
@@ -358,9 +360,10 @@ final class BoardVideoPlaybackCenter: ObservableObject {
         }
         statusObservations.removeValue(forKey: videoID)?.invalidate()
         if let player = players.removeValue(forKey: videoID) {
+            // إيقاف فقط: بحثٌ على مشغّل يُحرَّر كان مصدر سباقات،
+            // وإعادة التشغيل لاحقاً تبحث للبداية عند الحاجة.
             player.pause()
-            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero,
-                        completionHandler: { _ in })
+            player.currentItem?.cancelPendingSeeks()
         }
         playerFileNames.removeValue(forKey: videoID)
         playerURLs.removeValue(forKey: videoID)
@@ -375,9 +378,8 @@ final class BoardVideoPlaybackCenter: ObservableObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                // يبقى نشطاً قابلاً لإعادة التشغيل من الصفر.
-                self.players[videoID]?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero,
-                                            completionHandler: { _ in })
+                // يبقى نشطاً عند النهاية؛ إعادة التشغيل تبحث للصفر.
+                // (بحث فوري هنا كان يقفز بمقطع الثانية الواحدة ويهزّه.)
                 if self.activeVideoID == videoID {
                     self.isPlaying = false
                 }
@@ -393,7 +395,8 @@ final class BoardVideoPlaybackCenter: ObservableObject {
             let playing = player.timeControlStatus == .playing
                 || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
             Task { @MainActor in
-                guard let self, self.activeVideoID == videoID else { return }
+                guard let self, self.activeVideoID == videoID,
+                      self.players[videoID] === player else { return }
                 self.isPlaying = playing
             }
         }
@@ -402,8 +405,13 @@ final class BoardVideoPlaybackCenter: ObservableObject {
     private func seekToStartIfEnded(_ player: AVPlayer) {
         guard let item = player.currentItem else { return }
         let duration = item.duration
-        guard duration.isNumeric, duration.seconds > 0 else { return }
-        if player.currentTime().seconds >= duration.seconds - 0.1 {
+        let current = player.currentTime().seconds
+        guard duration.isNumeric, duration.seconds.isFinite, duration.seconds > 0,
+              current.isFinite else { return }
+        // عتبة متناسبة: ٠٫١ث ثابتة كانت تعيد مقطع الثانية من أوله
+        // عند أي استئناف قرب نهايته فيبدو عالقاً.
+        let threshold = min(0.1, duration.seconds * 0.05)
+        if current >= duration.seconds - threshold {
             player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero,
                         completionHandler: { _ in })
         }
@@ -452,7 +460,11 @@ struct BoardVideoPlayerLayerView: UIViewRepresentable {
 
 final class BoardVideoPlayerUIView: UIView {
     override class var layerClass: AnyClass { AVPlayerLayer.self }
-    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    // بلا force cast: layerClass يضمن النوع، والبديل الآمن طبقة فارغة
+    // بدل انهيار لو تغيّر شيء في UIKit.
+    var playerLayer: AVPlayerLayer {
+        (layer as? AVPlayerLayer) ?? AVPlayerLayer()
+    }
 }
 
 // MARK: - فيديو تفاعلي داخل الصفحة
@@ -1004,14 +1016,19 @@ struct BoardVideoMiniPlayerView: View {
                              duration: Double) -> some View {
         // current قد يكون NaN (مدة غير محددة/ملف تالف) حتى لو كانت
         // duration منتهية؛ Slider بقيمة NaN ينهار في UIKit.
-        let safeDuration = duration.isFinite && duration > 0 ? duration : 1
-        let safeCurrent = current.isFinite ? min(max(current, 0), safeDuration) : 0
+        let realDuration = duration.isFinite && duration > 0 ? duration : 0
+        // مدى منزلق لا ينهار لمقطع متناهي القصر، لكن البحث مثبّت
+        // داخل المدة الحقيقية وقبل نهايتها بشعرة.
+        let sliderUpper = max(realDuration, 0.1)
+        let safeCurrent = current.isFinite ? min(max(current, 0), sliderUpper) : 0
         let value = Binding<Double>(
-            get: { scrubSeconds.map { $0.isFinite ? min(max($0, 0), safeDuration) : safeCurrent } ?? safeCurrent },
-            set: { scrubSeconds = $0.isFinite ? min(max($0, 0), safeDuration) : safeCurrent })
-        return Slider(value: value, in: 0...safeDuration) { editing in
+            get: { scrubSeconds.map { $0.isFinite ? min(max($0, 0), sliderUpper) : safeCurrent } ?? safeCurrent },
+            set: { scrubSeconds = $0.isFinite ? min(max($0, 0), sliderUpper) : safeCurrent })
+        return Slider(value: value, in: 0...sliderUpper) { editing in
             if !editing, let target = scrubSeconds, target.isFinite {
-                player.seek(to: CMTime(seconds: min(max(target, 0), safeDuration),
+                let seekTarget = min(max(target, 0), max(realDuration - 0.01, 0))
+                player.currentItem?.cancelPendingSeeks()
+                player.seek(to: CMTime(seconds: seekTarget,
                                        preferredTimescale: 600),
                             toleranceBefore: .zero, toleranceAfter: .zero,
                             completionHandler: { _ in })

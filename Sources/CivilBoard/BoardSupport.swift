@@ -630,9 +630,12 @@ final class HandwritingRecognizer {
     /// (4x على الأقل، وارتفاع الحروف ~288px مهما صغرت الكتابة على
     /// الصفحة) مع هوامش بيضاء سخية وسمك خط مضاعف، لأن Vision يتوقع
     /// صورة سطر نص حقيقي لا قصاصة صغيرة. تُجرَّب عدة نسخ
-    /// (سماكة/هامش/تصحيح لغوي) وعدة مجموعات لغات (ar+en معاً ثم كل
-    /// لغة وحدها)، ويُختار أعلى مرشح ثقة من topCandidates(10) دون أي
-    /// عتبة قبول. لا مرشح إطلاقاً = nil بصمت ويبقى الحبر كما هو.
+    /// (سماكة/هامش فقط) وعدة مجموعات لغات (ar+en معاً ثم كل لغة
+    /// وحدها). التصحيح اللغوي معطَّل دائماً: كان يبدّل الأسماء
+    /// (omar تصير onar/omay وry تصير peg) لأنه يفضّل كلمات القاموس
+    /// على ما كتبه عمر فعلاً. يؤخذ أفضل مرشح OCR كما هو دون إعادة
+    /// ترتيب بمكافآت لغة/طول ودون استبدال حروف مشابهة، ويُختار بين
+    /// المحاولات بأعلى ثقة فقط. لا مرشح = nil بصمت ويبقى الحبر.
     func recogniseStrokes(_ strokes: [PKStroke], language: String) async -> HandwritingRecognitionResult? {
         guard !strokes.isEmpty else { return nil }
         let bounds = strokes.map(\.renderBounds).reduce(CGRect.null) { $0.union($1) }.standardized
@@ -652,15 +655,15 @@ final class HandwritingRecognizer {
             else { languageSets = [["en-US"]] }
         }
         // (مضاعف سمك الخط، سقف السمك نسبة لارتفاع الحروف، الهامش نسبة
-        // لارتفاع الحروف، تصحيح لغوي، ارتفاع الحروف المستهدف بالبكسل)
+        // لارتفاع الحروف، ارتفاع الحروف المستهدف بالبكسل)
         // سقف السمك مهم للكتابة الصغيرة: بدونه يبتلع الخط المضاعف
         // تجويف حرف مثل o/ه فيصير كتلة سوداء لا يقرأها Vision.
-        let variants: [(CGFloat, CGFloat, CGFloat, Bool, CGFloat)] = [
-            (2.0, 0.13, 0.50, false, 288),
-            (2.0, 0.08, 0.65, false, 288),
-            (2.6, 0.18, 0.40, true, 224),
-            (1.4, 0.06, 0.85, false, 352),
-            (2.0, 0.11, 0.50, true, 288)
+        let variants: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
+            (2.0, 0.13, 0.50, 288),
+            (2.0, 0.08, 0.65, 288),
+            (2.6, 0.18, 0.40, 224),
+            (1.4, 0.06, 0.85, 352),
+            (2.0, 0.11, 0.50, 288)
         ]
         // تسلسل محاولات: الأرجح نجاحاً أولاً، وخروج مبكر عند ثقة جيدة
         // حتى يبقى التحويل فورياً كلمةً كلمة. الثقة الهابطة لا ترفض
@@ -675,73 +678,25 @@ final class HandwritingRecognizer {
             guard let image = Self.render(strokes: strokes, bounds: bounds,
                                           thicken: variant.0, widthCap: variant.1,
                                           padFraction: variant.2,
-                                          targetHeight: variant.4) else { continue }
+                                          targetHeight: variant.3) else { continue }
             let found = await Self.recognise(image: image, languages: languageSets[step.1],
-                                             correction: variant.3, preferArabic: preferArabic)
+                                             preferArabic: preferArabic)
             guard let found else { continue }
-            let text = Self.lookalikeLetters(found.text)
-            let score = found.confidence + Self.scriptBonus(text, preferArabic: preferArabic)
-            if score > bestScore {
-                bestScore = score
-                best = HandwritingRecognitionResult(text: text, confidence: found.confidence, rect: bounds)
+            if found.confidence > bestScore {
+                bestScore = found.confidence
+                best = HandwritingRecognitionResult(text: found.text,
+                                                    confidence: found.confidence, rect: bounds)
             }
             if bestScore >= 0.50 { break }
         }
-        if let best { return best }
-        // آخر ملاذ صامت: حلقة مغلقة واحدة لم يقرأها Vision إطلاقاً
-        // (دائرة صغيرة مثلاً) تتحول لأقرب حرف شكلاً بدل بقائها وتنبيه
-        // عمر؛ وضع التحويل مفعَّل فالمقصود نص لا شكل هندسي.
-        if let loop = Self.closedLoopLetter(strokes, bounds: bounds, preferArabic: preferArabic) {
-            return HandwritingRecognitionResult(text: loop, confidence: 0, rect: bounds)
-        }
-        return nil
-    }
-
-    /// حرف الحلقة المغلقة الواحدة (o إنجليزياً، ه عربياً) إن كانت
-    /// الضربة الوحيدة مغلقة وقريبة من الاستدارة؛ غير ذلك nil.
-    private static func closedLoopLetter(_ strokes: [PKStroke], bounds: CGRect,
-                                         preferArabic: Bool) -> String? {
-        guard strokes.count == 1, let stroke = strokes.first else { return nil }
-        let path = stroke.path
-        guard path.count >= 8 else { return nil }
-        let side = max(bounds.width, bounds.height)
-        guard side >= 4 else { return nil }
-        let aspect = bounds.width / max(bounds.height, 1)
-        guard (0.45...2.2).contains(aspect) else { return nil }
-        let first = path[0].location.applying(stroke.transform)
-        let last = path[path.count - 1].location.applying(stroke.transform)
-        guard hypot(last.x - first.x, last.y - first.y) <= side * 0.35 else { return nil }
-        // النقاط تحيط بالمركز من جهات متقابلة، لا قوس مفتوح من جهة.
-        var minDX = CGFloat.greatestFiniteMagnitude, maxDX = -CGFloat.greatestFiniteMagnitude
-        var minDY = CGFloat.greatestFiniteMagnitude, maxDY = -CGFloat.greatestFiniteMagnitude
-        for i in 0..<path.count {
-            let loc = path[i].location.applying(stroke.transform)
-            minDX = min(minDX, loc.x - bounds.midX); maxDX = max(maxDX, loc.x - bounds.midX)
-            minDY = min(minDY, loc.y - bounds.midY); maxDY = max(maxDY, loc.y - bounds.midY)
-        }
-        guard minDX < -side * 0.2, maxDX > side * 0.2,
-              minDY < -side * 0.2, maxDY > side * 0.2 else { return nil }
-        return preferArabic ? "ه" : "o"
+        // لا حرف مُختلَق عند الفشل (حلقة مغلقة = o/ه): ما لم يقرأه
+        // OCR يبقى حبراً بصمت كما هو.
+        return best
     }
 
     private static func supportsArabic() -> Bool {
         let supported = (try? VNRecognizeTextRequest().supportedRecognitionLanguages()) ?? []
         return supported.contains { $0.lowercased().hasPrefix("ar") }
-    }
-
-    /// مكافأة صغيرة للنص بلغة عمر المفضلة حتى لا يفوز مرشح بلغة خاطئة بثقة متقاربة.
-    private static func scriptBonus(_ text: String, preferArabic: Bool) -> Float {
-        let hasArabic = text.unicodeScalars.contains { (0x0600...0x06FF).contains($0.value) }
-        let hasLatin = text.unicodeScalars.contains { (0x0041...0x007A).contains($0.value) }
-        if preferArabic { return hasArabic ? 0.08 : (hasLatin ? 0 : -0.05) }
-        return hasLatin ? 0.08 : (hasArabic ? 0 : -0.05)
-    }
-
-    /// عند كتابة حرف واحد يُفضَّل الحرف الأقرب شكلاً (مثلاً o بدل 0).
-    private static func lookalikeLetters(_ text: String) -> String {
-        guard text.count == 1 else { return text }
-        let map: [String: String] = ["0": "o", "1": "l", "|": "l", "5": "s", "$": "s", "¢": "c"]
-        return map[text] ?? text
     }
 
     /// رسم الضربات سوداء على أبيض بحجم سطر نص: مقياس 4x على الأقل
@@ -808,7 +763,7 @@ final class HandwritingRecognizer {
         return image.cgImage
     }
 
-    private static func recognise(image: CGImage, languages: [String], correction: Bool,
+    private static func recognise(image: CGImage, languages: [String],
                                   preferArabic: Bool) async -> (text: String, confidence: Float)? {
         await withCheckedContinuation { (continuation: CheckedContinuation<(text: String, confidence: Float)?, Never>) in
             let once = ResumeOnce()
@@ -817,42 +772,42 @@ final class HandwritingRecognizer {
             }
             let request = VNRecognizeTextRequest { request, _ in
                 let observations = (request.results as? [VNRecognizedTextObservation]) ?? []
-                var picked: [(x: CGFloat, text: String, confidence: Float)] = []
+                // أفضل مرشح لكل ملاحظة كما هو: لا إعادة ترتيب
+                // بمكافآت ولا تفضيل كلمة قاموس على اسم مكتوب.
+                var picked: [(box: CGRect, text: String, confidence: Float)] = []
                 for observation in observations {
-                    var bestText: String?
-                    var bestScore: Float = -1
-                    var bestConfidence: Float = 0
-                    for candidate in observation.topCandidates(10) {
-                        let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !text.isEmpty else { continue }
-                        var score = candidate.confidence
-                        score += scriptBonus(text, preferArabic: preferArabic)
-                        let hasLetterOrDigit = text.unicodeScalars.contains {
-                            CharacterSet.alphanumerics.contains($0)
-                        }
-                        if !hasLetterOrDigit { score -= 0.30 }
-                        score += Float(min(text.count, 8)) * 0.005
-                        if score > bestScore {
-                            bestScore = score
-                            bestText = text
-                            bestConfidence = candidate.confidence
-                        }
-                    }
-                    if let bestText {
-                        picked.append((observation.boundingBox.minX, bestText, bestConfidence))
-                    }
+                    guard let candidate = observation.topCandidates(1).first else { continue }
+                    let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { continue }
+                    picked.append((observation.boundingBox, text, candidate.confidence))
                 }
                 guard !picked.isEmpty else { finish(nil); return }
                 // ترتيب القراءة: العربية من اليمين، والإنجليزية من اليسار.
-                picked.sort { preferArabic ? $0.x > $1.x : $0.x < $1.x }
-                let joined = picked.map { $0.text }.joined(separator: " ")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                picked.sort { preferArabic ? $0.box.minX > $1.box.minX
+                                            : $0.box.minX < $1.box.minX }
+                // ملاحظتان متقاربتان أفقياً على السطر نفسه أجزاء كلمة
+                // واحدة قسّمها Vision (Khai + ry) فتُوصَل بلا مسافة؛
+                // الفجوة الواسعة وحدها فاصل كلمات.
+                var joined = ""
+                var previousBox: CGRect?
+                for part in picked {
+                    if let previousBox {
+                        let gap = max(part.box.minX - previousBox.maxX,
+                                      previousBox.minX - part.box.maxX, 0)
+                        let lineHeight = max(part.box.height, previousBox.height)
+                        if gap > lineHeight * 0.9 { joined += " " }
+                    }
+                    joined += part.text
+                    previousBox = part.box
+                }
+                joined = joined.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !joined.isEmpty else { finish(nil); return }
                 let confidence = picked.map { $0.confidence }.reduce(0, +) / Float(picked.count)
                 finish((joined, confidence))
             }
             request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = correction
+            // بلا تصحيح لغوي أبداً في خط اليد: الأسماء تبقى كما كُتبت.
+            request.usesLanguageCorrection = false
             request.recognitionLanguages = languages
             // أدنى حد ممكن: الحرف الصغير وسط هوامش سخية لا يُستبعد
             // لصغر نسبته من ارتفاع الصورة.

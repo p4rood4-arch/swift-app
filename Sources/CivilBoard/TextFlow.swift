@@ -126,6 +126,32 @@ enum TextFlow {
         return [.font: scaledFont, .foregroundColor: color, .paragraphStyle: style]
     }
 
+    /// اتجاه نص محوَّل من أول حرف قوي فيه وحده، لا من لغة الصفحة ولا
+    /// من نص حوله: كلمة إنجليزية وسط صفحة عربية تبقى LTR والعكس.
+    /// بلا حرف قوي (أرقام/رموز) يُرجع nil فيقرر المستدعي.
+    static func isRightToLeft(_ text: String) -> Bool? {
+        for scalar in text.unicodeScalars {
+            if (0x0590...0x08FF).contains(scalar.value) { return true }
+            if scalar.properties.isAlphabetic { return false }
+        }
+        return nil
+    }
+
+    /// قياس نص كما يُرسم فعلياً (نفس attributes والخط المُصغَّر
+    /// بمعامل التباعد)، لصندوق مستقل بعرض الكلمة نفسها لا بعرض
+    /// الصفحة: المحاذاة داخل صندوق بعرض النص لا تنقله لأي هامش.
+    static func measuredSize(_ text: String, font: UIFont, spacing: CGFloat,
+                             arabic: Bool, maxWidth: CGFloat) -> CGSize {
+        let width = maxWidth.isFinite ? min(max(maxWidth, 1), 100_000) : 100_000
+        let styled = attributed(text, font: font, spacing: spacing, color: .black,
+                                arabic: arabic, alignment: arabic ? .right : .left)
+        let rect = styled.boundingRect(
+            with: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
+        guard rect.width.isFinite, rect.height.isFinite else { return .zero }
+        return CGSize(width: ceil(rect.width), height: ceil(rect.height))
+    }
+
     static func attributed(_ text: String, font: UIFont, spacing: CGFloat, color: UIColor, arabic: Bool, alignment: NSTextAlignment? = nil) -> NSMutableAttributedString {
         let result = NSMutableAttributedString(string: text)
         let source = text as NSString
@@ -177,8 +203,8 @@ enum TextFlow {
     /// النص (لا تبقى مخفية)، والمساحات تُقاس بخط الرسم الفعلي المُصغَّر
     /// بمعامل التباعد كما في attributes.
     static func eraserPlaceholder(width: CGFloat, font: UIFont, arabic: Bool) -> String {
-        let mark = arabic ? "\u{061C}" : "\u{200E}"
-        guard width.isFinite, width > 0.5 else { return mark }
+        let mark = arabic ? "\u{200D}\u{061C}" : "\u{200E}"
+        guard width.isFinite, width > 0.5 else { return arabic ? mark + "\u{200D}" : mark }
         let width = min(width, 100_000)
         // (حرف مساحة، عرضه المقاس بالخط نفسه) من الأوسع إلى الأضيق.
         let candidates: [(String, CGFloat)] = ["\u{2003}", "\u{2007}", "\u{2002}", "\u{00A0}", "\u{202F}", "\u{2009}", "\u{200A}"]
@@ -187,7 +213,7 @@ enum TextFlow {
             }
             .filter { $0.1 > 0.1 }
             .sorted { $0.1 > $1.1 }
-        guard let narrowest = candidates.last else { return mark }
+        guard let narrowest = candidates.last else { return arabic ? mark + "\u{200D}" : mark }
         var remaining = width
         var pieces: [String] = []
         while remaining > narrowest.1 * 0.5, pieces.count < 96 {
@@ -199,6 +225,12 @@ enum TextFlow {
         if pieces.isEmpty { pieces = [narrowest.0] }
         // word joiner بين المساحات: الكتلة لا تنكسر عبر الأسطر كالكلمة
         // الأصلية، فلا تسحب كلمة من السطر التالي إلى هذا السطر.
+        // عربياً يُحاط البديل بـ ZWJ من الجهتين: مسح حرف من وسط كلمة
+        // يبقي شكل وصل جاريه (ابتدائي/انتهائي) كما كان بدل أن ينفصلا
+        // فيتغير شكلهما وموضعهما.
+        if arabic {
+            return mark + pieces.joined(separator: "\u{2060}") + "\u{200D}"
+        }
         return mark + pieces.joined(separator: "\u{2060}")
     }
 }

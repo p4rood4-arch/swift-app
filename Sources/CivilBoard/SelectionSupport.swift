@@ -35,26 +35,92 @@ enum SelectionPalette {
 }
 
 /// زر لون دائري صغير بأسلوب Pages (حلقة زرقاء عند الاختيار).
+/// يُرسم داخل إحداثيات الصفحة، لذلك تُقسم المقاسات على مقياس
+/// العرض: المرئي نحو 24pt على الشاشة ومنطقة اللمس 44pt مخفية،
+/// فلا يغطي شريط الإجراءات النص المحدد.
 struct SelectionColorSwatch: View {
     let color: UIColor
     var selected: Bool = false
+    var displayScale: CGFloat = 2
     let action: () -> Void
 
     var body: some View {
+        let scale = max(displayScale, 0.25)
         Button(action: action) {
             Circle()
                 .fill(Color(uiColor: color))
-                .overlay(Circle().stroke(Color.primary.opacity(0.25), lineWidth: 1))
+                .overlay(Circle().stroke(Color.primary.opacity(0.25),
+                                         lineWidth: 1 / scale))
                 .overlay {
                     if selected {
-                        Circle().stroke(PagesTheme.selection, lineWidth: 2.5).padding(-3)
+                        Circle().stroke(PagesTheme.selection,
+                                        lineWidth: 2 / scale)
+                            .padding(-2.5 / scale)
                     }
                 }
-                .frame(width: 28, height: 28)
-                .frame(width: 36, height: 40)
+                .frame(width: 24 / scale, height: 24 / scale)
+                .frame(width: 44 / scale, height: 44 / scale)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// مقبض تحديد أنيق موحّد: دائرة بيضاء صغيرة (16pt مرئياً على
+/// الشاشة) بحافة زرقاء رفيعة، داخل منطقة لمس 44pt غير مرئية.
+/// displayScale هو نسبة عرض الصفحة على الشاشة إلى عرضها
+/// بإحداثيات الصفحة؛ في الأوراق (نقاط شاشة مباشرة) يكون 1.
+struct SelectionHandleView: View {
+    var displayScale: CGFloat = 2
+    var visibleDiameter: CGFloat = 16
+    var hitDiameter: CGFloat = 44
+
+    var body: some View {
+        let scale = max(displayScale, 0.25)
+        let visible = min(max(visibleDiameter, 12), 18) / scale
+        let hit = max(hitDiameter, visibleDiameter) / scale
+        Circle()
+            .fill(Color.white)
+            .overlay(Circle().stroke(PagesTheme.selection,
+                                     lineWidth: 1.5 / scale))
+            .shadow(color: Color.black.opacity(0.18),
+                    radius: 1.5 / scale, y: 0.5 / scale)
+            .frame(width: visible, height: visible)
+            .frame(width: hit, height: hit)
+            .contentShape(Rectangle())
+            .accessibilityHidden(true)
+    }
+}
+
+/// حسابات كروم التحديد المشتركة (إطار رفيع + شريط إجراءات لا
+/// يحجب المحتوى المحدد).
+enum SelectionChromeLayout {
+    /// مواضع المقابض الثمانية: زوايا ثم منتصفات أضلاع.
+    static let handleFractions: [(CGFloat, CGFloat)] = [
+        (0, 0), (0.5, 0), (1, 0), (1, 0.5),
+        (1, 1), (0.5, 1), (0, 1), (0, 0.5)
+    ]
+
+    /// مركز شريط الإجراءات عمودياً: فوق التحديد إن اتسع المكان،
+    /// وإلا تحته، ولا يُزاح فوق السطر المحدد إلا إذا كان التحديد
+    /// يملأ الصفحة كلها تقريباً فلا مكان خالٍ أصلاً.
+    static func actionBarCenterY(selection: CGRect,
+                                 pageHeight: CGFloat,
+                                 barHeight: CGFloat,
+                                 gap: CGFloat = 10,
+                                 margin: CGFloat = 4) -> CGFloat {
+        let half = max(barHeight, 1) / 2
+        let above = selection.minY - gap - half
+        if above - half >= margin { return above }
+        let below = selection.maxY + gap + half
+        if below + half <= pageHeight - margin { return below }
+        // لا مكان كاملاً في أي جهة: اختر الجهة الأوسع والزم حدود
+        // الصفحة، فيبقى الشريط أبعد ما يمكن عن التحديد.
+        let spaceAbove = selection.minY - margin
+        let spaceBelow = pageHeight - margin - selection.maxY
+        let preferred = spaceAbove >= spaceBelow ? above : below
+        return min(max(preferred, half + margin),
+                   max(pageHeight - half - margin, half + margin))
     }
 }
 
@@ -1307,65 +1373,50 @@ struct RegionImageCropView: View {
             Text("اقتصاص الصورة")
                 .font(.headline)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            cropCanvas
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(PagesTheme.groupedBackground)
+        // كل عناصر التحكم في الأسفل فقط، بارتفاع ثابت حتى لا
+        // يقفز موضع الصورة عند تبديل الوضع أو فتح الورقة.
+        .safeAreaInset(edge: .bottom, spacing: 0) { bottomControls }
+        .environment(\.layoutDirection, .rightToLeft)
+        .onChange(of: mode) { _, _ in dragStartCrop = nil }
+        .onDisappear { dragStartCrop = nil }
+    }
+
+    private var cropCanvas: some View {
+        GeometryReader { geo in
+            let fitted = fittedRect(for: image.size, in: geo.size)
+            ZStack {
+                Image(uiImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: fitted.width, height: fitted.height)
+                    .position(x: fitted.midX, y: fitted.midY)
+                if mode == .rectangle {
+                    rectangleOverlay(fitted: fitted)
+                } else {
+                    freeformOverlay(fitted: fitted)
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+        }
+        .background(PagesTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var bottomControls: some View {
+        VStack(spacing: 10) {
             Picker("وضع الاقتصاص", selection: $mode) {
                 ForEach(Mode.allCases, id: \.self) { item in
                     Text(item.rawValue).tag(item)
                 }
             }
             .pickerStyle(.segmented)
-
-            GeometryReader { geo in
-                let fitted = fittedRect(for: image.size, in: geo.size)
-                ZStack {
-                    Image(uiImage: image)
-                        .resizable()
-                        .interpolation(.high)
-                        .frame(width: fitted.width, height: fitted.height)
-                        .position(x: fitted.midX, y: fitted.midY)
-                    if mode == .rectangle {
-                        rectangleOverlay(fitted: fitted)
-                    } else {
-                        freeformOverlay(fitted: fitted)
-                    }
-                }
-                .frame(width: geo.size.width, height: geo.size.height)
-            }
-            .background(PagesTheme.card)
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-
-            if mode == .rectangle {
-                HStack(spacing: 8) {
-                    aspectButton(title: "حر") {
-                        crop = CGRect(x: 0, y: 0, width: 1, height: 1)
-                    }
-                    aspectButton(title: "1:1") { applyAspect(1) }
-                    aspectButton(title: "4:3") { applyAspect(4.0 / 3.0) }
-                    aspectButton(title: "3:2") { applyAspect(3.0 / 2.0) }
-                    aspectButton(title: "16:9") { applyAspect(16.0 / 9.0) }
-                    Spacer()
-                    Text("\(Int(crop.width * 100))٪ × \(Int(crop.height * 100))٪")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                .environment(\.layoutDirection, .leftToRight)
-            } else {
-                HStack(spacing: 8) {
-                    Text(freeformPoints.count >= 3
-                         ? "أغلق المسار ثم طبّق؛ ما خارجه يصبح شفافاً."
-                         : "ارسم حول الجزء المطلوب بالإصبع أو القلم.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("إعادة الرسم") { freeformPoints = [] }
-                        .buttonStyle(.bordered)
-                        .disabled(freeformPoints.isEmpty)
-                }
-            }
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(PagesTheme.groupedBackground)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+            modeControls
+                .frame(height: 36)
             HStack(spacing: 12) {
                 Button("إلغاء") { onCancel() }
                     .buttonStyle(.bordered)
@@ -1378,12 +1429,43 @@ struct RegionImageCropView: View {
                     .padding(.vertical, 6)
                     .disabled(mode == .freeform && freeformPoints.count < 3)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 10)
-            .padding(.bottom, 12)
-            .background(PagesTheme.groupedBackground)
         }
-        .environment(\.layoutDirection, .rightToLeft)
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 12)
+        .background(PagesTheme.groupedBackground)
+    }
+
+    @ViewBuilder
+    private var modeControls: some View {
+        if mode == .rectangle {
+            HStack(spacing: 8) {
+                aspectButton(title: "حر") {
+                    crop = CGRect(x: 0, y: 0, width: 1, height: 1)
+                }
+                aspectButton(title: "1:1") { applyAspect(1) }
+                aspectButton(title: "4:3") { applyAspect(4.0 / 3.0) }
+                aspectButton(title: "3:2") { applyAspect(3.0 / 2.0) }
+                aspectButton(title: "16:9") { applyAspect(16.0 / 9.0) }
+                Spacer()
+                Text("\(Int(crop.width * 100))٪ × \(Int(crop.height * 100))٪")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .environment(\.layoutDirection, .leftToRight)
+        } else {
+            HStack(spacing: 8) {
+                Text(freeformPoints.count >= 3
+                     ? "أغلق المسار ثم طبّق؛ ما خارجه يصبح شفافاً."
+                     : "ارسم حول الجزء المطلوب بالإصبع أو القلم.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("إعادة الرسم") { freeformPoints = [] }
+                    .buttonStyle(.bordered)
+                    .disabled(freeformPoints.isEmpty)
+            }
+        }
     }
 
     private func apply() {
@@ -1476,7 +1558,7 @@ struct RegionImageCropView: View {
         .stroke(Color.white.opacity(0.55), lineWidth: 0.75)
         .allowsHitTesting(false)
         Rectangle()
-            .stroke(PagesTheme.selection, lineWidth: 2)
+            .stroke(PagesTheme.selection, lineWidth: 1.25)
             .frame(width: inner.width, height: inner.height)
             .position(x: inner.midX, y: inner.midY)
             .allowsHitTesting(false)
@@ -1487,17 +1569,10 @@ struct RegionImageCropView: View {
             .position(x: inner.midX, y: inner.midY)
             .gesture(cropDragGesture(fitted: fitted, handle: nil))
         ForEach(0..<8, id: \.self) { handle in
-            let fractions: [(CGFloat, CGFloat)] = [
-                (0, 0), (0.5, 0), (1, 0), (1, 0.5),
-                (1, 1), (0.5, 1), (0, 1), (0, 0.5)
-            ]
-            let fraction = fractions[handle]
-            Circle()
-                .fill(Color.white)
-                .overlay(Circle().stroke(PagesTheme.selection, lineWidth: 2))
-                .frame(width: 20, height: 20)
-                .frame(width: 40, height: 40)
-                .contentShape(Rectangle())
+            let fraction = SelectionChromeLayout.handleFractions[handle]
+            // 16pt مرئياً ومنطقة لمس 44pt مخفية: لا تغطي الصورة
+            // ولا تتداخل بصرياً حتى في الاقتصاصات الصغيرة.
+            SelectionHandleView(displayScale: 1)
                 .position(x: inner.minX + fraction.0 * inner.width,
                           y: inner.minY + fraction.1 * inner.height)
                 .highPriorityGesture(
@@ -1525,11 +1600,8 @@ struct RegionImageCropView: View {
                         width: start.width, height: start.height)
                     return
                 }
-                let fractions: [(CGFloat, CGFloat)] = [
-                    (0, 0), (0.5, 0), (1, 0), (1, 0.5),
-                    (1, 1), (0.5, 1), (0, 1), (0, 0.5)
-                ]
-                let fraction = fractions[handle]
+                let fraction =
+                    SelectionChromeLayout.handleFractions[handle]
                 var minX = start.minX, maxX = start.maxX
                 var minY = start.minY, maxY = start.maxY
                 if fraction.0 == 0 { minX = min(max(start.minX + dx, 0),
@@ -1574,7 +1646,7 @@ struct RegionImageCropView: View {
                     if freeformPoints.count >= 3 { path.closeSubpath() }
                 }
                 .stroke(PagesTheme.selection,
-                        style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                        style: StrokeStyle(lineWidth: 1.25, dash: [6, 4]))
             }
             .allowsHitTesting(false)
         }
