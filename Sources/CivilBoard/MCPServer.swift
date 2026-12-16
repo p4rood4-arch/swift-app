@@ -887,7 +887,7 @@ enum MCPTools {
                 "fillHex": prop("string", "Optional fill hex color")
              ], required: ["kind"])],
             ["name": "add_table",
-             "description": "Add a real table to current page. style: 0 header shaded, 1 alternating rows, 2 header+column, 3 plain. Optional cells as array of rows of strings, fontSize, lineSpacing, textColorHex.",
+             "description": "Add a real table to current page in the single unified style (white, gray borders, no alternating rows); style is accepted for compatibility and ignored. Optional cells as array of rows of strings, fontSize, lineSpacing, textColorHex. Defaults use the last font size and line spacing Omar set.",
              "inputSchema": schema([
                 "rows": prop("integer", "Row count"),
                 "columns": prop("integer", "Column count"),

@@ -1494,7 +1494,7 @@ extension EditorSession {
             // الجدول بعرض الهوامش بالضبط، ويُدرج في أول فراغ عمودي لا يغطي
             // نصاً أو صورة أو شكلاً أو جدولاً موجوداً (لا يطمس محتوى عمر).
             let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
-            let wanted = min(max(CGFloat(rows) * PageMetrics.fontSize * PageMetrics.lineSpacingMultiplier * 1.6, 70), writable.height)
+            let wanted = min(max(CGFloat(rows) * BoardTableFormatPreferences.fontSize * BoardTableFormatPreferences.lineSpacing * 1.6, 70), writable.height)
             var obstacles: [CGRect] = []
             obstacles += page.extras.texts.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.map(\.rect)
             obstacles += page.extras.images.map(\.rect)
@@ -1574,6 +1574,17 @@ extension EditorSession {
             if let i = page.extras.tables.firstIndex(where: { $0.id == table.id }) {
                 var updated = table
                 updated.normalizeCells()
+                updated.style = 3
+                // الجدول لا يخرج عن الهامش أبداً حتى لو كبر صف لصورة خلية:
+                // يُزاح لأعلى عند الحاجة ويُقصّ ارتفاعه لحد الهامش،
+                // وتصغر صورة الخلية بصرياً لتناسب المساحة الباقية.
+                let writable = PageMetrics.writableRect(for: page.pageSize, margins: page.margins)
+                var rect = updated.rect
+                rect.size.width = min(rect.width, writable.width)
+                rect.size.height = min(rect.height, writable.height)
+                rect.origin.x = min(max(rect.minX, writable.minX), max(writable.maxX - rect.width, writable.minX))
+                rect.origin.y = min(max(rect.minY, writable.minY), max(writable.maxY - rect.height, writable.minY))
+                updated.setRect(rect)
                 page.extras.tables[i] = updated
             }
         }

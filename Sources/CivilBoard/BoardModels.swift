@@ -796,6 +796,79 @@ struct BoardShapeObject: Identifiable, Codable, Equatable {
     }
 }
 
+/// آخر تعديل لعمر على حجم نص الجدول وتباعد أسطره: يُحفظ ويُطبّق
+/// تلقائياً على الجداول والخلايا الجديدة، ويبقى بعد إغلاق التطبيق.
+enum BoardTableFormatPreferences {
+    private static let fontSizeKey = "CivilBoard.Table.FontSize"
+    private static let lineSpacingKey = "CivilBoard.Table.LineSpacing"
+    static var fontSize: CGFloat {
+        let saved = UserDefaults.standard.double(forKey: fontSizeKey)
+        return saved > 0 ? min(max(CGFloat(saved), 8), 36) : PageMetrics.fontSize
+    }
+    static var lineSpacing: CGFloat {
+        let saved = UserDefaults.standard.double(forKey: lineSpacingKey)
+        return saved > 0 ? min(max(CGFloat(saved), 1), 2.5) : PageMetrics.lineSpacingMultiplier
+    }
+    static func save(fontSize: CGFloat, lineSpacing: CGFloat) {
+        UserDefaults.standard.set(Double(min(max(fontSize, 8), 36)), forKey: fontSizeKey)
+        UserDefaults.standard.set(Double(min(max(lineSpacing, 1), 2.5)), forKey: lineSpacingKey)
+    }
+}
+
+/// صورة داخل خلية جدول: الملف في Documents/CivilBoard/TableImages
+/// ولا يُحفظ في JSON إلا اسمه ونسبته، مثل فيديوهات الصفحة.
+/// نص الخلية الأساسي (cells) يظهر تحت الصورة، وtextAbove فوقها.
+struct BoardTableCellImage: Codable, Equatable {
+    var fileName: String
+    var aspectRatio: CGFloat
+    /// عرض الصورة كنسبة من عرض الخلية (٠٫٣...١) لتغيير حجمها.
+    var widthFraction: CGFloat
+    var textAbove: String
+    init(fileName: String, aspectRatio: CGFloat, widthFraction: CGFloat = 0.92, textAbove: String = "") {
+        self.fileName = fileName
+        self.aspectRatio = max(aspectRatio, 0.05)
+        self.widthFraction = min(max(widthFraction, 0.3), 1)
+        self.textAbove = textAbove
+    }
+    var image: UIImage? {
+        let name = fileName
+        return RenderCache.shared.image("table-cell-\(name)") {
+            UIImage(contentsOfFile: BoardTableImageStore.fileURL(for: name).path)
+        }
+    }
+}
+
+enum BoardTableImageStore {
+    static var folderURL: URL {
+        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return base.appendingPathComponent("CivilBoard/TableImages", isDirectory: true)
+    }
+    static func fileURL(for fileName: String) -> URL {
+        folderURL.appendingPathComponent(URL(fileURLWithPath: fileName).lastPathComponent)
+    }
+    /// يصغّر الصورة (حد ١٦٠٠) ويحفظها JPEG، ويعيد اسم الملف ونسبة أبعادها.
+    static func save(_ image: UIImage) -> (fileName: String, aspectRatio: CGFloat)? {
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { return nil }
+        let scale = min(1, 1600 / max(size.width, size.height))
+        let target = CGSize(width: max((size.width * scale).rounded(), 1),
+                            height: max((size.height * scale).rounded(), 1))
+        let renderer = UIGraphicsImageRenderer(size: target)
+        let normalized = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+        guard let data = normalized.jpegData(compressionQuality: 0.85) else { return nil }
+        try? FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+        let fileName = "\(UUID().uuidString).jpg"
+        do {
+            try data.write(to: fileURL(for: fileName), options: .atomic)
+        } catch {
+            return nil
+        }
+        return (fileName, size.width / size.height)
+    }
+}
+
 struct BoardTableObject: Identifiable, Codable, Equatable {
     var id: UUID
     var x: CGFloat
@@ -803,7 +876,8 @@ struct BoardTableObject: Identifiable, Codable, Equatable {
     var w: CGFloat
     var h: CGFloat
     var cells: [[String]]
-    /// 0 صف عنوان مظلّل، 1 صفوف متناوبة، 2 عنوان+عمود، 3 بسيط
+    /// شكل موحد واحد فقط (أبيض بحدود رمادية، بلا صفوف متناوبة وبلا
+    /// صف رأس ملوّن). الحقل باقٍ لتوافق الملفات القديمة وMCP ويُتجاهل بصرياً.
     var style: Int
     var fontSize: CGFloat
     var lineSpacing: CGFloat
@@ -811,14 +885,17 @@ struct BoardTableObject: Identifiable, Codable, Equatable {
     /// نسب عرض الأعمدة وارتفاع الصفوف (مجموعها ١)؛ nil = متساوية. اختيارية لتوافق الملفات القديمة.
     var columnFractions: [CGFloat]?
     var rowFractions: [CGFloat]?
+    /// صور الخلايا بنفس شبكة cells؛ nil في الملفات القديمة.
+    var cellImages: [[BoardTableCellImage?]]?
     init(id: UUID = UUID(), rect: CGRect, rows: Int = 4, columns: Int = 4, style: Int = 0) {
         self.id = id
         let r = rect.standardized
         x = r.minX; y = r.minY; w = r.width; h = r.height
         cells = Array(repeating: Array(repeating: "", count: max(columns, 1)), count: max(rows, 1))
-        self.style = style
-        fontSize = PageMetrics.fontSize
-        lineSpacing = PageMetrics.lineSpacingMultiplier
+        // الشكل الموحد دائماً مهما طلب المستدعي (توافق MCP دون أنماط).
+        self.style = 3
+        fontSize = BoardTableFormatPreferences.fontSize
+        lineSpacing = BoardTableFormatPreferences.lineSpacing
         textColorHex = nil
     }
     var rect: CGRect { CGRect(x: x, y: y, width: w, height: h).standardized }
@@ -832,6 +909,35 @@ struct BoardTableObject: Identifiable, Codable, Equatable {
         let cols = columnCount
         cells = cells.map { row in row + Array(repeating: "", count: max(cols - row.count, 0)) }
         if cells.isEmpty { cells = [[""]] }
+        if var images = cellImages {
+            let rows = cells.count
+            if images.count < rows {
+                images += Array(repeating: Array<BoardTableCellImage?>(repeating: nil, count: cols), count: rows - images.count)
+            } else if images.count > rows {
+                images = Array(images.prefix(rows))
+            }
+            images = images.map { row in
+                if row.count < cols {
+                    return row + Array<BoardTableCellImage?>(repeating: nil, count: cols - row.count)
+                }
+                return Array(row.prefix(cols))
+            }
+            cellImages = images
+        }
+    }
+    func cellImage(row: Int, col: Int) -> BoardTableCellImage? {
+        guard let cellImages, cellImages.indices.contains(row),
+              cellImages[row].indices.contains(col) else { return nil }
+        return cellImages[row][col]
+    }
+    mutating func setCellImage(_ image: BoardTableCellImage?, row: Int, col: Int) {
+        normalizeCells()
+        if cellImages == nil {
+            cellImages = Array(repeating: Array<BoardTableCellImage?>(repeating: nil, count: columnCount), count: rowCount)
+        }
+        guard cellImages!.indices.contains(row), cellImages![row].indices.contains(col) else { return }
+        cellImages![row][col] = image
+        if cellImages!.allSatisfy({ $0.allSatisfy { $0 == nil } }) { cellImages = nil }
     }
     /// نسب صالحة دائماً: العدد الصحيح، كل نسبة ≥ ٠٫٠٥، والمجموع ١.
     static func resolvedFractions(_ fractions: [CGFloat]?, count: Int) -> [CGFloat] {

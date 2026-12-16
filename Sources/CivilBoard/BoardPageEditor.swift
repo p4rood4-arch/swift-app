@@ -2093,26 +2093,81 @@ struct BoardTableView: View {
 
     @ViewBuilder
     private func tableCells(rows: Int, cols: Int, colX: [CGFloat], rowY: [CGFloat], textColor: Color) -> some View {
-                ForEach(0..<rows, id: \.self) { row in
-                    ForEach(0..<cols, id: \.self) { col in
-                        let isEditing = editingRow == row && editingCol == col
-                        let value = isEditing ? editingDraft + "▏" : ((row < table.cells.count && col < table.cells[row].count) ? table.cells[row][col] : "")
-                        Text(value)
-                            .font(.system(size: table.fontSize, weight: isBoldCell(row: row, col: col) ? .bold : .regular))
-                            .foregroundStyle(textColor)
-                            .lineSpacing(table.fontSize * (table.lineSpacing - 1))
-                            .multilineTextAlignment(.center)
-                            .minimumScaleFactor(0.45)
-                            .padding(.horizontal, 4)
-                            .frame(width: max(colX[col + 1] - colX[col], 1), height: max(rowY[row + 1] - rowY[row], 1))
-                            .clipped()
-                            .background(isEditing ? PagesTheme.selection.opacity(0.14) : cellBackground(row: row, col: col))
-                            .overlay(Rectangle().stroke(isEditing ? PagesTheme.selection : Color.gray.opacity(0.55), lineWidth: isEditing ? 2 : 0.5))
-                            .contentShape(Rectangle())
-                            .onTapGesture { onTapCell?(row, col) }
-                            .position(x: (colX[col] + colX[col + 1]) / 2, y: (rowY[row] + rowY[row + 1]) / 2)
-                    }
+        ForEach(0..<rows, id: \.self) { row in
+            ForEach(0..<cols, id: \.self) { col in
+                cellView(row: row, col: col,
+                         width: max(colX[col + 1] - colX[col], 1),
+                         height: max(rowY[row + 1] - rowY[row], 1),
+                         textColor: textColor)
+                    .position(x: (colX[col] + colX[col + 1]) / 2,
+                              y: (rowY[row] + rowY[row + 1]) / 2)
+            }
+        }
+    }
+
+    private func cellView(row: Int, col: Int, width: CGFloat, height: CGFloat, textColor: Color) -> some View {
+        let isEditing: Bool = editingRow == row && editingCol == col
+        let below: String = isEditing ? editingDraft + "▏" : cellText(row: row, col: col)
+        let cellImage: BoardTableCellImage? = table.cellImage(row: row, col: col)
+        let background: Color = isEditing ? PagesTheme.selection.opacity(0.14) : Color.white
+        let borderColor: Color = isEditing ? PagesTheme.selection : Color.gray.opacity(0.55)
+        let borderWidth: CGFloat = isEditing ? 2 : 0.5
+        return VStack(spacing: 4) {
+            if let cellImage {
+                if !cellImage.textAbove.isEmpty {
+                    cellLabel(cellImage.textAbove, textColor: textColor, bold: false)
                 }
+                cellImageView(cellImage, cellWidth: width, cellHeight: height)
+            }
+            if !below.isEmpty || cellImage == nil {
+                cellLabel(below, textColor: textColor, bold: isBoldCell(row: row, col: col))
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 3)
+        .frame(width: width, height: height)
+        .clipped()
+        .background(background)
+        .overlay(Rectangle().stroke(borderColor, lineWidth: borderWidth))
+        .contentShape(Rectangle())
+        .onTapGesture { onTapCell?(row, col) }
+    }
+
+    private func cellText(row: Int, col: Int) -> String {
+        guard row < table.cells.count, col < table.cells[row].count else { return "" }
+        return table.cells[row][col]
+    }
+
+    private func cellLabel(_ value: String, textColor: Color, bold: Bool) -> some View {
+        Text(value)
+            .font(.system(size: table.fontSize, weight: bold ? .bold : .regular))
+            .foregroundStyle(textColor)
+            .lineSpacing(table.fontSize * (table.lineSpacing - 1))
+            .multilineTextAlignment(.center)
+            .minimumScaleFactor(0.45)
+    }
+
+    /// الصورة تأخذ مساحتها داخل الخلية بين النصين، وتصغر عند الحاجة
+    /// حتى لا تخرج عن الخلية أو تدفع الجدول خارج الهامش.
+    @ViewBuilder
+    private func cellImageView(_ cellImage: BoardTableCellImage, cellWidth: CGFloat, cellHeight: CGFloat) -> some View {
+        let availableWidth: CGFloat = max(cellWidth - 8, 1)
+        let wantedWidth: CGFloat = availableWidth * cellImage.widthFraction
+        let maxHeight: CGFloat = max(cellHeight - table.fontSize * table.lineSpacing * 2 - 16, 20)
+        let imageHeight: CGFloat = min(wantedWidth / cellImage.aspectRatio, maxHeight)
+        let imageWidth: CGFloat = imageHeight * cellImage.aspectRatio
+        if let uiImage = cellImage.image {
+            Image(uiImage: uiImage)
+                .resizable()
+                .scaledToFit()
+                .frame(width: imageWidth, height: imageHeight)
+                .clipped()
+        } else {
+            Rectangle()
+                .fill(Color.gray.opacity(0.15))
+                .frame(width: imageWidth, height: imageHeight)
+                .overlay(Image(systemName: "photo").foregroundStyle(.secondary))
+        }
     }
 
     @ViewBuilder
@@ -2173,30 +2228,21 @@ struct BoardTableView: View {
     }
 
     private func isBoldCell(row: Int, col: Int) -> Bool {
-        if (table.style == 0 || table.style == 2) && row == 0 { return true }
-        if table.style == 2 && col == table.columnCount - 1 { return true }
-        if row < table.cells.count, let first = table.cells[row].first, first.trimmingCharacters(in: .whitespaces) == "المجموع" { return true }
+        // شكل موحد: لا صف رأس عريض؛ يبقى صف «المجموع» وحده عريضاً.
+        if row < table.cells.count, let first = table.cells[row].first,
+           first.trimmingCharacters(in: .whitespaces) == "المجموع" { return true }
         return false
-    }
-
-    private func cellBackground(row: Int, col: Int) -> Color {
-        switch table.style {
-        case 0:
-            return row == 0 ? Color.gray.opacity(0.35) : Color.white
-        case 1:
-            return row % 2 == 1 ? Color.gray.opacity(0.16) : Color.white
-        case 2:
-            if row == 0 || col == table.columnCount - 1 { return Color.gray.opacity(0.35) }
-            return Color.white
-        default:
-            return Color.white
-        }
     }
 }
 
 struct BoardTableEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var table: BoardTableObject
+    @State private var selectedRow = 0
+    @State private var selectedCol = 0
+    @State private var showCellPhotoPicker = false
+    @State private var showCellFilePicker = false
+    @State private var cellImageError: String?
     let onSave: (BoardTableObject) -> Void
 
     init(table: BoardTableObject, onSave: @escaping (BoardTableObject) -> Void) {
@@ -2208,7 +2254,10 @@ struct BoardTableEditorView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    BoardTableView(table: table)
+                    BoardTableView(table: table, onTapCell: { row, col in
+                        selectedRow = row
+                        selectedCol = col
+                    })
                         .frame(height: max(table.h, 120))
                     totalsBar
                     HStack(spacing: 12) {
@@ -2218,13 +2267,7 @@ struct BoardTableEditorView: View {
                         Text("تباعد الأسطر: \(String(format: "%.2f", table.lineSpacing))")
                         Slider(value: $table.lineSpacing, in: 1.0...2.5, step: 0.25)
                     }
-                    Picker("نمط الجدول", selection: $table.style) {
-                        Text("صف عنوان").tag(0)
-                        Text("صفوف متناوبة").tag(1)
-                        Text("عنوان وعمود").tag(2)
-                        Text("بسيط").tag(3)
-                    }
-                    .pickerStyle(.segmented)
+                    cellImageSection
                     HStack(spacing: 10) {
                         Button { addRow() } label: { Label("صف +", systemImage: "plus") }
                         Button { removeRow() } label: { Label("صف −", systemImage: "minus") }
@@ -2269,13 +2312,36 @@ struct BoardTableEditorView: View {
             .background(PagesTheme.groupedBackground)
             .navigationTitle("تحرير الجدول")
             .navigationBarTitleDisplayMode(.inline)
+            .onChange(of: table.fontSize) { _, _ in saveFormatPreferences() }
+            .onChange(of: table.lineSpacing) { _, _ in saveFormatPreferences() }
+            .sheet(isPresented: $showCellPhotoPicker) {
+                BoardPhotoImporter(onPick: { image in
+                    showCellPhotoPicker = false
+                    insertCellImage(image)
+                }, onReject: {
+                    showCellPhotoPicker = false
+                    cellImageError = "تعذّر تحميل الصورة المحددة."
+                })
+            }
+            .sheet(isPresented: $showCellFilePicker) {
+                BoardFileImporter(onPickImage: { image in
+                    showCellFilePicker = false
+                    insertCellImage(image)
+                }, onPickVideo: { _, _ in
+                    showCellFilePicker = false
+                    cellImageError = "اختر صورة لا فيديو لخلية الجدول."
+                }, onReject: {
+                    showCellFilePicker = false
+                    cellImageError = "تعذّر تحميل الملف المحدد."
+                })
+            }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 HStack(spacing: 12) {
                     Button("إلغاء") { dismiss() }
                         .buttonStyle(.bordered)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
-                    Button("حفظ") { onSave(table); dismiss() }
+                    Button("حفظ") { saveFormatPreferences(); onSave(table); dismiss() }
                         .buttonStyle(.borderedProminent)
                         .tint(PagesTheme.accent)
                         .frame(maxWidth: .infinity)
@@ -2288,6 +2354,128 @@ struct BoardTableEditorView: View {
             }
         }
         .environment(\.layoutDirection, .rightToLeft)
+    }
+
+    // MARK: صورة الخلية المحددة: نص فوقها وتحتها داخل نفس الخلية
+
+    private var selectedCellImage: BoardTableCellImage? {
+        table.cellImage(row: selectedRow, col: selectedCol)
+    }
+
+    @ViewBuilder private var cellImageSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("صورة الخلية (صف \(selectedRow + 1) · عمود \(columnLetter(selectedCol)))")
+                .font(.headline)
+            Text("انقر أي خلية في المعاينة أعلاه لاختيارها، ثم أدرج صورة داخلها واكتب فوقها وتحتها.")
+                .font(.footnote).foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                Button { showCellPhotoPicker = true } label: {
+                    Label("صورة من المكتبة", systemImage: "photo.on.rectangle")
+                }
+                Button { showCellFilePicker = true } label: {
+                    Label("صورة من الملفات", systemImage: "folder")
+                }
+                if selectedCellImage != nil {
+                    Button(role: .destructive) { removeCellImage() } label: {
+                        Label("حذف الصورة", systemImage: "trash")
+                    }
+                }
+            }
+            .buttonStyle(.bordered)
+            if let cellImageError {
+                Text(cellImageError).font(.footnote).foregroundStyle(.red)
+            }
+            if selectedCellImage != nil {
+                TextField("نص فوق الصورة", text: textAboveBinding)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: table.fontSize))
+                TextField("نص تحت الصورة", text: cellBinding(row: selectedRow, col: selectedCol))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: table.fontSize))
+                HStack(spacing: 12) {
+                    Text("حجم الصورة")
+                    Slider(value: imageWidthBinding, in: 0.3...1.0, step: 0.05)
+                }
+            }
+        }
+    }
+
+    private var textAboveBinding: Binding<String> {
+        Binding(
+            get: { selectedCellImage?.textAbove ?? "" },
+            set: { newValue in
+                guard var image = selectedCellImage else { return }
+                image.textAbove = newValue
+                table.setCellImage(image, row: selectedRow, col: selectedCol)
+            }
+        )
+    }
+
+    private var imageWidthBinding: Binding<CGFloat> {
+        Binding(
+            get: { selectedCellImage?.widthFraction ?? 0.92 },
+            set: { newValue in
+                guard var image = selectedCellImage else { return }
+                image.widthFraction = min(max(newValue, 0.3), 1)
+                table.setCellImage(image, row: selectedRow, col: selectedCol)
+                growRowForImage(row: selectedRow, col: selectedCol)
+            }
+        )
+    }
+
+    private func saveFormatPreferences() {
+        BoardTableFormatPreferences.save(fontSize: table.fontSize, lineSpacing: table.lineSpacing)
+    }
+
+    private func insertCellImage(_ uiImage: UIImage) {
+        guard let saved = BoardTableImageStore.save(uiImage) else {
+            cellImageError = "تعذّر حفظ الصورة داخل الخلية."
+            return
+        }
+        cellImageError = nil
+        let previous = selectedCellImage
+        let image = BoardTableCellImage(fileName: saved.fileName,
+                                        aspectRatio: saved.aspectRatio,
+                                        widthFraction: previous?.widthFraction ?? 0.92,
+                                        textAbove: previous?.textAbove ?? "")
+        table.setCellImage(image, row: selectedRow, col: selectedCol)
+        growRowForImage(row: selectedRow, col: selectedCol)
+    }
+
+    private func removeCellImage() {
+        // يبقى النص فوق/تحت: يُدمج في نص الخلية حتى لا يضيع، والملف
+        // يبقى على القرص ليصلح التراجع (نفس سلوك فيديو الصفحة).
+        if let image = selectedCellImage, !image.textAbove.isEmpty {
+            table.normalizeCells()
+            if selectedRow < table.cells.count, selectedCol < table.cells[selectedRow].count {
+                let below = table.cells[selectedRow][selectedCol]
+                table.cells[selectedRow][selectedCol] = below.isEmpty ? image.textAbove : image.textAbove + "\n" + below
+            }
+        }
+        table.setCellImage(nil, row: selectedRow, col: selectedCol)
+    }
+
+    /// يكبر ارتفاع الصف ليناسب الصورة ونصيها؛ الجدول كله يُقيَّد داخل
+    /// الهامش عند الحفظ في EditorSession وتصغر الصورة عند الحاجة.
+    private func growRowForImage(row: Int, col: Int) {
+        guard let image = table.cellImage(row: row, col: col) else { return }
+        table.normalizeCells()
+        let colFractions = table.resolvedColumnFractions
+        let rowFractions = table.resolvedRowFractions
+        guard colFractions.indices.contains(col), rowFractions.indices.contains(row) else { return }
+        let cellWidth: CGFloat = table.w * colFractions[col]
+        let imageHeight: CGFloat = (cellWidth - 8) * image.widthFraction / image.aspectRatio
+        let lineHeight: CGFloat = table.fontSize * table.lineSpacing
+        var needed: CGFloat = imageHeight + 18
+        if !image.textAbove.isEmpty { needed += lineHeight + 4 }
+        if !cellBinding(row: row, col: col).wrappedValue.isEmpty { needed += lineHeight + 4 }
+        let currentRowHeight: CGFloat = table.h * rowFractions[row]
+        guard needed > currentRowHeight else { return }
+        let delta: CGFloat = needed - currentRowHeight
+        var heights: [CGFloat] = rowFractions.map { $0 * table.h }
+        heights[row] += delta
+        table.h += delta
+        table.rowFractions = heights.map { $0 / table.h }
     }
 
     // MARK: جدول المهندس الذكي: مجاميع ومتوسطات حية وترتيب (أرقام عربية/إنجليزية)
@@ -2313,7 +2501,6 @@ struct BoardTableEditorView: View {
 
     private var dataRowIndices: [Int] {
         table.cells.indices.filter { row in
-            if (table.style == 0 || table.style == 2) && row == 0 { return false }
             if table.cells[row].first?.trimmingCharacters(in: .whitespaces) == "المجموع" { return false }
             return true
         }
@@ -2343,25 +2530,49 @@ struct BoardTableEditorView: View {
             table.cells.append(totals)
             table.h += max(table.fontSize * table.lineSpacing * 1.6, 24)
         }
+        table.normalizeCells()
     }
 
     private func sortByColumn(_ col: Int, ascending: Bool) {
         table.normalizeCells()
-        let header: [[String]] = ((table.style == 0 || table.style == 2) && !table.cells.isEmpty) ? [table.cells[0]] : []
-        var body = Array(table.cells.dropFirst(header.count))
+        var body = table.cells
         var totalsRow: [[String]] = []
         if let last = body.last, last.first?.trimmingCharacters(in: .whitespaces) == "المجموع" {
             totalsRow = [last]; body.removeLast()
         }
-        body.sort { a, b in
+        // صور الخلايا تسافر مع صفوفها عند الترتيب.
+        var imageRows: [[BoardTableCellImage?]] = table.cellImages ?? []
+        var totalsImageRow: [[BoardTableCellImage?]] = []
+        if !totalsRow.isEmpty, imageRows.count == body.count + 1 {
+            totalsImageRow = [imageRows[imageRows.count - 1]]
+            imageRows.removeLast()
+        }
+        if imageRows.count == body.count, table.cellImages != nil {
+            let paired = zip(body, imageRows).sorted { pairA, pairB in
+                let a = pairA.0
+                let b = pairB.0
+                let av = col < a.count ? a[col] : ""
+                let bv = col < b.count ? b[col] : ""
+                if let an = parseNumber(av), let bn = parseNumber(bv) {
+                    return ascending ? an < bn : an > bn
+                }
+                return ascending ? av < bv : av > bv
+            }
+            body = paired.map { $0.0 }
+            imageRows = paired.map { $0.1 }
+            table.cellImages = imageRows + totalsImageRow
+        } else {
+            body.sort { a, b in
             let av = col < a.count ? a[col] : ""
             let bv = col < b.count ? b[col] : ""
             if let an = parseNumber(av), let bn = parseNumber(bv) {
                 return ascending ? an < bn : an > bn
             }
             return ascending ? av < bv : av > bv
+            }
         }
-        table.cells = header + body + totalsRow
+        table.cells = body + totalsRow
+        table.normalizeCells()
     }
 
     private func parseNumber(_ raw: String) -> Double? {
@@ -2419,6 +2630,7 @@ struct BoardTableEditorView: View {
         table.rowFractions = nil
         table.normalizeCells()
         table.cells.append(Array(repeating: "", count: table.columnCount))
+        table.normalizeCells()
         table.h += max(table.fontSize * table.lineSpacing * 1.6, 24)
     }
     private func removeRow() {
@@ -2427,18 +2639,27 @@ struct BoardTableEditorView: View {
             // الارتفاع ينقص بنفس نسبة الصف المحذوف حتى لا تتمدد بقية الصفوف.
             table.h = max(table.h * CGFloat(table.cells.count - 1) / CGFloat(table.cells.count), 50)
             table.cells.removeLast()
+            if var images = table.cellImages, !images.isEmpty {
+                images.removeLast()
+                table.cellImages = images
+            }
+            selectedRow = min(selectedRow, max(table.cells.count - 1, 0))
+            table.normalizeCells()
         }
     }
     private func addColumn() {
         table.columnFractions = nil
         table.normalizeCells()
         for i in table.cells.indices { table.cells[i].append("") }
+        table.normalizeCells()
     }
     private func removeColumn() {
         table.columnFractions = nil
         table.normalizeCells()
         if table.columnCount > 1 {
             for i in table.cells.indices { table.cells[i].removeLast() }
+            selectedCol = min(selectedCol, max(table.columnCount - 1, 0))
+            table.normalizeCells()
         }
     }
 }
@@ -2492,7 +2713,6 @@ struct BoardTableGalleryView: View {
     let onPick: (Int, Int, Int) -> Void
     @State private var customRows = 4
     @State private var customColumns = 4
-    @State private var customStyle = 0
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -2502,17 +2722,10 @@ struct BoardTableGalleryView: View {
                         Stepper("الصفوف: \(customRows)", value: $customRows, in: 1...20)
                         Stepper("الأعمدة: \(customColumns)", value: $customColumns, in: 1...10)
                     }
-                    Picker("النمط", selection: $customStyle) {
-                        Text("عنوان").tag(0)
-                        Text("متناوب").tag(1)
-                        Text("عنوان وعمود").tag(2)
-                        Text("بسيط").tag(3)
-                    }
-                    .pickerStyle(.segmented)
-                    BoardTableView(table: BoardTableObject(rect: CGRect(x: 0, y: 0, width: 320, height: 150), rows: customRows, columns: customColumns, style: customStyle))
+                    BoardTableView(table: BoardTableObject(rect: CGRect(x: 0, y: 0, width: 320, height: 150), rows: customRows, columns: customColumns))
                         .frame(height: 150)
                     Button {
-                        onPick(customRows, customColumns, customStyle)
+                        onPick(customRows, customColumns, 3)
                         dismiss()
                     } label: {
                         Label("إدراج الجدول في الصفحة", systemImage: "tablecells")
@@ -2522,14 +2735,14 @@ struct BoardTableGalleryView: View {
                     .tint(PagesTheme.accent)
                     Text("أو قالب جاهز بنقرة واحدة").font(.headline)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 14)], spacing: 14) {
-                        preset(title: "عنوان رمادي ٤×٥", rows: 5, cols: 4, style: 0)
-                        preset(title: "عنوان وعمود ٤×٥", rows: 5, cols: 4, style: 2)
-                        preset(title: "صفوف متناوبة ٤×٤", rows: 4, cols: 4, style: 1)
-                        preset(title: "بسيط ٣×٣", rows: 3, cols: 3, style: 3)
-                        preset(title: "كبير ٥×٦", rows: 6, cols: 5, style: 0)
-                        preset(title: "متناوب ٣×٦", rows: 6, cols: 3, style: 1)
+                        preset(title: "٤×٥", rows: 5, cols: 4)
+                        preset(title: "٤×٤", rows: 4, cols: 4)
+                        preset(title: "٣×٣", rows: 3, cols: 3)
+                        preset(title: "٥×٦", rows: 6, cols: 5)
+                        preset(title: "٣×٦", rows: 6, cols: 3)
+                        preset(title: "٢×٤", rows: 4, cols: 2)
                     }
-                    Text("الافتراضي: Times New Roman، حجم ١٢، تباعد أسطر ١٫٥٠. الجدول يُدرج بعرض الهوامش ولا يخرج عنها أبداً. انقر أي خلية للكتابة فيها مباشرة، واسحب مقابض الحدود الزرقاء لتغيير عرض عمود أو ارتفاع صف، واضغط مطولاً للإعدادات، وزر X لحذفه.")
+                    Text("شكل موحد واحد: أبيض بحدود رمادية وبلا صفوف متناوبة، بخط Apple وآخر حجم نص وتباعد عدّلتهما. الجدول يُدرج بعرض الهوامش ولا يخرج عنها أبداً. انقر أي خلية للكتابة فيها مباشرة، واسحب مقابض الحدود الزرقاء لتغيير عرض عمود أو ارتفاع صف، واضغط مطولاً للإعدادات ومنها إدراج صورة داخل خلية، وزر X لحذفه.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .padding()
@@ -2542,13 +2755,13 @@ struct BoardTableGalleryView: View {
         .environment(\.layoutDirection, .rightToLeft)
     }
 
-    private func preset(title: String, rows: Int, cols: Int, style: Int) -> some View {
+    private func preset(title: String, rows: Int, cols: Int) -> some View {
         Button {
-            onPick(rows, cols, style)
+            onPick(rows, cols, 3)
             dismiss()
         } label: {
             VStack(spacing: 8) {
-                BoardTableView(table: BoardTableObject(rect: CGRect(x: 0, y: 0, width: 140, height: 86), rows: rows, columns: cols, style: style))
+                BoardTableView(table: BoardTableObject(rect: CGRect(x: 0, y: 0, width: 140, height: 86), rows: rows, columns: cols))
                     .frame(width: 140, height: 86)
                 Text(title).font(.caption).foregroundStyle(.primary)
             }
