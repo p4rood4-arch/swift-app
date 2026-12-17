@@ -9,6 +9,9 @@ import AVFoundation
 import VisionKit
 
 // MARK: - YouTube
+
+/// Media helpers: YouTube links and embedded playback, video and image
+/// import, and document picking for lesson media.
 enum YouTubeLink {
     static var homeURL: URL? { URL(string: "https://m.youtube.com") }
     static func searchURL(for query: String) -> URL? {
