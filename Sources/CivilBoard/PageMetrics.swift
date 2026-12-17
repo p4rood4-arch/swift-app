@@ -3,6 +3,8 @@ import UIKit
 
 // MARK: - Page size
 
+/// Page size and metrics helpers (documentation only; no behavior change).
+
 struct BoardPageSize: Codable, Equatable, Hashable {
     
     var width: CGFloat
