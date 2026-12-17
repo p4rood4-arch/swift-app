@@ -2,6 +2,7 @@ import UIKit
 
 // MARK: - Files exporter (native Files picker — works on iPad without popover issues)
 
+/// Export and share presenters; both anchor popovers for iPad.
 @MainActor
 enum FileExporter {
     
