@@ -38,6 +38,7 @@ targets:
         INFOPLIST_KEY_NSMicrophoneUsageDescription: "CivilBoard uses the microphone for voice notes and dictation."
         INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: "CivilBoard uses speech recognition to turn speech into text."
         INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "CivilBoard saves edited videos and lesson videos to your photo library when you ask."
+        INFOPLIST_KEY_NSAppleMusicUsageDescription: "CivilBoard lets you pick a song from your music library to add as music in the video editor."
         TARGETED_DEVICE_FAMILY: "1,2"
 
   CivilBoardUITests:

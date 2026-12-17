@@ -1,8 +1,10 @@
 import SwiftUI
 import UIKit
 import AVFoundation
+import MediaPlayer
 import Photos
 import CoreImage
+import UniformTypeIdentifiers
 
 // MARK: - محرر فيديو مطابق بصرياً لصورة VN
 // النافذة العائمة تبقى مشغَّلة أثناء التمرير في الصفحات، ولا تتوقف
@@ -12,7 +14,8 @@ import CoreImage
 // العلوي بإطار أسود حول الفيديو، شريط نقل رفيع تحتها (زمن حالي/كلي
 // بأجزاء المئة يساراً، بداية/تشغيل/نهاية بالمنتصف، تراجع/إعادة
 // يميناً)، ثلاث مسارات رمادية داكنة بعرض الشاشة (موسيقى/ترجمة/ملصق
-// «انقر للإضافة» بأيقونة يسار كل مسار)، مسار فيديو رئيسي بمصغرات
+// «انقر للإضافة» بأيقونة يسار كل مسار، وشرائح العناصر بمواضعها
+// الزمنية الحقيقية عند وجودها)، مسار فيديو رئيسي بمصغرات
 // filmstrip متصلة بلا فجوات وشارة مدة أسفل يسار كل مقطع وزر + أبيض
 // صغير بين المقاطع وفي نهايتها، مسار صوت أصفر رفيع تحت الفيديو،
 // ومسطرة ثوانٍ 00:00 00:02 أسفل الخط. المؤشر الأبيض الرفيع ثابت
@@ -25,6 +28,15 @@ import CoreImage
 // تقسيم عند المؤشر، حذف، نسخ، ترتيب بالضغط المطوّل، إضافة
 // فيديو/صورة، صورة بمدة قابلة للضبط، وتصدير AVMutableComposition
 // إلى MP4 ثم مشاركة/حفظ في الصور/إدراج في الصفحة/نافذة عائمة.
+// مسارات VN تعمل فعلياً: موسيقى من مكتبة الموسيقى أو ملفات
+// الجهاز أو صوت فيديو من المكتبة تُمزج بـAVMutableAudioMix مع
+// تحكم بمستواها وبمستوى/كتم صوت الفيديو في المعاينة والتصدير،
+// ترجمة بزمن بداية/نهاية تظهر
+// تراكباً في المعاينة وتُحرق في التصدير بطبقات CoreAnimation
+// موقوتة، ملصقات نص/صورة بموضع وحجم وزمن (سحب على المعاينة)
+// تظهر وتُصدَّر، وموجة الصفراء قمم حقيقية من عينات صوت كل مقطع
+// (AVAssetReader PCM) لا شكل مرسوم. لوحات تحرير المسارات تطفو
+// فوق الشريط السفلي فقط، بلا أي زر علوي ولا تنبيه منبثق.
 
 // MARK: نموذج المقطع
 
@@ -49,6 +61,52 @@ struct VideoEditorClip: Identifiable {
         let value = trimEnd - trimStart
         return value.isFinite ? max(value, 0) : 0
     }
+}
+
+/// مسارات VN الثلاثة القابلة للتحرير فعلياً.
+enum VideoEditorTrackKind {
+    case music
+    case subtitle
+    case sticker
+}
+
+/// مقطع موسيقى على الخط الزمني: ملف صوت (أو صوت فيديو من المكتبة)
+/// يبدأ عند start ويمتد duration، ويُمزج في المعاينة والتصدير.
+struct VideoEditorMusicItem: Identifiable {
+    var id = UUID()
+    var title: String
+    var url: URL
+    var sourceDuration: Double
+    var start: Double
+    var duration: Double
+    /// 0...1
+    var volume: Double = 0.8
+    var end: Double { start + duration }
+}
+
+/// سطر ترجمة نصية بزمن بداية/نهاية؛ يظهر في المعاينة ويُحرق في التصدير.
+struct VideoEditorSubtitleItem: Identifiable {
+    var id = UUID()
+    var text: String
+    var start: Double
+    var end: Double
+    /// حجم الخط كنسبة من ارتفاع الإطار.
+    var fontScale: Double = 0.045
+}
+
+/// ملصق نص أو صورة بموضع مركزي نسبي (0...1) وحجم نسبي من عرض
+/// الإطار وزمن ظهور؛ يظهر في المعاينة ويُصدَّر.
+struct VideoEditorStickerItem: Identifiable {
+    var id = UUID()
+    var text: String
+    /// nil يعني ملصقاً نصياً.
+    var image: UIImage?
+    var start: Double
+    var end: Double
+    var centerX: Double = 0.5
+    var centerY: Double = 0.4
+    /// عرض الملصق كنسبة من عرض الإطار.
+    var scale: Double = 0.35
 }
 
 enum VideoEditorError: LocalizedError {
@@ -93,6 +151,21 @@ final class VideoEditorModel: ObservableObject {
     /// يزيد عند كل قفز صريح (أزرار النقل/نقر المسطرة/اختيار مقطع/
     /// تراجع) حتى تلغي الواجهة أي قصور جارٍ وتحرّك الخط للهدف.
     @Published private(set) var seekEpoch = 0
+    /// مسارات VN الفعلية.
+    @Published private(set) var musicItems: [VideoEditorMusicItem] = []
+    @Published private(set) var subtitles: [VideoEditorSubtitleItem] = []
+    @Published private(set) var stickers: [VideoEditorStickerItem] = []
+    @Published var selectedMusicID: UUID?
+    @Published var selectedSubtitleID: UUID?
+    @Published var selectedStickerID: UUID?
+    /// مستوى صوت مقاطع الفيديو 0...1 وكتمه، يطبقان في المعاينة والتصدير.
+    @Published private(set) var videoVolume: Double = 1
+    @Published private(set) var videoMuted = false
+    /// قمم موجة صوت حقيقية لكل مقطع (240 قيمة 0...1 على مدة المصدر)،
+    /// تُستخرج من عينات الصوت فعلياً في الخلفية.
+    @Published private(set) var waveformPeaks: [UUID: [Float]] = [:]
+    /// حجم إطار المعاينة الحالي لمواءمة تراكب الترجمة/الملصقات.
+    @Published private(set) var previewRenderSize = CGSize(width: 1280, height: 720)
 
     let player = AVPlayer()
 
@@ -111,6 +184,18 @@ final class VideoEditorModel: ObservableObject {
         var clips: [VideoEditorClip]
         var selectedID: UUID?
         var playhead: Double
+        var musicItems: [VideoEditorMusicItem]
+        var subtitles: [VideoEditorSubtitleItem]
+        var stickers: [VideoEditorStickerItem]
+        var videoVolume: Double
+        var videoMuted: Bool
+    }
+
+    private func historySnapshot() -> HistoryEntry {
+        HistoryEntry(clips: clips, selectedID: selectedID, playhead: playhead,
+                     musicItems: musicItems, subtitles: subtitles,
+                     stickers: stickers, videoVolume: videoVolume,
+                     videoMuted: videoMuted)
     }
     private var undoStack: [HistoryEntry] = []
     private var redoStack: [HistoryEntry] = []
@@ -176,8 +261,7 @@ final class VideoEditorModel: ObservableObject {
     /// سحب مقبض القص يستدعي beginTrimEdit مرة عند بدئه لأن تعديلاته
     /// الوسيطة لا تبني معاينة.
     private func pushHistory() {
-        undoStack.append(HistoryEntry(clips: clips, selectedID: selectedID,
-                                      playhead: playhead))
+        undoStack.append(historySnapshot())
         if undoStack.count > 60 {
             undoStack.removeFirst(undoStack.count - 60)
         }
@@ -197,21 +281,33 @@ final class VideoEditorModel: ObservableObject {
 
     func undo() {
         guard let entry = undoStack.popLast() else { return }
-        redoStack.append(HistoryEntry(clips: clips, selectedID: selectedID,
-                                      playhead: playhead))
+        redoStack.append(historySnapshot())
         applyHistory(entry, message: "تم التراجع.")
     }
 
     func redo() {
         guard let entry = redoStack.popLast() else { return }
-        undoStack.append(HistoryEntry(clips: clips, selectedID: selectedID,
-                                      playhead: playhead))
+        undoStack.append(historySnapshot())
         applyHistory(entry, message: "تمت الإعادة.")
     }
 
     private func applyHistory(_ entry: HistoryEntry, message: String) {
         if isScrubbing { cancelScrub() }
         clips = entry.clips
+        musicItems = entry.musicItems
+        subtitles = entry.subtitles
+        stickers = entry.stickers
+        videoVolume = entry.videoVolume
+        videoMuted = entry.videoMuted
+        if selectedMusicID.map({ id in !musicItems.contains { $0.id == id } }) == true {
+            selectedMusicID = musicItems.first?.id
+        }
+        if selectedSubtitleID.map({ id in !subtitles.contains { $0.id == id } }) == true {
+            selectedSubtitleID = subtitles.first?.id
+        }
+        if selectedStickerID.map({ id in !stickers.contains { $0.id == id } }) == true {
+            selectedStickerID = stickers.first?.id
+        }
         selectedID = entry.selectedID.flatMap { id in
             clips.contains { $0.id == id } ? id : clips.first?.id
         } ?? clips.first?.id
@@ -249,6 +345,7 @@ final class VideoEditorModel: ObservableObject {
             invalidateExport()
             scheduleRebuild()
             loadThumbnails(forClipID: clip.id, url: url, duration: duration)
+            loadWaveform(forClipID: clip.id, url: url, duration: duration)
         } catch {
             errorMessage = VideoEditorError.unreadableClip(title).localizedDescription
         }
@@ -387,6 +484,9 @@ final class VideoEditorModel: ObservableObject {
                 right.trimStart = clip.trimStart + offset
                 clips[index] = left
                 clips.insert(right, at: index + 1)
+                if let peaks = waveformPeaks[clip.id] {
+                    waveformPeaks[right.id] = peaks
+                }
                 selectedID = right.id
                 invalidateExport()
                 scheduleRebuild()
@@ -416,6 +516,9 @@ final class VideoEditorModel: ObservableObject {
         var copy = clips[index]
         copy.id = UUID()
         clips.insert(copy, at: index + 1)
+        if let peaks = waveformPeaks[clips[index].id] {
+            waveformPeaks[copy.id] = peaks
+        }
         selectedID = copy.id
         invalidateExport()
         scheduleRebuild()
@@ -469,6 +572,333 @@ final class VideoEditorModel: ObservableObject {
                        end: clip.trimStart + offset, rebuild: true)
         }
         seek(to: startTime(ofClipID: clip.id))
+    }
+
+
+    // MARK: مسارات VN (موسيقى/ترجمة/ملصقات)
+
+    static func clampedFinite(_ value: Double, _ low: Double,
+                              _ high: Double, fallback: Double) -> Double {
+        guard value.isFinite, low.isFinite, high.isFinite, high >= low else {
+            return fallback
+        }
+        return min(max(value, low), high)
+    }
+
+    /// لقطة تراجع واحدة قبل تحرير مسار (بداية سحب منزلق/نص).
+    func beginTrackEdit() {
+        pushHistory()
+    }
+
+    var selectedMusic: VideoEditorMusicItem? {
+        musicItems.first { $0.id == selectedMusicID }
+    }
+    var selectedSubtitle: VideoEditorSubtitleItem? {
+        subtitles.first { $0.id == selectedSubtitleID }
+    }
+    var selectedSticker: VideoEditorStickerItem? {
+        stickers.first { $0.id == selectedStickerID }
+    }
+
+    /// إضافة موسيقى من ملف صوت أو من صوت فيديو في مكتبة الصور.
+    /// تبدأ عند مؤشر التشغيل وتمتد حتى نهاية الخط أو نهاية الملف.
+    func addMusic(url: URL, title: String) async {
+        guard totalDuration > 0.1 else {
+            errorMessage = "أضف مقطع فيديو أولاً ثم أضف الموسيقى."
+            return
+        }
+        guard musicItems.count < 8 else {
+            errorMessage = "الحد الأقصى 8 مقاطع موسيقى."
+            return
+        }
+        let asset = AVURLAsset(url: url)
+        do {
+            let duration = try await asset.load(.duration).seconds
+            let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+            guard duration.isFinite, duration > 0.1, duration <= 86_400,
+                  !audioTracks.isEmpty,
+                  FileManager.default.fileExists(atPath: url.path) else {
+                errorMessage = "تعذّرت قراءة الصوت من «\(title)»."
+                return
+            }
+            pushHistory()
+            let start = Self.clampedFinite(playhead, 0,
+                                           max(totalDuration - 0.5, 0), fallback: 0)
+            let item = VideoEditorMusicItem(
+                title: title, url: url, sourceDuration: duration,
+                start: start,
+                duration: min(duration, max(totalDuration - start, 0.5)))
+            musicItems.append(item)
+            selectedMusicID = item.id
+            invalidateExport()
+            scheduleRebuild()
+            statusMessage = "أُضيفت الموسيقى «\(title)» عند المؤشر."
+        } catch {
+            errorMessage = "تعذّرت قراءة الصوت من «\(title)»."
+        }
+    }
+
+    func updateMusic(id: UUID, start: Double, duration: Double,
+                     volume: Double, rebuild: Bool) {
+        guard let index = musicItems.firstIndex(where: { $0.id == id }) else { return }
+        var item = musicItems[index]
+        let total = max(totalDuration, 0.5)
+        item.start = Self.clampedFinite(start, 0, max(total - 0.1, 0),
+                                        fallback: item.start)
+        item.duration = Self.clampedFinite(
+            duration, 0.2, max(min(item.sourceDuration, total), 0.2),
+            fallback: item.duration)
+        item.volume = Self.clampedFinite(volume, 0, 1, fallback: item.volume)
+        musicItems[index] = item
+        if rebuild {
+            invalidateExport()
+            scheduleRebuild()
+        }
+    }
+
+    func deleteMusic(id: UUID) {
+        guard musicItems.contains(where: { $0.id == id }) else { return }
+        pushHistory()
+        musicItems.removeAll { $0.id == id }
+        if selectedMusicID == id { selectedMusicID = musicItems.first?.id }
+        invalidateExport()
+        scheduleRebuild()
+    }
+
+    func setVideoVolume(_ value: Double, rebuild: Bool) {
+        videoVolume = Self.clampedFinite(value, 0, 1, fallback: videoVolume)
+        if rebuild {
+            invalidateExport()
+            scheduleRebuild()
+        }
+    }
+
+    func setVideoMuted(_ muted: Bool) {
+        pushHistory()
+        videoMuted = muted
+        invalidateExport()
+        scheduleRebuild()
+    }
+
+    /// مجال زمني صالح داخل الخط: نهاية بعد البداية بـ0.2 على الأقل.
+    private func validRange(start: Double, end: Double)
+        -> (start: Double, end: Double) {
+        let total = max(totalDuration, 0.5)
+        var safeStart = Self.clampedFinite(start, 0, max(total - 0.2, 0),
+                                           fallback: 0)
+        var safeEnd = Self.clampedFinite(end, 0.2, total, fallback: total)
+        if safeEnd < safeStart + 0.2 {
+            safeEnd = min(safeStart + 0.2, total)
+            if safeEnd < safeStart + 0.2 {
+                safeStart = max(safeEnd - 0.2, 0)
+            }
+        }
+        return (safeStart, safeEnd)
+    }
+
+    func addSubtitle() {
+        guard totalDuration > 0.1 else {
+            errorMessage = "أضف مقطع فيديو أولاً ثم أضف الترجمة."
+            return
+        }
+        guard subtitles.count < 100 else {
+            errorMessage = "الحد الأقصى 100 سطر ترجمة."
+            return
+        }
+        pushHistory()
+        let range = validRange(start: playhead, end: playhead + 2)
+        let item = VideoEditorSubtitleItem(text: "ترجمة جديدة",
+                                           start: range.start, end: range.end)
+        subtitles.append(item)
+        subtitles.sort { $0.start < $1.start }
+        selectedSubtitleID = item.id
+        invalidateExport()
+        statusMessage = "أُضيف سطر ترجمة عند المؤشر؛ عدّل نصه وزمنه بالأسفل."
+    }
+
+    func updateSubtitle(id: UUID, text: String, start: Double,
+                        end: Double, fontScale: Double) {
+        guard let index = subtitles.firstIndex(where: { $0.id == id }) else { return }
+        var item = subtitles[index]
+        item.text = String(text.prefix(500))
+        let range = validRange(start: start, end: end)
+        item.start = range.start
+        item.end = range.end
+        item.fontScale = Self.clampedFinite(fontScale, 0.02, 0.12,
+                                            fallback: item.fontScale)
+        subtitles[index] = item
+        subtitles.sort { $0.start < $1.start }
+        invalidateExport()
+    }
+
+    func deleteSubtitle(id: UUID) {
+        guard subtitles.contains(where: { $0.id == id }) else { return }
+        pushHistory()
+        subtitles.removeAll { $0.id == id }
+        if selectedSubtitleID == id { selectedSubtitleID = subtitles.first?.id }
+        invalidateExport()
+    }
+
+    func addTextSticker() {
+        addSticker(text: "ملصق", image: nil)
+    }
+
+    func addImageSticker(_ image: UIImage) {
+        addSticker(text: "", image: Self.normalized(image, maxDimension: 1024))
+    }
+
+    private func addSticker(text: String, image: UIImage?) {
+        guard totalDuration > 0.1 else {
+            errorMessage = "أضف مقطع فيديو أولاً ثم أضف الملصق."
+            return
+        }
+        guard stickers.count < 50 else {
+            errorMessage = "الحد الأقصى 50 ملصقاً."
+            return
+        }
+        pushHistory()
+        let range = validRange(start: playhead, end: playhead + 3)
+        let item = VideoEditorStickerItem(text: text, image: image,
+                                          start: range.start, end: range.end)
+        stickers.append(item)
+        selectedStickerID = item.id
+        invalidateExport()
+        statusMessage = "أُضيف الملصق؛ اسحبه على المعاينة أو عدّله بالأسفل."
+    }
+
+    func updateSticker(id: UUID, text: String, start: Double, end: Double,
+                       centerX: Double, centerY: Double, scale: Double) {
+        guard let index = stickers.firstIndex(where: { $0.id == id }) else { return }
+        var item = stickers[index]
+        item.text = String(text.prefix(100))
+        let range = validRange(start: start, end: end)
+        item.start = range.start
+        item.end = range.end
+        item.centerX = Self.clampedFinite(centerX, 0.02, 0.98,
+                                          fallback: item.centerX)
+        item.centerY = Self.clampedFinite(centerY, 0.02, 0.98,
+                                          fallback: item.centerY)
+        item.scale = Self.clampedFinite(scale, 0.05, 0.9, fallback: item.scale)
+        stickers[index] = item
+        invalidateExport()
+    }
+
+    func deleteSticker(id: UUID) {
+        guard stickers.contains(where: { $0.id == id }) else { return }
+        pushHistory()
+        stickers.removeAll { $0.id == id }
+        if selectedStickerID == id { selectedStickerID = stickers.first?.id }
+        invalidateExport()
+    }
+
+    // MARK: موجة صوت حقيقية من العينات
+
+    private func loadWaveform(forClipID id: UUID, url: URL, duration: Double) {
+        guard duration.isFinite, duration > 0, duration <= 7_200,
+              waveformPeaks[id] == nil else { return }
+        Task { [weak self] in
+            let peaks = await Self.extractWaveformPeaks(url: url,
+                                                        duration: duration)
+            guard let self, let peaks, !peaks.isEmpty,
+                  self.clips.contains(where: { $0.id == id }) else { return }
+            self.waveformPeaks[id] = peaks
+        }
+    }
+
+    /// يقرأ مسار الصوت بـAVAssetReader بصيغة PCM 16-bit ويحسب أعلى
+    /// قيمة مطلقة في كل من 240 خانة زمنية على مدة المصدر. لا شكل
+    /// مزيّف: الصمت يعطي أصفاراً، وغياب الصوت يعيد nil.
+    private nonisolated static func extractWaveformPeaks(url: URL,
+                                                         duration: Double) async -> [Float]? {
+        guard duration.isFinite, duration > 0, duration <= 7_200 else { return nil }
+        let asset = AVURLAsset(url: url)
+        do {
+            let tracks = try await asset.loadTracks(withMediaType: .audio)
+            guard let track = tracks.first else { return nil }
+            let reader = try AVAssetReader(asset: asset)
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false
+            ])
+            output.alwaysCopiesSampleData = false
+            guard reader.canAdd(output) else { return nil }
+            reader.add(output)
+            guard reader.startReading() else { return nil }
+            let bucketCount = 240
+            var peaks = [Float](repeating: 0, count: bucketCount)
+            var channels = 0
+            var framesPerBucket: Int64 = 1
+            var frameIndex: Int64 = 0
+            var sawSamples = false
+            while let buffer = output.copyNextSampleBuffer() {
+                if Task.isCancelled {
+                    reader.cancelReading()
+                    return nil
+                }
+                let sampleCount = CMSampleBufferGetNumSamples(buffer)
+                guard sampleCount > 0,
+                      let block = CMSampleBufferGetDataBuffer(buffer) else {
+                    continue
+                }
+                if channels == 0 {
+                    guard let description = CMSampleBufferGetFormatDescription(buffer),
+                          let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description)
+                    else { continue }
+                    channels = min(max(Int(asbd.pointee.mChannelsPerFrame), 1), 8)
+                    let rate = asbd.pointee.mSampleRate
+                    guard rate.isFinite, rate > 0, rate <= 384_000 else {
+                        reader.cancelReading()
+                        return nil
+                    }
+                    let totalFrames = duration * rate
+                    framesPerBucket = max(Int64(totalFrames / Double(bucketCount)), 1)
+                }
+                let byteCount = CMBlockBufferGetDataLength(block)
+                let bytesPerFrame = 2 * channels
+                guard byteCount >= bytesPerFrame, byteCount <= 64 * 1024 * 1024
+                else { continue }
+                var bytes = [UInt8](repeating: 0, count: byteCount)
+                let status = bytes.withUnsafeMutableBytes { raw -> OSStatus in
+                    guard let base = raw.baseAddress else { return -1 }
+                    return CMBlockBufferCopyDataBytes(
+                        block, atOffset: 0, dataLength: byteCount,
+                        destination: base)
+                }
+                guard status == noErr else { continue }
+                sawSamples = true
+                let framesInBuffer = min(sampleCount, byteCount / bytesPerFrame)
+                // خطوة أخذ عينات محدودة: ملف طويل لا يجمّد الخلفية،
+                // والقمم تبقى من عينات حقيقية موزعة على كل خانة.
+                let step = max(Int(framesPerBucket / 2048), 1)
+                var frame = 0
+                while frame < framesInBuffer {
+                    let bucket = Int(min(frameIndex + Int64(frame),
+                                         framesPerBucket * Int64(bucketCount - 1))
+                                     / framesPerBucket)
+                    var peak: Float = 0
+                    for channel in 0..<channels {
+                        let offset = (frame * channels + channel) * 2
+                        guard offset + 1 < byteCount else { break }
+                        let raw = UInt16(bytes[offset])
+                            | (UInt16(bytes[offset + 1]) << 8)
+                        let value = abs(Float(Int16(bitPattern: raw))) / 32_768
+                        if value > peak { peak = value }
+                    }
+                    if bucket >= 0, bucket < bucketCount, peak > peaks[bucket] {
+                        peaks[bucket] = min(peak, 1)
+                    }
+                    frame += step
+                }
+                frameIndex += Int64(sampleCount)
+            }
+            if reader.status == .failed || !sawSamples { return nil }
+            return peaks
+        } catch {
+            return nil
+        }
     }
 
     private func invalidateExport() {
@@ -623,6 +1053,7 @@ final class VideoEditorModel: ObservableObject {
     private struct BuiltComposition {
         let composition: AVMutableComposition
         let videoComposition: AVMutableVideoComposition
+        let audioMix: AVMutableAudioMix?
         let renderSize: CGSize
     }
 
@@ -647,11 +1078,15 @@ final class VideoEditorModel: ObservableObject {
         isRebuilding = true
         defer { isRebuilding = false }
         do {
-            let built = try await buildComposition()
+            // المعاينة بلا حرق تراكب: الترجمة/الملصقات تظهر كتراكب
+            // SwiftUI فوق المعاينة، والحرق الفعلي في التصدير فقط.
+            let built = try await buildComposition(includeOverlays: false)
             // تعديل أحدث أثناء البناء: لا نركّب معاينة قديمة فوقه.
             guard generation == rebuildGeneration, !Task.isCancelled else { return }
             let item = AVPlayerItem(asset: built.composition)
             item.videoComposition = built.videoComposition
+            item.audioMix = built.audioMix
+            previewRenderSize = built.renderSize
             let wasPlaying = isPlaying
             let target = playhead.isFinite
                 ? min(max(playhead, 0), max(totalDuration, 0)) : 0
@@ -673,8 +1108,14 @@ final class VideoEditorModel: ObservableObject {
     /// يدمج المقاطع بترتيب الخط الزمني: فيديو وصوت كل مقطع بمجاله
     /// المقصوص، والصورة عبر مقطع مؤقت مولّد بـAVAssetWriter، مع
     /// تحجيم كل مقطع ليناسب حجم الإخراج (aspect fit على خلفية سوداء).
-    private func buildComposition() async throws -> BuiltComposition {
+    private func buildComposition(includeOverlays: Bool) async throws -> BuiltComposition {
         guard !clips.isEmpty else { throw VideoEditorError.empty }
+        // لقطات ثابتة للمسارات: تعديل أثناء الانتظار لا يخلط حالات.
+        let musicSnapshot = Array(musicItems.prefix(8))
+        let subtitleSnapshot = subtitles
+        let stickerSnapshot = stickers
+        let clipVolume = videoMuted ? 0
+            : Self.clampedFinite(videoVolume, 0, 1, fallback: 1)
 
         struct Source {
             let clip: VideoEditorClip
@@ -736,6 +1177,7 @@ final class VideoEditorModel: ObservableObject {
             throw VideoEditorError.exportFailed("تعذّر إنشاء مسار الفيديو.")
         }
         let anyAudio = sources.contains { $0.audioTrack != nil }
+            || !musicSnapshot.isEmpty
         let compositionAudio = anyAudio
             ? composition.addMutableTrack(
                 withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
@@ -805,6 +1247,74 @@ final class VideoEditorModel: ObservableObject {
         guard cursor.seconds.isFinite, cursor.seconds > 0.01 else {
             throw VideoEditorError.exportFailed("مدة التركيب غير صالحة.")
         }
+        let totalSeconds = cursor.seconds
+
+        // مسارات الموسيقى: مسار مستقل لكل مقطع موسيقى حتى تتداخل
+        // بحرية، ومستوى كل مسار في AudioMix واحد مع صوت الفيديو.
+        var mixParameters: [AVMutableAudioMixInputParameters] = []
+        if let compositionAudio {
+            let parameters = AVMutableAudioMixInputParameters(track: compositionAudio)
+            parameters.setVolume(Float(clipVolume), at: .zero)
+            mixParameters.append(parameters)
+        }
+        for item in musicSnapshot {
+            guard item.start.isFinite, item.duration.isFinite,
+                  item.volume.isFinite else {
+                throw VideoEditorError.unreadableClip(item.title)
+            }
+            let start = Self.clampedFinite(item.start, 0, totalSeconds,
+                                           fallback: 0)
+            // مقطع موسيقى صار كله بعد نهاية الخط (قُصّت المقاطع): يُتخطى.
+            guard start < totalSeconds - 0.05 else { continue }
+            guard FileManager.default.fileExists(atPath: item.url.path) else {
+                throw VideoEditorError.unreadableClip(item.title)
+            }
+            let musicAsset = AVURLAsset(url: item.url)
+            let musicTracks = try await musicAsset.loadTracks(withMediaType: .audio)
+            guard let musicTrack = musicTracks.first else {
+                throw VideoEditorError.unreadableClip(item.title)
+            }
+            let musicRange = try await musicTrack.load(.timeRange)
+            let musicTrackStart = musicRange.start.seconds
+            let musicTrackDuration = musicRange.duration.seconds
+            guard musicTrackStart.isFinite, musicTrackDuration.isFinite,
+                  musicTrackDuration > 0.05 else {
+                throw VideoEditorError.unreadableClip(item.title)
+            }
+            let sourceStart = max(musicTrackStart, 0)
+            let insertDuration = min(
+                item.duration,
+                musicTrackStart + musicTrackDuration - sourceStart,
+                totalSeconds - start)
+            guard insertDuration > 0.05 else { continue }
+            guard let musicCompositionTrack = composition.addMutableTrack(
+                withMediaType: .audio,
+                preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                throw VideoEditorError.exportFailed("تعذّر إنشاء مسار الموسيقى.")
+            }
+            try musicCompositionTrack.insertTimeRange(
+                CMTimeRange(
+                    start: CMTime(seconds: sourceStart,
+                                  preferredTimescale: 600),
+                    duration: CMTime(seconds: insertDuration,
+                                     preferredTimescale: 600)),
+                of: musicTrack,
+                at: CMTime(seconds: start, preferredTimescale: 600))
+            let parameters = AVMutableAudioMixInputParameters(
+                track: musicCompositionTrack)
+            parameters.setVolume(
+                Float(Self.clampedFinite(item.volume, 0, 1, fallback: 0.8)),
+                at: .zero)
+            mixParameters.append(parameters)
+        }
+        let audioMix: AVMutableAudioMix?
+        if mixParameters.isEmpty {
+            audioMix = nil
+        } else {
+            let mix = AVMutableAudioMix()
+            mix.inputParameters = mixParameters
+            audioMix = mix
+        }
 
         let instruction = AVMutableVideoCompositionInstruction()
         instruction.timeRange = CMTimeRange(start: .zero, duration: cursor)
@@ -814,9 +1324,187 @@ final class VideoEditorModel: ObservableObject {
         videoComposition.renderSize = renderSize
         videoComposition.frameDuration = CMTime(value: 1, timescale: 30)
         videoComposition.instructions = [instruction]
+        if includeOverlays {
+            // حرق الترجمة والملصقات في إطارات التصدير بطبقات
+            // CoreAnimation موقوتة بزمن كل عنصر.
+            videoComposition.animationTool = Self.overlayAnimationTool(
+                renderSize: renderSize, totalDuration: totalSeconds,
+                subtitles: subtitleSnapshot, stickers: stickerSnapshot)
+        }
         return BuiltComposition(composition: composition,
                                 videoComposition: videoComposition,
+                                audioMix: audioMix,
                                 renderSize: renderSize)
+    }
+
+
+    // MARK: حرق الترجمة والملصقات (تصدير)
+
+    /// طبقات CoreAnimation فوق إطار الفيديو: ترجمة أسفل الإطار
+    /// وملصقات بمواضعها النسبية، وكل طبقة تظهر فقط داخل زمنها
+    /// بحركة شفافية موقوتة على كامل مدة التركيب.
+    private static func overlayAnimationTool(
+        renderSize: CGSize, totalDuration: Double,
+        subtitles: [VideoEditorSubtitleItem],
+        stickers: [VideoEditorStickerItem]
+    ) -> AVVideoCompositionCoreAnimationTool? {
+        guard renderSize.width.isFinite, renderSize.height.isFinite,
+              renderSize.width > 0, renderSize.height > 0,
+              totalDuration.isFinite, totalDuration > 0.05 else { return nil }
+        let bounds = CGRect(origin: .zero, size: renderSize)
+        let parentLayer = CALayer()
+        parentLayer.frame = bounds
+        // إحداثيات من الأعلى-يساراً ونص غير مقلوب.
+        parentLayer.isGeometryFlipped = true
+        let videoLayer = CALayer()
+        videoLayer.frame = bounds
+        parentLayer.addSublayer(videoLayer)
+        var added = false
+        for sticker in stickers.prefix(50) {
+            if let layer = stickerLayer(sticker, renderSize: renderSize,
+                                        totalDuration: totalDuration) {
+                parentLayer.addSublayer(layer)
+                added = true
+            }
+        }
+        for subtitle in subtitles.prefix(100) {
+            if let layer = subtitleLayer(subtitle, renderSize: renderSize,
+                                         totalDuration: totalDuration) {
+                parentLayer.addSublayer(layer)
+                added = true
+            }
+        }
+        guard added else { return nil }
+        return AVVideoCompositionCoreAnimationTool(
+            postProcessingAsVideoLayer: videoLayer, in: parentLayer)
+    }
+
+    /// شفافية 0 خارج [start,end] و1 داخله، بحواف قصيرة جداً.
+    private static func addVisibilityAnimation(to layer: CALayer,
+                                               start: Double, end: Double,
+                                               total: Double) {
+        let safeStart = clampedFinite(start, 0, total, fallback: 0)
+        let safeEnd = clampedFinite(end, safeStart, total, fallback: total)
+        layer.opacity = 0
+        guard safeEnd > safeStart else { return }
+        let edge = min(0.02, total * 0.01)
+        var fractions: [Double] = [
+            0,
+            safeStart / total,
+            min((safeStart + edge) / total, 1),
+            max((safeEnd - edge) / total, 0),
+            safeEnd / total,
+            1
+        ]
+        for index in fractions.indices {
+            fractions[index] = clampedFinite(fractions[index], 0, 1, fallback: 0)
+            if index > 0, fractions[index] < fractions[index - 1] {
+                fractions[index] = fractions[index - 1]
+            }
+        }
+        let animation = CAKeyframeAnimation(keyPath: "opacity")
+        animation.values = [0, 0, 1, 1, 0, 0].map { NSNumber(value: $0) }
+        animation.keyTimes = fractions.map { NSNumber(value: $0) }
+        animation.duration = total
+        animation.beginTime = AVCoreAnimationBeginTimeAtZero
+        animation.fillMode = .both
+        animation.isRemovedOnCompletion = false
+        animation.calculationMode = .linear
+        layer.add(animation, forKey: "vnVisibility")
+    }
+
+    private static func subtitleLayer(_ item: VideoEditorSubtitleItem,
+                                      renderSize: CGSize,
+                                      totalDuration: Double) -> CALayer? {
+        let text = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, item.start < totalDuration,
+              item.end > 0 else { return nil }
+        let width = renderSize.width
+        let height = renderSize.height
+        let fontScale = clampedFinite(item.fontScale, 0.02, 0.12, fallback: 0.045)
+        let fontSize = max(height * CGFloat(fontScale), 8)
+        let layerHeight = fontSize * 2.7
+        let layer = CATextLayer()
+        layer.frame = CGRect(x: width * 0.05,
+                             y: max(height - layerHeight - height * 0.055, 0),
+                             width: width * 0.9, height: layerHeight)
+        layer.string = text
+        layer.font = UIFont.boldSystemFont(ofSize: fontSize)
+        layer.fontSize = fontSize
+        layer.foregroundColor = UIColor.white.cgColor
+        layer.backgroundColor = UIColor.black.withAlphaComponent(0.45).cgColor
+        layer.cornerRadius = fontSize * 0.35
+        layer.alignmentMode = .center
+        layer.truncationMode = .end
+        layer.isWrapped = true
+        layer.contentsScale = 2
+        addVisibilityAnimation(to: layer, start: item.start, end: item.end,
+                               total: totalDuration)
+        return layer
+    }
+
+    private static func stickerLayer(_ item: VideoEditorStickerItem,
+                                     renderSize: CGSize,
+                                     totalDuration: Double) -> CALayer? {
+        guard item.start < totalDuration, item.end > 0 else { return nil }
+        let width = renderSize.width
+        let height = renderSize.height
+        let scale = CGFloat(clampedFinite(item.scale, 0.05, 0.9, fallback: 0.35))
+        let centerX = width * CGFloat(clampedFinite(item.centerX, 0.02, 0.98,
+                                                    fallback: 0.5))
+        let centerY = height * CGFloat(clampedFinite(item.centerY, 0.02, 0.98,
+                                                     fallback: 0.4))
+        let layer: CALayer
+        let layerSize: CGSize
+        if let image = item.image, let cgImage = image.cgImage,
+           image.size.width.isFinite, image.size.height.isFinite,
+           image.size.width > 0, image.size.height > 0 {
+            var layerWidth = width * scale
+            var layerHeight = layerWidth * image.size.height / image.size.width
+            if layerHeight > height * 0.9 {
+                layerHeight = height * 0.9
+                layerWidth = layerHeight * image.size.width / image.size.height
+            }
+            layerSize = CGSize(width: max(layerWidth, 2),
+                               height: max(layerHeight, 2))
+            let imageLayer = CALayer()
+            imageLayer.contents = cgImage
+            imageLayer.contentsGravity = .resizeAspect
+            imageLayer.contentsScale = 2
+            layer = imageLayer
+        } else {
+            let text = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            let layerWidth = max(width * scale, 20)
+            let characterCount = max(text.count, 1)
+            let fontSize = min(layerWidth * 0.85,
+                               layerWidth * 1.7 / CGFloat(characterCount))
+            layerSize = CGSize(width: layerWidth,
+                               height: max(fontSize * 1.5, 12))
+            let textLayer = CATextLayer()
+            textLayer.string = text
+            textLayer.font = UIFont.boldSystemFont(ofSize: max(fontSize, 8))
+            textLayer.fontSize = max(fontSize, 8)
+            textLayer.foregroundColor = UIColor.white.cgColor
+            textLayer.alignmentMode = .center
+            textLayer.truncationMode = .end
+            textLayer.isWrapped = true
+            textLayer.contentsScale = 2
+            textLayer.shadowColor = UIColor.black.cgColor
+            textLayer.shadowOpacity = 0.7
+            textLayer.shadowRadius = max(fontSize * 0.06, 1)
+            textLayer.shadowOffset = .zero
+            layer = textLayer
+        }
+        layer.frame = CGRect(
+            x: min(max(centerX - layerSize.width / 2, 0),
+                   max(width - layerSize.width, 0)),
+            y: min(max(centerY - layerSize.height / 2, 0),
+                   max(height - layerSize.height, 0)),
+            width: layerSize.width, height: layerSize.height)
+        addVisibilityAnimation(to: layer, start: item.start, end: item.end,
+                               total: totalDuration)
+        return layer
     }
 
     /// حجم الإخراج من أول مقطع فيديو حقيقي (بعد التدوير)، بحد 1920
@@ -1040,13 +1728,20 @@ final class VideoEditorModel: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             do {
-                let built = try await self.buildComposition()
+                let built = try await self.buildComposition(includeOverlays: true)
+                // إلغاء أثناء تجهيز التركيب (قبل وجود جلسة) يوقف فعلاً.
+                guard !self.exportCancelRequested else {
+                    self.exportProgress = nil
+                    self.statusMessage = "أُلغي التصدير."
+                    return
+                }
                 guard let session = AVAssetExportSession(
                     asset: built.composition,
                     presetName: AVAssetExportPresetHighestQuality) else {
                     throw VideoEditorError.exportFailed("تعذّر تجهيز جلسة التصدير.")
                 }
                 session.videoComposition = built.videoComposition
+                session.audioMix = built.audioMix
                 session.shouldOptimizeForNetworkUse = true
                 self.exportSession = session
                 let output = Self.exportOutputURL()
@@ -1234,6 +1929,16 @@ struct VideoEditorView: View {
     @State private var didLoadInitial = false
     @State private var showImageDuration = false
     @State private var imageDurationDraft: Double = 3
+    /// لوحة تحرير المسار المفتوحة فوق الشريط السفلي.
+    @State private var activePanel: VideoEditorTrackKind?
+    @State private var showMusicFilePicker = false
+    @State private var showMusicLibraryPicker = false
+    @State private var showMusicSongPicker = false
+    @State private var showStickerPhotoPicker = false
+    @State private var showStickerFilePicker = false
+    @State private var subtitleTextDraft = ""
+    @State private var stickerTextDraft = ""
+    @State private var draggingStickerID: UUID?
 
     var body: some View {
         GeometryReader { geometry in
@@ -1330,6 +2035,84 @@ struct VideoEditorView: View {
                     model.errorMessage = "تعذّر تحميل الملف المحدد."
                 })
         }
+        .sheet(isPresented: $showMusicFilePicker) {
+            VideoEditorAudioFileImporter(
+                onPick: { url, title in
+                    showMusicFilePicker = false
+                    Task { await model.addMusic(url: url, title: title) }
+                },
+                onReject: {
+                    showMusicFilePicker = false
+                    model.errorMessage = "تعذّر تحميل ملف الصوت المحدد."
+                },
+                onCancel: { showMusicFilePicker = false })
+        }
+        .sheet(isPresented: $showMusicSongPicker) {
+            // أغنية من مكتبة الموسيقى (MediaPlayer)؛ الإذن والمفتاح
+            // يُفحصان قبل الفتح في presentMusicSongPicker.
+            VideoEditorMusicLibraryImporter(
+                onPick: { url, title in
+                    showMusicSongPicker = false
+                    Task { await model.addMusic(url: url, title: title) }
+                },
+                onReject: { message in
+                    showMusicSongPicker = false
+                    model.errorMessage = message
+                },
+                onCancel: { showMusicSongPicker = false })
+        }
+        .sheet(isPresented: $showMusicLibraryPicker) {
+            // مكتبة الصور لا تعطي ملفات صوت؛ نأخذ صوت فيديو منها.
+            BoardPhotoVideoImporter(
+                onPickImage: { _ in
+                    showMusicLibraryPicker = false
+                    model.errorMessage = "اختر فيديو من المكتبة لأخذ صوته كموسيقى."
+                },
+                onPickVideo: { fileName, _ in
+                    showMusicLibraryPicker = false
+                    Task {
+                        await model.addMusic(
+                            url: BoardVideoStore.fileURL(for: fileName),
+                            title: "موسيقى من المكتبة")
+                    }
+                },
+                onReject: {
+                    showMusicLibraryPicker = false
+                    model.errorMessage = "تعذّر تحميل العنصر المحدد."
+                })
+        }
+        .sheet(isPresented: $showStickerPhotoPicker) {
+            BoardPhotoVideoImporter(
+                onPickImage: { image in
+                    showStickerPhotoPicker = false
+                    model.addImageSticker(image)
+                    syncStickerDraft()
+                },
+                onPickVideo: { _, _ in
+                    showStickerPhotoPicker = false
+                    model.errorMessage = "اختر صورة للملصق، لا فيديو."
+                },
+                onReject: {
+                    showStickerPhotoPicker = false
+                    model.errorMessage = "تعذّر تحميل الصورة المحددة."
+                })
+        }
+        .sheet(isPresented: $showStickerFilePicker) {
+            BoardFileImporter(
+                onPickImage: { image in
+                    showStickerFilePicker = false
+                    model.addImageSticker(image)
+                    syncStickerDraft()
+                },
+                onPickVideo: { _, _ in
+                    showStickerFilePicker = false
+                    model.errorMessage = "اختر صورة للملصق، لا فيديو."
+                },
+                onReject: {
+                    showStickerFilePicker = false
+                    model.errorMessage = "تعذّر تحميل الملف المحدد."
+                })
+        }
     }
 
     /// عمود المحرر بنسب الصورة: معاينة النصف العلوي، شريط نقل،
@@ -1343,9 +2126,9 @@ struct VideoEditorView: View {
             VideoEditorTimeline(model: model,
                                 pixelsPerSecond: $pixelsPerSecond,
                                 width: width,
-                                metrics: metrics) {
-                showAddMenu = true
-            }
+                                metrics: metrics,
+                                onAdd: { showAddMenu = true },
+                                onTrackTap: { kind in openPanel(kind) })
             Spacer(minLength: 0)
             toolsRow(height: metrics.toolbarHeight)
         }
@@ -1370,7 +2153,8 @@ struct VideoEditorView: View {
     /// عناصر عائمة فوق شريط الأدوات (مدة صورة/ما بعد التصدير/
     /// حالة) حتى تبقى نسب الصورة ثابتة عند ظهورها واختفائها.
     private var hasFloatingContent: Bool {
-        (showImageDuration && model.selectedClip?.isImage == true)
+        activePanel != nil
+            || (showImageDuration && model.selectedClip?.isImage == true)
             || model.exportedURL != nil
             || model.exportProgress != nil
             || model.errorMessage != nil
@@ -1386,6 +2170,9 @@ struct VideoEditorView: View {
 
     private func floatingStack(metrics: VideoEditorMetrics) -> some View {
         VStack(spacing: 8) {
+            if let activePanel {
+                trackPanel(activePanel)
+            }
             if showImageDuration, let clip = model.selectedClip, clip.isImage {
                 imageDurationPanel(clip: clip)
             }
@@ -1402,6 +2189,35 @@ struct VideoEditorView: View {
     /// تأجيل فتح المنتقي حتى يختفي حوار الاختيار، وإلا قد لا يظهر.
     private func presentPicker(_ open: @escaping () -> Void) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { open() }
+    }
+
+    /// فتح منتقي أغنية من مكتبة الموسيقى بأمان: بلا مفتاح
+    /// NSAppleMusicUsageDescription في Info.plist طلب الإذن
+    /// ينهار، فلا يُفتح أصلاً ويبقى بديل الملفات؛ وبلا إذن
+    /// رسالة واضحة بدل منتقٍ فارغ/منهار.
+    private func presentMusicSongPicker() {
+        guard Bundle.main.object(
+            forInfoDictionaryKey: "NSAppleMusicUsageDescription") != nil
+        else {
+            model.errorMessage = "مكتبة الموسيقى غير مفعّلة: ينقص NSAppleMusicUsageDescription في إعدادات المشروع. أضف الموسيقى من ملفات الجهاز."
+            return
+        }
+        switch MPMediaLibrary.authorizationStatus() {
+        case .authorized:
+            showMusicSongPicker = true
+        case .notDetermined:
+            MPMediaLibrary.requestAuthorization { status in
+                DispatchQueue.main.async {
+                    if status == .authorized {
+                        showMusicSongPicker = true
+                    } else {
+                        model.errorMessage = "لا إذن لمكتبة الموسيقى؛ فعّله من إعدادات الجهاز أو أضف الموسيقى من ملفات الجهاز."
+                    }
+                }
+            }
+        default:
+            model.errorMessage = "لا إذن لمكتبة الموسيقى؛ فعّله من إعدادات الجهاز أو أضف الموسيقى من ملفات الجهاز."
+        }
     }
 
     // MARK: المعاينة (النصف العلوي، إطار أسود، بلا أزرار)
@@ -1428,7 +2244,13 @@ struct VideoEditorView: View {
                 ProgressView()
                     .tint(Color.white)
             }
+            if !model.clips.isEmpty {
+                GeometryReader { geometry in
+                    previewOverlay(in: geometry.size)
+                }
+            }
         }
+        .coordinateSpace(name: "videoPreview")
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black)
         // إطار أسود حول الفيديو داخل خلفية #111 كما في الصورة.
@@ -1437,6 +2259,676 @@ struct VideoEditorView: View {
         .frame(maxWidth: .infinity)
         .background(VideoEditorPalette.background)
         .accessibilityLabel("معاينة الفيديو")
+    }
+
+
+    // MARK: تراكب المعاينة (ترجمة/ملصقات عند المؤشر)
+
+    private func isVisibleAtPlayhead(start: Double, end: Double) -> Bool {
+        guard start.isFinite, end.isFinite, model.playhead.isFinite else {
+            return false
+        }
+        if model.playhead >= model.totalDuration - 0.001 {
+            return start <= model.totalDuration && end >= model.totalDuration - 0.001
+        }
+        return model.playhead >= start && model.playhead < end
+    }
+
+    /// مستطيل الفيديو الفعلي داخل المعاينة (aspect fit) حتى تطابق
+    /// مواضع التراكب مواضع الحرق في التصدير.
+    private func fittedVideoRect(in size: CGSize) -> CGRect {
+        let render = model.previewRenderSize
+        guard size.width.isFinite, size.height.isFinite,
+              size.width > 0, size.height > 0,
+              render.width.isFinite, render.height.isFinite,
+              render.width > 0, render.height > 0 else {
+            return CGRect(origin: .zero, size: size)
+        }
+        let scale = min(size.width / render.width, size.height / render.height)
+        guard scale.isFinite, scale > 0 else {
+            return CGRect(origin: .zero, size: size)
+        }
+        let fitted = CGSize(width: render.width * scale,
+                            height: render.height * scale)
+        return CGRect(x: (size.width - fitted.width) / 2,
+                      y: (size.height - fitted.height) / 2,
+                      width: fitted.width, height: fitted.height)
+    }
+
+    private func previewOverlay(in size: CGSize) -> some View {
+        let fitted = fittedVideoRect(in: size)
+        let visibleStickers = model.stickers.filter {
+            isVisibleAtPlayhead(start: $0.start, end: $0.end)
+        }
+        let visibleSubtitle = model.subtitles.last {
+            isVisibleAtPlayhead(start: $0.start, end: $0.end)
+                && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return ZStack {
+            ForEach(visibleStickers) { sticker in
+                stickerPreview(sticker, fitted: fitted)
+            }
+            if let visibleSubtitle {
+                subtitlePreview(visibleSubtitle, fitted: fitted)
+            }
+        }
+        .frame(width: size.width, height: size.height)
+    }
+
+    private func subtitlePreview(_ item: VideoEditorSubtitleItem,
+                                 fitted: CGRect) -> some View {
+        let fontSize = max(fitted.height
+                           * CGFloat(VideoEditorModel.clampedFinite(
+                               item.fontScale, 0.02, 0.12, fallback: 0.045)), 8)
+        return Text(item.text)
+            .font(.system(size: fontSize, weight: .bold))
+            .foregroundStyle(Color.white)
+            .multilineTextAlignment(.center)
+            .lineLimit(2)
+            .padding(.horizontal, fontSize * 0.5)
+            .padding(.vertical, fontSize * 0.25)
+            .frame(width: fitted.width * 0.9)
+            .background(Color.black.opacity(0.45),
+                        in: RoundedRectangle(cornerRadius: fontSize * 0.35,
+                                             style: .continuous))
+            .position(x: fitted.midX,
+                      y: fitted.maxY - fitted.height * 0.055 - fontSize * 1.1)
+            .allowsHitTesting(false)
+            .accessibilityLabel("ترجمة: \(item.text)")
+    }
+
+    @ViewBuilder
+    private func stickerPreview(_ item: VideoEditorStickerItem,
+                                fitted: CGRect) -> some View {
+        let layerWidth = max(fitted.width
+                             * CGFloat(VideoEditorModel.clampedFinite(
+                                 item.scale, 0.05, 0.9, fallback: 0.35)), 16)
+        let center = CGPoint(
+            x: fitted.minX + fitted.width
+                * CGFloat(VideoEditorModel.clampedFinite(
+                    item.centerX, 0.02, 0.98, fallback: 0.5)),
+            y: fitted.minY + fitted.height
+                * CGFloat(VideoEditorModel.clampedFinite(
+                    item.centerY, 0.02, 0.98, fallback: 0.4)))
+        Group {
+            if let image = item.image {
+                let aspect = (image.size.width.isFinite
+                              && image.size.height.isFinite
+                              && image.size.width > 0)
+                    ? image.size.height / image.size.width : 1
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: layerWidth,
+                           height: min(layerWidth * aspect,
+                                       fitted.height * 0.9))
+            } else {
+                let characterCount = max(item.text.count, 1)
+                let fontSize = max(min(layerWidth * 0.85,
+                                       layerWidth * 1.7 / CGFloat(characterCount)), 8)
+                Text(item.text)
+                    .font(.system(size: fontSize, weight: .bold))
+                    .foregroundStyle(Color.white)
+                    .shadow(color: Color.black.opacity(0.7),
+                            radius: max(fontSize * 0.06, 1))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .frame(width: layerWidth)
+            }
+        }
+        .overlay {
+            if activePanel == .sticker, model.selectedStickerID == item.id {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(VideoEditorPalette.yellow, lineWidth: 1.5)
+                    .padding(-4)
+            }
+        }
+        .contentShape(Rectangle())
+        .position(center)
+        .onTapGesture {
+            commitDrafts()
+            model.selectedStickerID = item.id
+            openPanel(.sticker)
+        }
+        .gesture(
+            DragGesture(minimumDistance: 3,
+                        coordinateSpace: .named("videoPreview"))
+                .onChanged { value in
+                    guard fitted.width > 0, fitted.height > 0,
+                          value.location.x.isFinite,
+                          value.location.y.isFinite else { return }
+                    if draggingStickerID != item.id {
+                        draggingStickerID = item.id
+                        model.selectedStickerID = item.id
+                        model.beginTrackEdit()
+                    }
+                    guard let current = model.stickers.first(
+                        where: { $0.id == item.id }) else { return }
+                    model.updateSticker(
+                        id: item.id, text: current.text,
+                        start: current.start, end: current.end,
+                        centerX: Double((value.location.x - fitted.minX)
+                                        / fitted.width),
+                        centerY: Double((value.location.y - fitted.minY)
+                                        / fitted.height),
+                        scale: current.scale)
+                }
+                .onEnded { _ in draggingStickerID = nil }
+        )
+        .accessibilityLabel(item.image == nil
+                            ? "ملصق \(item.text)" : "ملصق صورة")
+        .accessibilityHint("اسحبه لتحريكه على المعاينة")
+    }
+
+    // MARK: لوحات المسارات (فوق الشريط السفلي فقط)
+
+    private func openPanel(_ kind: VideoEditorTrackKind) {
+        guard !model.clips.isEmpty else {
+            model.errorMessage = nil
+            model.statusMessage = "أضف مقطع فيديو أولاً."
+            return
+        }
+        commitDrafts()
+        showImageDuration = false
+        activePanel = kind
+        switch kind {
+        case .music:
+            if model.selectedMusic == nil {
+                model.selectedMusicID = model.musicItems.first?.id
+            }
+        case .subtitle:
+            if model.selectedSubtitle == nil {
+                model.selectedSubtitleID = model.subtitles.first?.id
+            }
+            subtitleTextDraft = model.selectedSubtitle?.text ?? ""
+        case .sticker:
+            if model.selectedSticker == nil {
+                model.selectedStickerID = model.stickers.first?.id
+            }
+            syncStickerDraft()
+        }
+    }
+
+    private func closePanel() {
+        commitDrafts()
+        activePanel = nil
+    }
+
+    private func syncStickerDraft() {
+        stickerTextDraft = model.selectedSticker?.text ?? ""
+    }
+
+    /// تثبيت نص الترجمة/الملصق المعدّل في اللوحة قبل أي تبديل.
+    private func commitDrafts() {
+        if activePanel == .subtitle,
+           let item = model.selectedSubtitle, item.text != subtitleTextDraft {
+            model.beginTrackEdit()
+            model.updateSubtitle(id: item.id, text: subtitleTextDraft,
+                                 start: item.start, end: item.end,
+                                 fontScale: item.fontScale)
+        }
+        if activePanel == .sticker,
+           let item = model.selectedSticker, item.image == nil,
+           item.text != stickerTextDraft {
+            model.beginTrackEdit()
+            model.updateSticker(id: item.id, text: stickerTextDraft,
+                                start: item.start, end: item.end,
+                                centerX: item.centerX, centerY: item.centerY,
+                                scale: item.scale)
+        }
+    }
+
+    @ViewBuilder
+    private func trackPanel(_ kind: VideoEditorTrackKind) -> some View {
+        switch kind {
+        case .music: musicPanel
+        case .subtitle: subtitlePanel
+        case .sticker: stickerPanel
+        }
+    }
+
+    private func panelContainer<Content: View>(
+        title: String, @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(title)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(Color.white)
+                Spacer(minLength: 0)
+                Button("تم") { closePanel() }
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(VideoEditorPalette.yellow)
+            }
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 8) {
+                    content()
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 300)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(VideoEditorPalette.pill,
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(VideoEditorPalette.hairline, lineWidth: 0.5)
+        }
+    }
+
+    private func panelChip(_ title: String, selected: Bool,
+                           action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.footnote.weight(.semibold))
+                .lineLimit(1)
+                .foregroundStyle(selected ? Color.black : Color.white)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .background(selected ? VideoEditorPalette.yellow
+                                     : Color.white.opacity(0.10),
+                            in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func panelSlider(label: String, value: Binding<Double>,
+                             range: ClosedRange<Double>, valueText: String,
+                             onEditing: @escaping (Bool) -> Void = { _ in })
+        -> some View {
+        HStack(spacing: 10) {
+            Text(label)
+                .font(.footnote)
+                .foregroundStyle(Color.white.opacity(0.85))
+                .frame(width: 92, alignment: .leading)
+            Slider(value: value, in: range) { editing in
+                if editing { model.beginTrackEdit() }
+                onEditing(editing)
+            }
+            .tint(VideoEditorPalette.yellow)
+            Text(valueText)
+                .font(.footnote.monospacedDigit())
+                .foregroundStyle(Color.white.opacity(0.85))
+                .frame(width: 58, alignment: .trailing)
+        }
+    }
+
+    private static func percentText(_ value: Double) -> String {
+        let clamped = VideoEditorModel.clampedFinite(value, 0, 1, fallback: 0)
+        return "\(Int((clamped * 100).rounded()))٪"
+    }
+
+    private var musicPanel: some View {
+        panelContainer(title: "الموسيقى") {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(model.musicItems) { item in
+                        panelChip(item.title,
+                                  selected: model.selectedMusicID == item.id) {
+                            model.selectedMusicID = item.id
+                            model.seek(to: item.start)
+                        }
+                    }
+                    panelChip("＋ من الملفات", selected: false) {
+                        showMusicFilePicker = true
+                    }
+                    panelChip("＋ من مكتبة الفيديو", selected: false) {
+                        showMusicLibraryPicker = true
+                    }
+                    panelChip("＋ من مكتبة الموسيقى", selected: false) {
+                        presentMusicSongPicker()
+                    }
+                }
+            }
+            if model.musicItems.isEmpty {
+                Text("أضف أغنية من مكتبة الموسيقى، أو ملف صوت من ملفات الجهاز، أو فيديو من المكتبة لأخذ صوته. تبدأ الموسيقى عند مؤشر التشغيل وتُمزج في المعاينة والتصدير.")
+                    .font(.footnote)
+                    .foregroundStyle(Color.white.opacity(0.7))
+            }
+            if let item = model.selectedMusic {
+                panelSlider(
+                    label: "بداية الموسيقى",
+                    value: Binding(
+                        get: { model.selectedMusic?.start ?? 0 },
+                        set: { newValue in
+                            if let current = model.selectedMusic {
+                                model.updateMusic(id: current.id, start: newValue,
+                                                  duration: current.duration,
+                                                  volume: current.volume,
+                                                  rebuild: false)
+                            }
+                        }),
+                    range: 0...max(model.totalDuration - 0.1, 0.1),
+                    valueText: Self.formatTime(item.start),
+                    onEditing: { editing in
+                        if !editing, let current = model.selectedMusic {
+                            model.updateMusic(id: current.id, start: current.start,
+                                              duration: current.duration,
+                                              volume: current.volume,
+                                              rebuild: true)
+                        }
+                    })
+                panelSlider(
+                    label: "مدة الموسيقى",
+                    value: Binding(
+                        get: { model.selectedMusic?.duration ?? 0.2 },
+                        set: { newValue in
+                            if let current = model.selectedMusic {
+                                model.updateMusic(id: current.id,
+                                                  start: current.start,
+                                                  duration: newValue,
+                                                  volume: current.volume,
+                                                  rebuild: false)
+                            }
+                        }),
+                    range: 0.2...max(min(item.sourceDuration,
+                                         model.totalDuration), 0.3),
+                    valueText: Self.formatTime(item.duration),
+                    onEditing: { editing in
+                        if !editing, let current = model.selectedMusic {
+                            model.updateMusic(id: current.id, start: current.start,
+                                              duration: current.duration,
+                                              volume: current.volume,
+                                              rebuild: true)
+                        }
+                    })
+                panelSlider(
+                    label: "مستوى الموسيقى",
+                    value: Binding(
+                        get: { model.selectedMusic?.volume ?? 0 },
+                        set: { newValue in
+                            if let current = model.selectedMusic {
+                                model.updateMusic(id: current.id,
+                                                  start: current.start,
+                                                  duration: current.duration,
+                                                  volume: newValue,
+                                                  rebuild: false)
+                            }
+                        }),
+                    range: 0...1,
+                    valueText: Self.percentText(item.volume),
+                    onEditing: { editing in
+                        if !editing, let current = model.selectedMusic {
+                            model.updateMusic(id: current.id, start: current.start,
+                                              duration: current.duration,
+                                              volume: current.volume,
+                                              rebuild: true)
+                        }
+                    })
+                Button(role: .destructive) {
+                    model.deleteMusic(id: item.id)
+                } label: {
+                    Label("حذف الموسيقى", systemImage: "trash")
+                        .font(.footnote.weight(.semibold))
+                }
+            }
+            Divider().overlay(VideoEditorPalette.hairline)
+            panelSlider(
+                label: "صوت الفيديو",
+                value: Binding(
+                    get: { model.videoVolume },
+                    set: { model.setVideoVolume($0, rebuild: false) }),
+                range: 0...1,
+                valueText: model.videoMuted
+                    ? "مكتوم" : Self.percentText(model.videoVolume),
+                onEditing: { editing in
+                    if !editing {
+                        model.setVideoVolume(model.videoVolume, rebuild: true)
+                    }
+                })
+            Button {
+                model.setVideoMuted(!model.videoMuted)
+            } label: {
+                Label(model.videoMuted ? "إلغاء كتم صوت الفيديو"
+                                       : "كتم صوت الفيديو",
+                      systemImage: model.videoMuted
+                          ? "speaker.wave.2" : "speaker.slash")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(VideoEditorPalette.yellow)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var subtitlePanel: some View {
+        panelContainer(title: "الترجمة") {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(model.subtitles) { item in
+                        panelChip(Self.formatTime(item.start),
+                                  selected: model.selectedSubtitleID == item.id) {
+                            commitDrafts()
+                            model.selectedSubtitleID = item.id
+                            subtitleTextDraft = item.text
+                            model.seek(to: item.start)
+                        }
+                    }
+                    panelChip("＋ سطر عند المؤشر", selected: false) {
+                        commitDrafts()
+                        model.addSubtitle()
+                        subtitleTextDraft = model.selectedSubtitle?.text ?? ""
+                    }
+                }
+            }
+            if model.subtitles.isEmpty {
+                Text("أضف سطر ترجمة عند مؤشر التشغيل، وعدّل نصه وبدايته ونهايته. يظهر في المعاينة ويُحرق في التصدير.")
+                    .font(.footnote)
+                    .foregroundStyle(Color.white.opacity(0.7))
+            }
+            if let item = model.selectedSubtitle {
+                TextField("نص الترجمة", text: $subtitleTextDraft,
+                          axis: .vertical)
+                    .font(.body)
+                    .foregroundStyle(Color.white)
+                    .lineLimit(1...3)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color.white.opacity(0.08),
+                                in: RoundedRectangle(cornerRadius: 10,
+                                                     style: .continuous))
+                    .submitLabel(.done)
+                    .onSubmit { commitDrafts() }
+                panelSlider(
+                    label: "البداية",
+                    value: Binding(
+                        get: { model.selectedSubtitle?.start ?? 0 },
+                        set: { newValue in
+                            if let current = model.selectedSubtitle {
+                                model.updateSubtitle(id: current.id,
+                                                     text: current.text,
+                                                     start: newValue,
+                                                     end: current.end,
+                                                     fontScale: current.fontScale)
+                            }
+                        }),
+                    range: 0...max(model.totalDuration - 0.2, 0.1),
+                    valueText: Self.formatTime(item.start))
+                panelSlider(
+                    label: "النهاية",
+                    value: Binding(
+                        get: { model.selectedSubtitle?.end ?? 0.2 },
+                        set: { newValue in
+                            if let current = model.selectedSubtitle {
+                                model.updateSubtitle(id: current.id,
+                                                     text: current.text,
+                                                     start: current.start,
+                                                     end: newValue,
+                                                     fontScale: current.fontScale)
+                            }
+                        }),
+                    range: 0.2...max(model.totalDuration, 0.3),
+                    valueText: Self.formatTime(item.end))
+                panelSlider(
+                    label: "حجم الخط",
+                    value: Binding(
+                        get: { model.selectedSubtitle?.fontScale ?? 0.045 },
+                        set: { newValue in
+                            if let current = model.selectedSubtitle {
+                                model.updateSubtitle(id: current.id,
+                                                     text: current.text,
+                                                     start: current.start,
+                                                     end: current.end,
+                                                     fontScale: newValue)
+                            }
+                        }),
+                    range: 0.02...0.12,
+                    valueText: Self.percentText(item.fontScale / 0.12))
+                Button(role: .destructive) {
+                    subtitleTextDraft = ""
+                    model.deleteSubtitle(id: item.id)
+                    subtitleTextDraft = model.selectedSubtitle?.text ?? ""
+                } label: {
+                    Label("حذف السطر", systemImage: "trash")
+                        .font(.footnote.weight(.semibold))
+                }
+            }
+        }
+    }
+
+    private var stickerPanel: some View {
+        panelContainer(title: "الملصقات") {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(model.stickers) { item in
+                        panelChip(item.image == nil
+                                      ? (item.text.isEmpty ? "نص" : item.text)
+                                      : "صورة",
+                                  selected: model.selectedStickerID == item.id) {
+                            commitDrafts()
+                            model.selectedStickerID = item.id
+                            syncStickerDraft()
+                            model.seek(to: item.start)
+                        }
+                    }
+                    panelChip("＋ نص", selected: false) {
+                        commitDrafts()
+                        model.addTextSticker()
+                        syncStickerDraft()
+                    }
+                    panelChip("＋ صورة من المكتبة", selected: false) {
+                        showStickerPhotoPicker = true
+                    }
+                    panelChip("＋ صورة من الملفات", selected: false) {
+                        showStickerFilePicker = true
+                    }
+                }
+            }
+            if model.stickers.isEmpty {
+                Text("أضف ملصق نص أو صورة عند مؤشر التشغيل. اسحبه على المعاينة لتحريكه، وعدّل حجمه وزمنه هنا. يُصدَّر مع الفيديو.")
+                    .font(.footnote)
+                    .foregroundStyle(Color.white.opacity(0.7))
+            }
+            if let item = model.selectedSticker {
+                if item.image == nil {
+                    TextField("نص الملصق أو رمز تعبيري",
+                              text: $stickerTextDraft)
+                        .font(.body)
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(Color.white.opacity(0.08),
+                                    in: RoundedRectangle(cornerRadius: 10,
+                                                         style: .continuous))
+                        .submitLabel(.done)
+                        .onSubmit { commitDrafts() }
+                }
+                panelSlider(
+                    label: "البداية",
+                    value: Binding(
+                        get: { model.selectedSticker?.start ?? 0 },
+                        set: { newValue in
+                            if let current = model.selectedSticker {
+                                model.updateSticker(id: current.id,
+                                                    text: current.text,
+                                                    start: newValue,
+                                                    end: current.end,
+                                                    centerX: current.centerX,
+                                                    centerY: current.centerY,
+                                                    scale: current.scale)
+                            }
+                        }),
+                    range: 0...max(model.totalDuration - 0.2, 0.1),
+                    valueText: Self.formatTime(item.start))
+                panelSlider(
+                    label: "النهاية",
+                    value: Binding(
+                        get: { model.selectedSticker?.end ?? 0.2 },
+                        set: { newValue in
+                            if let current = model.selectedSticker {
+                                model.updateSticker(id: current.id,
+                                                    text: current.text,
+                                                    start: current.start,
+                                                    end: newValue,
+                                                    centerX: current.centerX,
+                                                    centerY: current.centerY,
+                                                    scale: current.scale)
+                            }
+                        }),
+                    range: 0.2...max(model.totalDuration, 0.3),
+                    valueText: Self.formatTime(item.end))
+                panelSlider(
+                    label: "الموضع الأفقي",
+                    value: Binding(
+                        get: { model.selectedSticker?.centerX ?? 0.5 },
+                        set: { newValue in
+                            if let current = model.selectedSticker {
+                                model.updateSticker(id: current.id,
+                                                    text: current.text,
+                                                    start: current.start,
+                                                    end: current.end,
+                                                    centerX: newValue,
+                                                    centerY: current.centerY,
+                                                    scale: current.scale)
+                            }
+                        }),
+                    range: 0.02...0.98,
+                    valueText: Self.percentText(item.centerX))
+                panelSlider(
+                    label: "الموضع العمودي",
+                    value: Binding(
+                        get: { model.selectedSticker?.centerY ?? 0.4 },
+                        set: { newValue in
+                            if let current = model.selectedSticker {
+                                model.updateSticker(id: current.id,
+                                                    text: current.text,
+                                                    start: current.start,
+                                                    end: current.end,
+                                                    centerX: current.centerX,
+                                                    centerY: newValue,
+                                                    scale: current.scale)
+                            }
+                        }),
+                    range: 0.02...0.98,
+                    valueText: Self.percentText(item.centerY))
+                panelSlider(
+                    label: "الحجم",
+                    value: Binding(
+                        get: { model.selectedSticker?.scale ?? 0.35 },
+                        set: { newValue in
+                            if let current = model.selectedSticker {
+                                model.updateSticker(id: current.id,
+                                                    text: current.text,
+                                                    start: current.start,
+                                                    end: current.end,
+                                                    centerX: current.centerX,
+                                                    centerY: current.centerY,
+                                                    scale: newValue)
+                            }
+                        }),
+                    range: 0.05...0.9,
+                    valueText: Self.percentText(item.scale))
+                Button(role: .destructive) {
+                    stickerTextDraft = ""
+                    model.deleteSticker(id: item.id)
+                    syncStickerDraft()
+                } label: {
+                    Label("حذف الملصق", systemImage: "trash")
+                        .font(.footnote.weight(.semibold))
+                }
+            }
+        }
     }
 
     // MARK: شريط النقل الرفيع تحت المعاينة
@@ -1717,6 +3209,22 @@ struct VideoEditorView: View {
                         showImageDuration.toggle()
                     }
                 }
+                VideoEditorToolButton(title: "موسيقى", systemImage: "music.note",
+                                      height: height,
+                                      enabled: !model.clips.isEmpty) {
+                    openPanel(.music)
+                }
+                VideoEditorToolButton(title: "ترجمة",
+                                      systemImage: "captions.bubble",
+                                      height: height,
+                                      enabled: !model.clips.isEmpty) {
+                    openPanel(.subtitle)
+                }
+                VideoEditorToolButton(title: "ملصق", systemImage: "face.smiling",
+                                      height: height,
+                                      enabled: !model.clips.isEmpty) {
+                    openPanel(.sticker)
+                }
                 VideoEditorToolButton(title: "تصدير",
                                       systemImage: "square.and.arrow.up",
                                       height: height,
@@ -1764,7 +3272,8 @@ struct VideoEditorView: View {
 
 /// الخط الزمني السفلي مثل صورة VN، بإيماءة مخصصة لا ScrollView:
 /// ثلاث مسارات رمادية داكنة بعرض الشاشة (موسيقى/ترجمة/ملصق
-/// «انقر للإضافة» بأيقونة يسار كل مسار)، مسار فيديو رئيسي بمصغرات
+/// «انقر للإضافة» بأيقونة يسار كل مسار، وشرائح العناصر بمواضعها
+// الزمنية الحقيقية عند وجودها)، مسار فيديو رئيسي بمصغرات
 /// متصلة بلا فجوات وزر + أبيض صغير بين المقاطع وفي نهايتها،
 /// مسار صوت أصفر رفيع تحت الفيديو، ومسطرة ثوانٍ 00:00 00:02
 /// أسفل الخط تُنقر للقفز لأي ثانية. المؤشر الأبيض ثابت بالمنتصف
@@ -1778,6 +3287,7 @@ private struct VideoEditorTimeline: View {
     let width: CGFloat
     let metrics: VideoEditorMetrics
     let onAdd: () -> Void
+    let onTrackTap: (VideoEditorTrackKind) -> Void
 
     /// زمن المؤشر المعروض بصرياً؛ إزاحة المحتوى مشتقة منه، فأي تغيير
     /// في مقياس الزمن أو عرض المقاطع يُبقي المؤشر في المنتصف تماماً.
@@ -1916,14 +3426,28 @@ private struct VideoEditorTimeline: View {
 
     private var audioSegments: [VideoEditorAudioSegment] {
         if model.clips.isEmpty {
-            return [VideoEditorAudioSegment(x: 0, width: 200, isImage: true)]
+            return [VideoEditorAudioSegment(x: 0, width: 200, isImage: true,
+                                            peaks: [], peakStart: 0, peakEnd: 1)]
         }
         let frames = clipFrames
         return model.clips.enumerated().map { index, clip in
             let frame = frames.indices.contains(index)
                 ? frames[index] : (id: clip.id, x: 0, width: 0)
-            return VideoEditorAudioSegment(x: frame.x, width: frame.width,
-                                           isImage: clip.isImage)
+            // شريحة القمم المقابلة للمجال المقصوص من المصدر.
+            var peakStart = 0.0
+            var peakEnd = 1.0
+            if !clip.isImage, clip.sourceDuration.isFinite,
+               clip.sourceDuration > 0 {
+                peakStart = VideoEditorModel.clampedFinite(
+                    clip.trimStart / clip.sourceDuration, 0, 1, fallback: 0)
+                peakEnd = VideoEditorModel.clampedFinite(
+                    clip.trimEnd / clip.sourceDuration, peakStart, 1,
+                    fallback: 1)
+            }
+            return VideoEditorAudioSegment(
+                x: frame.x, width: frame.width, isImage: clip.isImage,
+                peaks: clip.isImage ? [] : (model.waveformPeaks[clip.id] ?? []),
+                peakStart: peakStart, peakEnd: peakEnd)
         }
     }
 
@@ -1931,42 +3455,117 @@ private struct VideoEditorTimeline: View {
 
     private var trackRows: some View {
         VStack(spacing: 3) {
-            trackRow(title: "موسيقى", systemImage: "music.note",
-                     message: "مسار الموسيقى غير مفعّل بعد؛ أضف مقاطع الفيديو والصورة من زر +.")
-            trackRow(title: "ترجمة", systemImage: "captions.bubble",
-                     message: "مسار الترجمة غير مفعّل بعد.")
-            trackRow(title: "ملصق", systemImage: "face.smiling",
-                     message: "مسار الملصقات غير مفعّل بعد.")
+            trackRow(kind: .music, title: "موسيقى", systemImage: "music.note",
+                     color: Color(red: 0.10, green: 0.52, blue: 0.42),
+                     segments: model.musicItems.map {
+                         VideoEditorTrackSegment(
+                             id: $0.id, start: $0.start, end: $0.end,
+                             label: $0.title,
+                             selected: model.selectedMusicID == $0.id)
+                     })
+            trackRow(kind: .subtitle, title: "ترجمة",
+                     systemImage: "captions.bubble",
+                     color: Color(red: 0.72, green: 0.42, blue: 0.08),
+                     segments: model.subtitles.map {
+                         VideoEditorTrackSegment(
+                             id: $0.id, start: $0.start, end: $0.end,
+                             label: $0.text,
+                             selected: model.selectedSubtitleID == $0.id)
+                     })
+            trackRow(kind: .sticker, title: "ملصق",
+                     systemImage: "face.smiling",
+                     color: Color(red: 0.42, green: 0.28, blue: 0.68),
+                     segments: model.stickers.map {
+                         VideoEditorTrackSegment(
+                             id: $0.id, start: $0.start, end: $0.end,
+                             label: $0.image == nil ? $0.text : "صورة",
+                             selected: model.selectedStickerID == $0.id)
+                     })
         }
     }
 
-    /// مسار رمادي داكن بعرض الشاشة كاملاً: أيقونة يساراً ونص
-    /// «انقر لإضافة …» بالمنتصف، بلا حدود منقّطة ولا حواف مدوّرة.
-    private func trackRow(title: String, systemImage: String,
-                          message: String) -> some View {
-        ZStack {
-            Text("انقر لإضافة \(title)")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.5))
+    /// مسار رمادي داكن بعرض الشاشة: أيقونة ثابتة يساراً، وشرائح
+    /// العناصر الفعلية تنزلق مع الخط الزمني تحت المؤشر بمواضعها
+    /// الزمنية الحقيقية. نقر المسار أو شريحة يفتح لوحة تحريره
+    /// فوق الشريط السفلي.
+    private func trackRow(kind: VideoEditorTrackKind, title: String,
+                          systemImage: String, color: Color,
+                          segments: [VideoEditorTrackSegment]) -> some View {
+        ZStack(alignment: .topLeading) {
+            Rectangle().fill(VideoEditorPalette.track)
+            if segments.isEmpty {
+                Text("انقر للإضافة \(title)")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.5))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ZStack(alignment: .topLeading) {
+                    ForEach(segments) { segment in
+                        trackSegment(segment, kind: kind, color: color)
+                    }
+                }
+                .frame(width: timelineContentWidth, height: trackRowHeight,
+                       alignment: .topLeading)
+                .offset(x: width / 2 - currentShift)
+            }
             HStack(spacing: 0) {
                 Image(systemName: systemImage)
                     .font(.system(size: 15, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.75))
-                    .frame(width: 38)
+                    .foregroundStyle(Color.white.opacity(0.85))
+                    .frame(width: 38, height: trackRowHeight)
+                    .background(VideoEditorPalette.track)
                 Spacer(minLength: 0)
             }
         }
         .frame(maxWidth: .infinity)
         .frame(height: trackRowHeight)
-        .background(VideoEditorPalette.track)
+        .clipped()
         .contentShape(Rectangle())
         .onTapGesture {
             stopMotionForTap()
-            model.errorMessage = nil
-            model.statusMessage = message
+            onTrackTap(kind)
         }
-        .accessibilityLabel("مسار \(title)، انقر للإضافة")
+        .accessibilityLabel(segments.isEmpty
+                            ? "مسار \(title)، انقر لللإضافة"
+                            : "مسار \(title)، \(segments.count) عنصر، انقر للتحرير")
         .accessibilityAddTraits(.isButton)
+    }
+
+    private func trackSegment(_ segment: VideoEditorTrackSegment,
+                              kind: VideoEditorTrackKind,
+                              color: Color) -> some View {
+        let startX = min(max(xPosition(forTime: segment.start), 0),
+                         timelineContentWidth)
+        let endX = min(max(xPosition(forTime: segment.end), startX),
+                       timelineContentWidth)
+        let segmentWidth = max(endX - startX, 26)
+        return Text(segment.label)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(Color.white)
+            .lineLimit(1)
+            .padding(.horizontal, 6)
+            .frame(width: segmentWidth, height: max(trackRowHeight - 6, 12),
+                   alignment: .leading)
+            .background(color,
+                        in: RoundedRectangle(cornerRadius: 4,
+                                             style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .strokeBorder(segment.selected
+                                  ? Color.white : Color.black.opacity(0.35),
+                                  lineWidth: segment.selected ? 1.5 : 0.5)
+            }
+            .offset(x: startX, y: 3)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                stopMotionForTap()
+                switch kind {
+                case .music: model.selectedMusicID = segment.id
+                case .subtitle: model.selectedSubtitleID = segment.id
+                case .sticker: model.selectedStickerID = segment.id
+                }
+                onTrackTap(kind)
+            }
     }
 
     /// نقرة على عنصر ثابت أثناء قصور الخط توقف الحركة أولاً.
@@ -2698,12 +4297,28 @@ private struct VideoEditorClipStrip: View, Equatable {
     }
 }
 
-/// مقطع من مسار الصوت الأصفر أسفل مسار الفيديو.
+/// شريحة عنصر على مسار موسيقى/ترجمة/ملصق بزمنها الحقيقي.
+private struct VideoEditorTrackSegment: Identifiable {
+    let id: UUID
+    let start: Double
+    let end: Double
+    let label: String
+    let selected: Bool
+}
+
+/// مقطع من مسار الصوت الأصفر أسفل مسار الفيديو، مع قمم موجته
+/// الحقيقية المستخرجة من عينات صوت المصدر.
 private struct VideoEditorAudioSegment: Equatable {
     let x: CGFloat
     let width: CGFloat
     /// مقطع صورة: لا صوت له فيظهر رمادياً داكناً بلا موجة.
     let isImage: Bool
+    /// قمم 0...1 على مدة المصدر كاملة؛ فارغة أثناء الاستخراج أو
+    /// عند غياب مسار صوت.
+    let peaks: [Float]
+    /// شريحة القمم المقابلة للمجال المقصوص (نسبتان 0...1).
+    let peakStart: Double
+    let peakEnd: Double
 }
 
 /// مسار صوت أصفر رفيع بموجة صوتية تحت مسار الفيديو كما في
@@ -2737,7 +4352,9 @@ private struct VideoEditorAudioTrack: View, Equatable {
         .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
     }
 
-    /// أعمدة موجة ثابتة الشكل (حتمية من موضعها) فوق الأصفر.
+    /// أعمدة موجة من قمم العينات الحقيقية فوق الأصفر: ارتفاع كل
+    /// عمود من أعلى قيمة صوت في خانته الزمنية. أثناء الاستخراج أو
+    /// بلا مسار صوت يظهر خط وسطي رفيع فقط، لا شكل مزيّف.
     private var waveform: some View {
         let barStep: CGFloat = 3
         let rawCount: CGFloat = width.isFinite ? width / barStep : 0
@@ -2752,26 +4369,37 @@ private struct VideoEditorAudioTrack: View, Equatable {
     @ViewBuilder
     private func bar(index: Int, step: CGFloat) -> some View {
         let x: CGFloat = CGFloat(index) * step + 0.7
-        if isAudible(atX: x) {
-            let fraction: CGFloat = Self.barFraction(index: index)
-            let barHeight: CGFloat = max(height * fraction, 2)
+        if let segment = segments.first(where: {
+            !$0.isImage && x >= $0.x && x < $0.x + $0.width
+        }) {
+            let fraction: CGFloat = Self.barFraction(segment: segment, atX: x)
+            let barHeight: CGFloat = min(max(height * fraction, 1.5), height)
             Rectangle()
-                .fill(Color(red: 0.52, green: 0.36, blue: 0.02).opacity(0.8))
+                .fill(Color(red: 0.52, green: 0.36, blue: 0.02).opacity(0.85))
                 .frame(width: 1.6, height: barHeight)
                 .offset(x: x, y: (height - barHeight) / 2)
         }
     }
 
-    private func isAudible(atX x: CGFloat) -> Bool {
-        segments.contains { segment in
-            !segment.isImage && x >= segment.x && x < segment.x + segment.width
+    private static func barFraction(segment: VideoEditorAudioSegment,
+                                    atX x: CGFloat) -> CGFloat {
+        guard !segment.peaks.isEmpty, segment.width > 0,
+              x.isFinite, segment.x.isFinite else {
+            // لا قمم بعد: خط وسطي رفيع.
+            return 0.08
         }
-    }
-
-    private static func barFraction(index: Int) -> CGFloat {
-        let wave = abs(sin(Double(index) * 0.55) * 0.6
-                       + sin(Double(index) * 0.13 + 1.7) * 0.4)
-        return CGFloat(0.3 + 0.62 * min(max(wave, 0), 1))
+        let within = Double((x - segment.x) / segment.width)
+        guard within.isFinite else { return 0.08 }
+        let peakPosition = segment.peakStart
+            + min(max(within, 0), 1) * (segment.peakEnd - segment.peakStart)
+        guard peakPosition.isFinite else { return 0.08 }
+        let peakIndex = Int(min(max(peakPosition, 0), 1)
+                            * Double(segment.peaks.count - 1))
+        let peak = segment.peaks[min(max(peakIndex, 0),
+                                     segment.peaks.count - 1)]
+        guard peak.isFinite else { return 0.08 }
+        // جذر تربيعي يبرز الأصوات الخافتة دون اختراع قمم.
+        return CGFloat(sqrt(min(max(Double(peak), 0), 1)))
     }
 }
 
@@ -2816,6 +4444,186 @@ private struct VideoEditorRuler: View, Equatable {
 
     private static func formatRulerTime(_ seconds: Int) -> String {
         String(format: "%02d:%02d", seconds / 60, seconds % 60)
+    }
+}
+
+
+/// منتقي أغنية من مكتبة الموسيقى (Apple Music/المكتبة المحلية)
+/// عبر MediaPlayer. العناصر السحابية والمحمية (DRM) مخفية لأنها
+/// بلا assetURL قابل للمزج والتصدير؛ وإن ظهرت رغم ذلك تُرفض
+/// برسالة واضحة. الأغنية تُنسخ لملف مؤقت (بسقف حجم) حتى تبقى
+/// صالحة طوال جلسة التحرير والتصدير، وإن تعذّر النسخ يُمرَّر
+/// assetURL نفسه وaddMusic يتحقق من قراءته.
+private struct VideoEditorMusicLibraryImporter: UIViewControllerRepresentable {
+    let onPick: (URL, String) -> Void
+    var onReject: (String) -> Void = { _ in }
+    var onCancel: () -> Void = {}
+
+    func makeUIViewController(context: Context) -> MPMediaPickerController {
+        let picker = MPMediaPickerController(mediaTypes: .music)
+        picker.allowsPickingMultipleItems = false
+        picker.showsCloudItems = false
+        picker.showsItemsWithProtectedAssets = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ controller: MPMediaPickerController,
+                                context: Context) {}
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onReject: onReject, onCancel: onCancel)
+    }
+
+    final class Coordinator: NSObject, MPMediaPickerControllerDelegate {
+        private let onPick: (URL, String) -> Void
+        private let onReject: (String) -> Void
+        private let onCancel: () -> Void
+
+        init(onPick: @escaping (URL, String) -> Void,
+             onReject: @escaping (String) -> Void,
+             onCancel: @escaping () -> Void) {
+            self.onPick = onPick
+            self.onReject = onReject
+            self.onCancel = onCancel
+        }
+
+        func mediaPicker(_ mediaPicker: MPMediaPickerController,
+                         didPickMediaItems collection: MPMediaItemCollection) {
+            guard let item = collection.items.first else {
+                onCancel()
+                return
+            }
+            let rawTitle = (item.title ?? "").trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            let title = String((rawTitle.isEmpty ? "أغنية" : rawTitle)
+                .prefix(80))
+            guard let assetURL = item.assetURL,
+                  !item.hasProtectedAsset, !item.isCloudItem else {
+                onReject("«\(title)» محمية أو سحابية فلا يمكن مزجها وتصديرها؛ نزّلها إلى الجهاز أولاً أو أضفها من ملفات الجهاز.")
+                return
+            }
+            let pick = onPick
+            DispatchQueue.global(qos: .userInitiated).async {
+                let size = (try? assetURL.resourceValues(
+                    forKeys: [.fileSizeKey]).fileSize) ?? 0
+                var ext = assetURL.pathExtension.lowercased()
+                if ext.isEmpty || ext.count > 10
+                    || !ext.allSatisfy({ $0.isLetter || $0.isNumber }) {
+                    ext = "m4a"
+                }
+                let folder = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("CivilBoardVideoEditor",
+                                            isDirectory: true)
+                let destination = folder
+                    .appendingPathComponent("music-" + UUID().uuidString)
+                    .appendingPathExtension(ext)
+                var copied = false
+                if size <= 300 * 1024 * 1024 {
+                    do {
+                        try FileManager.default.createDirectory(
+                            at: folder, withIntermediateDirectories: true)
+                        try FileManager.default.copyItem(
+                            at: assetURL, to: destination)
+                        copied = true
+                    } catch {
+                        copied = false
+                    }
+                }
+                let url = copied ? destination : assetURL
+                DispatchQueue.main.async { pick(url, title) }
+            }
+        }
+
+        func mediaPickerDidCancel(_ mediaPicker: MPMediaPickerController) {
+            onCancel()
+        }
+    }
+}
+
+/// منتقي ملف صوت من ملفات الجهاز للموسيقى: ينسخ الملف المحدد
+/// (بـsecurity scope، بسقف حجم) إلى مجلد مؤقت حتى يبقى صالحاً
+/// طوال جلسة التحرير والتصدير.
+private struct VideoEditorAudioFileImporter: UIViewControllerRepresentable {
+    let onPick: (URL, String) -> Void
+    var onReject: () -> Void = {}
+    var onCancel: () -> Void = {}
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: [.audio], asCopy: false)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ controller: UIDocumentPickerViewController,
+                                context: Context) {}
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onReject: onReject, onCancel: onCancel)
+    }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        private let onPick: (URL, String) -> Void
+        private let onReject: () -> Void
+        private let onCancel: () -> Void
+
+        init(onPick: @escaping (URL, String) -> Void,
+             onReject: @escaping () -> Void,
+             onCancel: @escaping () -> Void) {
+            self.onPick = onPick
+            self.onReject = onReject
+            self.onCancel = onCancel
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController,
+                            didPickDocumentsAt urls: [URL]) {
+            guard let url = urls.first else {
+                onReject()
+                return
+            }
+            let pick = onPick
+            let reject = onReject
+            let title = String(url.deletingPathExtension()
+                .lastPathComponent.prefix(80))
+            DispatchQueue.global(qos: .userInitiated).async {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                let size = (try? url.resourceValues(forKeys: [.fileSizeKey])
+                    .fileSize) ?? 0
+                guard size > 0, size <= 300 * 1024 * 1024 else {
+                    DispatchQueue.main.async { reject() }
+                    return
+                }
+                var ext = url.pathExtension.lowercased()
+                if ext.isEmpty || ext.count > 10
+                    || !ext.allSatisfy({ $0.isLetter || $0.isNumber }) {
+                    ext = "m4a"
+                }
+                let folder = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("CivilBoardVideoEditor",
+                                            isDirectory: true)
+                let destination = folder
+                    .appendingPathComponent("music-" + UUID().uuidString)
+                    .appendingPathExtension(ext)
+                do {
+                    try FileManager.default.createDirectory(
+                        at: folder, withIntermediateDirectories: true)
+                    try FileManager.default.copyItem(at: url, to: destination)
+                } catch {
+                    DispatchQueue.main.async { reject() }
+                    return
+                }
+                DispatchQueue.main.async {
+                    pick(destination, title.isEmpty ? "موسيقى" : title)
+                }
+            }
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onCancel()
+        }
     }
 }
 

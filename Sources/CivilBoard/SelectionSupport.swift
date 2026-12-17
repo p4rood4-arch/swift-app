@@ -8,8 +8,9 @@ import PencilKit
 // التحديد يشمل الأشكال والصور والفيديو والجداول وضربات الحبر ونص الجسم،
 // ويُدار من الشريط السفلي وشريط التحديد العائم فقط دون أي زر علوي.
 //
-// هذا الملف امتدادات/مساعدات فقط: لا يغيّر أي نموذج محفوظ ولا أي توقيع
-// قائم، فيبقى التوافق الرجعي وMCP كما هما. عمليات EditorSession هنا
+// هذا الملف امتدادات/مساعدات فقط: لا يغيّر أي نموذج محفوظ، فيبقى
+// التوافق الرجعي وMCP كما هما (طبقة المطبوع الفوقية صندوق نص
+// عادي بعلامة في languageCode). عمليات EditorSession هنا
 // مبنية على واجهاته الداخلية المتاحة أصلاً (performPageEdit للتراجع
 // الموحّد، recordPageEditSnapshot لخطوة تراجع واحدة بعد حركة حية،
 // documents/scheduleSave للمعاينة الحية).
@@ -139,9 +140,18 @@ struct RegionSelectionSummary: Equatable {
     /// أسطر محددة جزئياً داخل صناديق نص عائمة (محوَّلة/كيبورد).
     var partialTextLines = 0
     /// أسطر نص مطبوع (OCR الخلفية المستوردة) داخل التحديد.
-    /// لا تدخل total: المطبوع جزء من صورة الخلفية، يُترجم ويُنسخ
-    /// ولا يُنقل ولا يُلوَّن.
+    /// لا تدخل total: المطبوع جزء من صورة الخلفية نفسها فلا يُنقل
+    /// ولا يُحذف مباشرة؛ تلوينه يصنع طبقة نص فوقية مستقلة
+    /// (PrintedTextOverlay) تُحرَّر وتُحذف وتُنقل كأي صندوق نص،
+    /// دون أي تعديل على الصورة الأصلية.
     var printedLines = 0
+    /// خلايا جدول محددة فعلاً بهندسة الخلايا (RTL: العمود الأول
+    /// أقصى اليمين)، حتى لو لم يُلتقط الجدول كله في contents.
+    var tableCells = 0
+    /// التحديد يغطي كل خلايا نص جدول ما غير الفارغة. معلومة
+    /// وصفية فقط: التلوين نفسه يكتب لون كل خلية مستهدفة وحدها
+    /// في cellTextColorHexes، كاملاً كان التحديد أو جزءاً.
+    var hasWholeTableColorTarget = false
     var hasTableText = false
     var images = 0
     var shapes = 0
@@ -156,15 +166,206 @@ struct RegionSelectionSummary: Equatable {
             + shapes + tables + videos + highlights + anchors
     }
     var isEmpty: Bool { total == 0 }
-    /// ما يمكن تلوينه: حبر/نص/شكل/جدول/هايلايتر (لا صورة/فيديو/مرساة).
+    /// ما يمكن تلوينه: حبر/نص/شكل/هايلايتر/مطبوع OCR (بطبقة
+    /// فوقية)/خلايا جدول مستهدفة (كلٌّ بلونها في
+    /// cellTextColorHexes، حتى خلية فارغة وحدها فيُحفظ لونها
+    /// لنصها القادم).
     var hasColorable: Bool {
         strokes + textBoxes + bodyLines + partialTextLines + shapes
-            + tables + highlights > 0
+            + highlights + printedLines + tableCells > 0
     }
     /// نص قابل للترجمة داخل التحديد: مطبوع/محوَّل/كيبورد/جسم/جدول.
     var hasTranslatableText: Bool {
         textBoxes + bodyLines + partialTextLines + printedLines > 0
             || hasTableText
+    }
+}
+
+/// خلية جدول واحدة داخل التحديد بهندستها الفعلية على الصفحة.
+/// تلوينها يكتب cellTextColorHexes لخليتها وحدها.
+struct RegionTableCellTarget: Equatable {
+    let tableID: UUID
+    let row: Int
+    let column: Int
+    let rect: CGRect
+    let text: String
+}
+
+/// طبقة نص فوقية فوق نص مطبوع (OCR): صندوق BoardText عادي
+/// (يُحرَّر بالنقر، يُحذف/يُنقل/يُلوَّن بالتحديد والممحاة،
+/// تراجع واحد) يرسم قبل نصه غطاءً معتماً بلون ورق معايَن من
+/// حول الكلمة فيخفي المطبوع تحته ويظهر النص الملوَّن وحده.
+/// الصورة/PDF الأصلية لا تُمسّ أبداً: حذف الطبقة يعيد المطبوع
+/// كما كان، ونقلها يكشفه. العلامة في languageCode بصيغة
+/// "ar-x-printed-F8F5EE" (آخر جزء لون الغطاء) حتى لا يحتاج
+/// النموذج المحفوظ حقلاً جديداً ويبقى التوافق الرجعي: نسخة
+/// قديمة ترسم النص الملوَّن بلا غطاء (ازدواج) ولا تنهار.
+enum PrintedTextOverlay {
+    static func languageCode(arabic: Bool, cover: UIColor) -> String {
+        let hex = cover.hexString
+            .trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+        return "\(arabic ? "ar" : "en")-x-printed-\(String(hex.prefix(6)))"
+    }
+
+    static func isOverlay(_ text: BoardText) -> Bool {
+        text.languageCode.contains("-x-printed")
+    }
+
+    static func coverColor(_ text: BoardText) -> UIColor {
+        let suffix = text.languageCode.split(separator: "-").last
+            .map(String.init) ?? ""
+        return UIColor(hex: suffix) ?? .white
+    }
+
+    /// رسم الطبقة في سياق الرسوم الحالي: غطاء معتم على مستطيل
+    /// الكلمة المطبوعة ثم النص الملوَّن فوقه بمحاذاته ووسطه
+    /// عمودياً. يُستدعى من BoardCanvas (الشاشة) وEditorSession
+    /// (التصدير) بدل BoardText.draw حتى يتطابقا. خط أطول من
+    /// الغطاء بعد تحريره يُصغَّر بقياس فعلي حتى لا يفيض عليه.
+    static func draw(_ text: BoardText) {
+        let rect = text.rect.standardized
+        guard rect.width > 0, rect.height > 0,
+              !text.text.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty else { return }
+        coverColor(text).setFill()
+        UIRectFill(rect.insetBy(dx: -1, dy: -1.5))
+        let color = text.styleRuns.reversed()
+            .compactMap { $0.colorHex.flatMap { UIColor(hex: $0) } }
+            .first ?? .black
+        func styled(size: CGFloat) -> NSMutableAttributedString {
+            let result = TextFlow.attributed(
+                text.text,
+                font: TextFlow.appleFont(size: size, bold: text.isBold,
+                                         italic: text.isItalic),
+                spacing: 1.5, color: color, arabic: text.isArabic,
+                alignment: text.textAlignment)
+            let full = NSRange(location: 0, length: result.length)
+            if text.isUnderlined {
+                result.addAttribute(
+                    .underlineStyle,
+                    value: NSUnderlineStyle.single.rawValue, range: full)
+            }
+            if text.isStrikethrough {
+                result.addAttribute(
+                    .strikethroughStyle,
+                    value: NSUnderlineStyle.single.rawValue, range: full)
+            }
+            return result
+        }
+        var size = BoardSafe.fontSize(text.fontSize)
+        var attributed = styled(size: size)
+        var measured = attributed.boundingRect(
+            with: CGSize(width: CGFloat.greatestFiniteMagnitude,
+                         height: CGFloat.greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            context: nil).size
+        if measured.width > rect.width, measured.width > 0 {
+            size = max(size * rect.width / measured.width, 4)
+            attributed = styled(size: size)
+            measured = attributed.boundingRect(
+                with: CGSize(width: CGFloat.greatestFiniteMagnitude,
+                             height: CGFloat.greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                context: nil).size
+        }
+        guard measured.width.isFinite, measured.height.isFinite,
+              measured.width > 0, measured.height > 0 else { return }
+        let x: CGFloat
+        switch text.alignment {
+        case .right: x = rect.maxX - measured.width
+        case .center: x = rect.midX - measured.width / 2
+        case .left, .natural, .justified:
+            x = text.isArabic && text.alignment == .natural
+                ? rect.maxX - measured.width : rect.minX
+        }
+        attributed.draw(in: CGRect(
+            x: x, y: rect.midY - measured.height / 2,
+            width: measured.width + 2, height: measured.height))
+    }
+}
+
+/// معاينة لون ورق الخلفية المستوردة من حول كلمة مطبوعة،
+/// لغطاء طبقتها الفوقية فلا تظهر رقعة بيضاء على ورق مصفرّ.
+/// تُرسم الخلفية النقطية مرة واحدة بحجم الصفحة وتُعايَن حلقة
+/// حول المستطيل، ويؤخذ متوسط أفتح عيّناتها (الورق لا الحبر).
+/// بلا صورة نقطية (PDF بلا أصل نقطي) يرجع أبيض.
+private struct PrintedCoverSampler {
+    private let pixels: [UInt8]
+    private let width: Int
+    private let height: Int
+    private let scale: CGFloat
+
+    init?(page: BoardPageData) {
+        let pageSize = page.pageSize.cgSize
+        let longest = max(pageSize.width, pageSize.height)
+        scale = longest > 1 ? min(1, 1400 / longest) : 1
+        width = max(Int((pageSize.width * scale).rounded()), 1)
+        height = max(Int((pageSize.height * scale).rounded()), 1)
+        var buffer = [UInt8](repeating: 255, count: width * height * 4)
+        var drawn = false
+        if pageSize.width > 1, pageSize.height > 1,
+           let cgImage = page.background.image?.cgImage {
+            let pixelWidth = width
+            let pixelHeight = height
+            drawn = buffer.withUnsafeMutableBytes { raw -> Bool in
+                guard let context = CGContext(
+                    data: raw.baseAddress, width: pixelWidth,
+                    height: pixelHeight,
+                    bitsPerComponent: 8, bytesPerRow: pixelWidth * 4,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                        | CGBitmapInfo.byteOrder32Big.rawValue)
+                else { return false }
+                context.setFillColor(UIColor.white.cgColor)
+                context.fill(CGRect(x: 0, y: 0, width: pixelWidth,
+                                    height: pixelHeight))
+                context.translateBy(x: 0, y: CGFloat(pixelHeight))
+                context.scaleBy(x: 1, y: -1)
+                context.draw(cgImage, in: CGRect(
+                    x: 0, y: 0, width: pixelWidth, height: pixelHeight))
+                return true
+            }
+        }
+        pixels = buffer
+        guard drawn else { return nil }
+    }
+
+    func color(around rect: CGRect) -> UIColor {
+        let ring = rect.standardized.insetBy(dx: -4, dy: -4)
+        var samples: [(r: CGFloat, g: CGFloat, b: CGFloat)] = []
+        func sample(x: CGFloat, y: CGFloat) {
+            let px = min(max(Int(x * scale), 0), width - 1)
+            let py = min(max(Int(y * scale), 0), height - 1)
+            let offset = (py * width + px) * 4
+            guard pixels.indices.contains(offset + 2) else { return }
+            samples.append((CGFloat(pixels[offset]) / 255,
+                            CGFloat(pixels[offset + 1]) / 255,
+                            CGFloat(pixels[offset + 2]) / 255))
+        }
+        let step: CGFloat = 2
+        var x = ring.minX
+        while x <= ring.maxX {
+            sample(x: x, y: ring.minY)
+            sample(x: x, y: ring.maxY)
+            x += step
+        }
+        var y = ring.minY
+        while y <= ring.maxY {
+            sample(x: ring.minX, y: y)
+            sample(x: ring.maxX, y: y)
+            y += step
+        }
+        guard !samples.isEmpty else { return .white }
+        let bright = samples.sorted {
+            $0.r + $0.g + $0.b > $1.r + $1.g + $1.b
+        }
+        let paper = Array(bright.prefix(
+            max(Int(Double(bright.count) * 0.6), 1)))
+        let count = CGFloat(paper.count)
+        return UIColor(
+            red: paper.reduce(0) { $0 + $1.r } / count,
+            green: paper.reduce(0) { $0 + $1.g } / count,
+            blue: paper.reduce(0) { $0 + $1.b } / count, alpha: 1)
     }
 }
 
@@ -262,6 +463,10 @@ extension EditorSession {
             .reduce(0) { $0 + $1.count }
         summary.printedLines = Self.printedTextPieces(
             page: page, rect: rect).count
+        let cellTargets = Self.tableCellTargets(page: page, rect: rect)
+        summary.tableCells = cellTargets.count
+        summary.hasWholeTableColorTarget = Self.wholeTableColorIDs(
+            page: page, targets: cellTargets).isEmpty == false
         summary.hasTableText = !Self.tableTextPieces(
             page: page, rect: rect).isEmpty
         summary.singleImageID = contents.imageIDs.count == 1
@@ -360,7 +565,15 @@ extension EditorSession {
     }
 
     /// أسطر جسم الصفحة البصرية (بما فيها الأسطر الملتفّة) المتقاطعة
-    /// مع التحديد، بنفس تخطيط الرسم الفعلي (TextFlow + baselineShift).
+    /// مع التحديد، بنفس تخطيط الرسم الفعلي (TextFlow + baselineShift
+    /// + خطوط styleRuns كما في BoardText.draw). قصّ الكلمة بقياس
+    /// غليفات فعلي من NSLayoutManager نفسه لا تناسبياً بعدد الحروف:
+    /// كل كلمة (مقطع بلا مسافات) مستطيلها المقاس، وتدخل إن غطّى
+    /// التحديد نصف عرض الأصغر منهما (الكلمة أو التحديد) أفقياً،
+    /// فلا تلتحق كلمة مجاورة لمسها طرف التحديد ولا تضيع كلمة
+    /// رسم التحديد حول وسطها أضيق منها. الكلمات المختارة غير
+    /// المتصلة منطقياً (سطر مختلط الاتجاه) ترجع مجالات منفصلة
+    /// فلا يُبتلع ما بينها.
     private static func selectedBodyLines(
         body: BoardText, page: BoardPageData, rect: CGRect
     ) -> [(range: NSRange, rect: CGRect)] {
@@ -370,11 +583,48 @@ extension EditorSession {
                 in: .whitespacesAndNewlines).isEmpty,
               rect.intersects(body.rect) else { return [] }
 
-        let storage = NSTextStorage(attributedString: TextFlow.attributed(
+        let styled = TextFlow.attributed(
             body.text, font: body.font, spacing: page.lineSpacing,
             color: .black, arabic: body.isArabic,
             alignment: body.textAlignment,
-            paragraphStyles: body.paragraphStyles))
+            paragraphStyles: body.paragraphStyles)
+        // مقاسات/أوزان أجزاء النص تؤثر في مواضع الغليفات فعلاً
+        // عند الرسم، فتُطبَّق هنا بنفس صيغة BoardText.draw.
+        let fullRange = NSRange(location: 0, length: styled.length)
+        for run in body.styleRuns
+        where run.isBold != nil || run.isItalic != nil
+            || run.fontSize != nil || run.fontName != nil {
+            let range = NSIntersectionRange(run.range, fullRange)
+            guard range.length > 0 else { continue }
+            let size = BoardSafe.fontSize(
+                BoardSafe.fontSize(run.fontSize ?? body.fontSize)
+                    * BoardSafe.spacing(page.lineSpacing) / 1.5)
+            let bold = run.isBold ?? body.isBold
+            let italic = run.isItalic ?? body.isItalic
+            // نفس فروع BoardText.draw حرفياً حتى تطابق المقاسات.
+            if let name = run.fontName,
+               let named = UIFont(name: name, size: size) {
+                styled.addAttribute(.font, value: named, range: range)
+            } else if run.isBold != nil || run.isItalic != nil
+                        || run.fontSize != nil {
+                if let name = body.fontName,
+                   let named = UIFont(name: name, size: size) {
+                    styled.addAttribute(
+                        .font,
+                        value: BoardText.applyingTraits(
+                            to: named, size: size, isBold: bold,
+                            isItalic: italic),
+                        range: range)
+                } else {
+                    styled.addAttribute(
+                        .font,
+                        value: BoardText.defaultSystemFont(
+                            size: size, isBold: bold, isItalic: italic),
+                        range: range)
+                }
+            }
+        }
+        let storage = NSTextStorage(attributedString: styled)
         let container = NSTextContainer(
             size: CGSize(width: max(body.rect.width, 1),
                          height: CGFloat.greatestFiniteMagnitude))
@@ -386,6 +636,8 @@ extension EditorSession {
 
         let shift = TextFlow.baselineShift(font: body.font,
                                            spacing: page.lineSpacing)
+        let origin = CGPoint(x: body.rect.minX,
+                             y: body.rect.minY + shift)
         var result: [(range: NSRange, rect: CGRect)] = []
         layout.enumerateLineFragments(
             forGlyphRange: NSRange(location: 0, length: layout.numberOfGlyphs)
@@ -397,81 +649,93 @@ extension EditorSession {
             let lineText = source.substring(with: charRange)
             guard !lineText.trimmingCharacters(
                     in: .whitespacesAndNewlines).isEmpty else { return }
-            let lineRect = usedRect.offsetBy(
-                dx: body.rect.minX, dy: body.rect.minY + shift)
+            let lineRect = usedRect.offsetBy(dx: origin.x, dy: origin.y)
             let overlap = lineRect.intersection(rect)
             guard !overlap.isNull,
                   overlap.height >= min(lineRect.height * 0.4, 8),
-                  overlap.width >= min(12, lineRect.width * 0.25)
+                  overlap.width >= 3
             else { return }
-            // تحديد جزء من السطر أفقياً (كلمة أو عبارة) يقصّ مجال
-            // الحروف لحدود كلمات، فلا يُلوَّن/يُترجم السطر كله.
-            // اتجاه الفقرة الصريح يسبق اتجاه أول حرف عند قصّ
-            // التحديد أفقياً، فيبقى القصّ على الكلمات نفسها.
-            let paragraphIndex = ParagraphStyle.paragraphIndex(
-                in: source, at: charRange.location)
-            let explicitDirection = body.paragraphStyles.indices
-                .contains(paragraphIndex)
-                ? body.paragraphStyles[paragraphIndex].rightToLeft : nil
-            if let clipped = Self.clippedLineRange(
-                source: source, range: charRange, lineRect: lineRect,
-                selection: rect,
-                rightToLeft: explicitDirection
-                    ?? TextFlow.isRightToLeft(lineText)
-                    ?? body.isArabic) {
-                result.append(clipped)
-            }
+            let tokens: [(range: NSRange, rect: CGRect)] =
+                Self.tokenRanges(in: source, within: charRange)
+                .compactMap { tokenRange in
+                    let tokenGlyphs = layout.glyphRange(
+                        forCharacterRange: tokenRange,
+                        actualCharacterRange: nil)
+                    guard tokenGlyphs.length > 0 else { return nil }
+                    var tokenRect = layout.boundingRect(
+                        forGlyphRange: tokenGlyphs, in: container)
+                        .offsetBy(dx: origin.x, dy: origin.y)
+                    guard tokenRect.width > 0.5,
+                          tokenRect.minX.isFinite else { return nil }
+                    tokenRect.origin.y = lineRect.minY
+                    tokenRect.size.height = lineRect.height
+                    return (tokenRange, tokenRect)
+                }
+            result += Self.measuredSelectedTokens(
+                tokens, source: source, selection: rect)
         }
         return result
     }
 
-    /// قصّ مجال سطر بصري على الجزء الواقع داخل التحديد أفقياً،
-    /// بتقدير موضع الحروف تناسبياً ثم التوسيع لحدود الكلمات حتى
-    /// لا تنقطع كلمة. تغطية شبه كاملة للسطر تعني السطر كله كما كان.
-    static func clippedLineRange(
-        source: NSString, range: NSRange, lineRect: CGRect,
-        selection: CGRect, rightToLeft: Bool
-    ) -> (range: NSRange, rect: CGRect)? {
-        var base = range
-        while base.length > 0,
-              source.character(at: NSMaxRange(base) - 1) == 0x0A {
-            base.length -= 1
-        }
-        guard base.length > 0, lineRect.width > 0 else { return nil }
-        let overlap = lineRect.intersection(selection)
-        guard !overlap.isNull, overlap.width > 0 else { return nil }
-        guard overlap.width < lineRect.width * 0.85 else {
-            return (range, lineRect)
-        }
-        let startFraction = min(max(
-            (overlap.minX - lineRect.minX) / lineRect.width, 0), 1)
-        let endFraction = min(max(
-            (overlap.maxX - lineRect.minX) / lineRect.width, 0), 1)
-        let length = CGFloat(base.length)
-        var start = Int((rightToLeft
-            ? (1 - endFraction) * length
-            : startFraction * length).rounded(.down))
-        var end = Int((rightToLeft
-            ? (1 - startFraction) * length
-            : endFraction * length).rounded(.up))
-        start = min(max(start, 0), base.length)
-        end = min(max(end, start), base.length)
-        func isSpace(_ offset: Int) -> Bool {
+    /// مجالات الكلمات (مقاطع بلا مسافات، بترقيمها الملتصق
+    /// ومعادلاتها) داخل مجال، بترتيبها المنطقي.
+    static func tokenRanges(in source: NSString,
+                            within base: NSRange) -> [NSRange] {
+        let end = min(NSMaxRange(base), source.length)
+        var ranges: [NSRange] = []
+        var index = max(base.location, 0)
+        func isSpace(_ position: Int) -> Bool {
             guard let scalar = UnicodeScalar(
-                source.character(at: base.location + offset))
-            else { return true }
+                source.character(at: position)) else { return false }
             return CharacterSet.whitespacesAndNewlines.contains(scalar)
         }
-        while start > 0, !isSpace(start - 1) { start -= 1 }
-        while end < base.length, !isSpace(end) { end += 1 }
-        while start < end, isSpace(start) { start += 1 }
-        while end > start, isSpace(end - 1) { end -= 1 }
-        guard end > start else { return nil }
-        let clippedRect = CGRect(
-            x: overlap.minX, y: lineRect.minY,
-            width: overlap.width, height: lineRect.height)
-        return (NSRange(location: base.location + start,
-                        length: end - start), clippedRect)
+        while index < end {
+            guard !isSpace(index) else { index += 1; continue }
+            var tokenEnd = index
+            while tokenEnd < end, !isSpace(tokenEnd) { tokenEnd += 1 }
+            ranges.append(NSRange(location: index,
+                                  length: tokenEnd - index))
+            index = tokenEnd
+        }
+        return ranges
+    }
+
+    /// اختيار الكلمات المقاسة الواقعة داخل التحديد أفقياً ودمج
+    /// المتصلة منطقياً منها (الفاصل بينها مسافات فقط) في مجال
+    /// واحد بمستطيل اتحاد غليفاتها الفعلي.
+    static func measuredSelectedTokens(
+        _ tokens: [(range: NSRange, rect: CGRect)],
+        source: NSString, selection: CGRect
+    ) -> [(range: NSRange, rect: CGRect)] {
+        let selected = tokens.filter { token in
+            let overlapWidth = token.rect.intersection(selection).width
+            guard overlapWidth > 0 else { return false }
+            return overlapWidth
+                >= min(token.rect.width, selection.width) * 0.5
+        }.sorted { $0.range.location < $1.range.location }
+        var merged: [(range: NSRange, rect: CGRect)] = []
+        for token in selected {
+            if let last = merged.last,
+               token.range.location >= NSMaxRange(last.range) {
+                let gap = NSRange(
+                    location: NSMaxRange(last.range),
+                    length: token.range.location - NSMaxRange(last.range))
+                let gapIsSpace = gap.length == 0
+                    || source.substring(with: gap)
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines).isEmpty
+                if gapIsSpace {
+                    merged[merged.count - 1] = (
+                        NSRange(location: last.range.location,
+                                length: NSMaxRange(token.range)
+                                    - last.range.location),
+                        last.rect.union(token.rect))
+                    continue
+                }
+            }
+            merged.append(token)
+        }
+        return merged
     }
 
     /// صندوق نص عائم يحمل أسطر الجسم المحددة بنفس التنسيق،
@@ -483,6 +747,7 @@ extension EditorSession {
         var pieces: [(text: String, sourceRange: NSRange, offset: Int)] = []
         var joined = ""
         var previousEnd: Int?
+        var previousRect: CGRect?
         var previousStrippedNewline = false
         var extractedStyles: [ParagraphStyle] = []
         var extractedParagraph = 0
@@ -498,12 +763,23 @@ extension EditorSession {
             }
             guard range.length > 0 else { continue }
             if let previousEnd {
-                // سطر ملتفّ متصل بلا فاصل يلتحم مباشرة؛ فقرة جديدة
-                // أو قفزة فوق أسطر غير محددة تفصلها \n.
+                // سطر ملتفّ متصل بلا فاصل يلتحم مباشرة؛ قطعتان من
+                // السطر البصري نفسه (مختلط الاتجاه) تفصلهما مسافة
+                // لا سطر جديد؛ فقرة جديدة أو قفزة فوق أسطر غير
+                // محددة تفصلها \n.
                 let wrappedContinuation = range.location == previousEnd
                     && !previousStrippedNewline
-                joined += wrappedContinuation ? "" : "\n"
-                if !wrappedContinuation { extractedParagraph += 1 }
+                let sameVisualLine = previousRect.map {
+                    line.rect.midY >= $0.minY && line.rect.midY <= $0.maxY
+                } ?? false
+                if wrappedContinuation {
+                    // التحام مباشر كما في الأصل.
+                } else if sameVisualLine, !previousStrippedNewline {
+                    joined += " "
+                } else {
+                    joined += "\n"
+                    extractedParagraph += 1
+                }
             }
             // نمط فقرة القطعة الأصلية ينتقل لفقرتها في الصندوق.
             let sourceParagraph = ParagraphStyle.paragraphIndex(
@@ -520,6 +796,7 @@ extension EditorSession {
                            (joined as NSString).length))
             joined += source.substring(with: range)
             previousEnd = NSMaxRange(line.range)
+            previousRect = line.rect
             previousStrippedNewline = strippedNewline
         }
         var runs: [TextStyleRun] = []
@@ -1017,16 +1294,25 @@ extension EditorSession {
 
 extension EditorSession {
 
-    /// تغيير لون الحبر والنص (صندوق/أسطر جسم) وحد الشكل ونص الجدول
-    /// والهايلايتر داخل التحديد، خطوة تراجع واحدة.
+    /// تغيير لون ما داخل التحديد خطوة تراجع واحدة: حبر ونص
+    /// (صندوق/أسطر جسم/جزئي) وحد شكل وهايلايتر، ونص مطبوع OCR
+    /// بطبقة فوقية (PrintedTextOverlay) دون مسّ الصورة، وخلايا
+    /// جدول مستهدفة وحدها (cellTextColorHexes) كاملةً كانت أو
+    /// خلية واحدة؛ بقية خلايا الجدول ولونه الكلي لا يُمسّان.
     func regionSelectionRecolor(rect: CGRect, color: UIColor,
                                 documentID: UUID, pageIndex: Int) {
         guard let doc = document(documentID),
               doc.pages.indices.contains(pageIndex) else { return }
-        let contents = Self.captureRegionContents(
-            page: doc.pages[pageIndex], rect: rect)
-        guard !contents.isEmpty else { return }
+        let page = doc.pages[pageIndex]
+        let contents = Self.captureRegionContents(page: page, rect: rect)
+        let printedPieces = Self.printedTextPieces(page: page, rect: rect)
+        let cellTargets = Self.tableCellTargets(page: page, rect: rect)
+        guard !contents.isEmpty || !printedPieces.isEmpty
+            || !cellTargets.isEmpty else { return }
         let hex = color.hexString
+        // معاين لون الورق يُبنى مرة واحدة إن وُجد مطبوع يُلوَّن.
+        let coverSampler = printedPieces.isEmpty
+            ? nil : PrintedCoverSampler(page: page)
         performPageEdit(documentID: documentID, pageIndex: pageIndex,
                         actionName: "تغيير لون التحديد") { page in
             if !contents.strokeIndices.isEmpty {
@@ -1070,16 +1356,176 @@ extension EditorSession {
             where contents.shapeIDs.contains(page.extras.shapes[index].id) {
                 page.extras.shapes[index].strokeHex = hex
             }
-            for index in page.extras.tables.indices
-            where contents.tableIDs.contains(page.extras.tables[index].id) {
-                page.extras.tables[index].textColorHex = hex
+            // الجدول: لون الخلايا المستهدفة وحدها، داخل خطوة
+            // التراجع نفسها. setCellTextColorHex يطبّع الشبكة
+            // ويتحقق من النطاق، فهدف قديم/خارج النطاق يُتجاهل.
+            for target in cellTargets {
+                guard let index = page.extras.tables.firstIndex(
+                    where: { $0.id == target.tableID }) else { continue }
+                page.extras.tables[index].setCellTextColorHex(
+                    hex, row: target.row, col: target.column)
             }
             for index in page.extras.highlights.indices
             where contents.highlightIDs.contains(
                 page.extras.highlights[index].id) {
                 page.extras.highlights[index].colorHex = hex
             }
+            // المطبوع: طبقة فوقية جديدة، أو إعادة تلوين طبقة
+            // قائمة فوق القطعة نفسها فلا تتكرر الطبقات.
+            for piece in printedPieces {
+                if let index = page.extras.texts.firstIndex(where: {
+                    Self.coversPrintedPiece(
+                        $0, piece: piece, requireSimilarSize: true)
+                }) {
+                    let length = (page.extras.texts[index].text
+                        as NSString).length
+                    if length > 0 {
+                        Self.applyRegionTextColor(
+                            &page.extras.texts[index],
+                            range: NSRange(location: 0, length: length),
+                            hex: hex)
+                    }
+                    continue
+                }
+                let cover = coverSampler?.color(around: piece.rect)
+                    ?? .white
+                let arabic = piece.printedRightToLeft
+                page.extras.texts.append(BoardText(
+                    text: piece.text, rect: piece.rect,
+                    languageCode: PrintedTextOverlay.languageCode(
+                        arabic: arabic, cover: cover),
+                    fontSize: piece.printedFontSize,
+                    alignment: arabic ? .right : .left,
+                    forceRightToLeft: arabic,
+                    styleRuns: [TextStyleRun(
+                        location: 0,
+                        length: (piece.text as NSString).length,
+                        colorHex: hex)],
+                    fontName: nil))
+            }
         }
+    }
+
+    /// صندوق قائم يغطي قطعة مطبوعة أصلاً: طبقة فوقية فوقها (مهما
+    /// حُرّر نصها) أو صندوق بنفس النص فوقها، فإعادة التلوين
+    /// تلوّنه هو ولا تصنع طبقة ثانية فوقه. requireSimilarSize
+    /// يمنع تلوين عبارة كاملة عند اختيار كلمة منها: عندها تُصنع
+    /// طبقة أصغر فوقها للكلمة وحدها.
+    private static func coversPrintedPiece(
+        _ text: BoardText, piece: SelectionTextPiece,
+        requireSimilarSize: Bool = false
+    ) -> Bool {
+        let overlap = text.rect.intersection(piece.rect)
+        guard !overlap.isNull, overlap.width > 0, overlap.height > 0
+        else { return false }
+        let pieceArea = max(piece.rect.width * piece.rect.height, 0.01)
+        guard overlap.width * overlap.height >= pieceArea * 0.5
+        else { return false }
+        if requireSimilarSize {
+            let textArea = max(text.rect.width * text.rect.height, 0.01)
+            guard overlap.width * overlap.height >= textArea * 0.5
+            else { return false }
+        }
+        if PrintedTextOverlay.isOverlay(text) { return true }
+        return text.text.trimmingCharacters(
+            in: .whitespacesAndNewlines) == piece.text
+    }
+
+    /// خلايا الجداول داخل التحديد بهندسة الرسم الفعلية: الجدول
+    /// بعرض الهامش، نسب الأعمدة/الصفوف المحسومة كما يرسمها
+    /// BoardTableView، والعمود الأول أقصى اليمين (RTL). الخلية
+    /// تدخل إن غطّى تقاطعها نصف مساحة الأصغر (الخلية أو
+    /// التحديد): تحديد حول كلمة داخل خلية كبيرة يلتقط خليتها،
+    /// وملامسة حد خلية مجاورة لا تلتقطها.
+    static func tableCellTargets(
+        page: BoardPageData, rect: CGRect
+    ) -> [RegionTableCellTarget] {
+        let selection = rect.standardized
+        guard selection.width > 0, selection.height > 0 else { return [] }
+        var targets: [RegionTableCellTarget] = []
+        for table in page.extras.tables {
+            let full = table.fullWidthRect(writable: page.writableRect)
+            guard full.intersects(selection),
+                  table.rowCount > 0, table.columnCount > 0
+            else { continue }
+            func edges(_ fractions: [CGFloat], start: CGFloat,
+                       length: CGFloat) -> [CGFloat] {
+                var result = [start]
+                var acc: CGFloat = 0
+                for fraction in fractions {
+                    acc += fraction
+                    result.append(start + length * acc)
+                }
+                result[result.count - 1] = start + length
+                return result
+            }
+            let xs = edges(table.resolvedColumnFractions,
+                           start: full.minX, length: full.width)
+            let ys = edges(table.resolvedRowFractions,
+                           start: full.minY, length: full.height)
+            for row in 0..<table.rowCount {
+                for col in 0..<table.columnCount {
+                    // RTL: العمود الأول يميناً، فموضعه معكوس أفقياً
+                    // كما في BoardTableView.tableCells تماماً.
+                    let cellRect = CGRect(
+                        x: full.maxX - (xs[col + 1] - full.minX),
+                        y: ys[row],
+                        width: xs[col + 1] - xs[col],
+                        height: ys[row + 1] - ys[row])
+                    let overlap = cellRect.intersection(selection)
+                    guard !overlap.isNull, overlap.width > 0,
+                          overlap.height > 0 else { continue }
+                    let smallerArea = min(
+                        cellRect.width * cellRect.height,
+                        selection.width * selection.height)
+                    guard overlap.width * overlap.height
+                            >= smallerArea * 0.5 else { continue }
+                    let value = row < table.cells.count
+                        && col < table.cells[row].count
+                        ? table.cells[row][col] : ""
+                    targets.append(RegionTableCellTarget(
+                        tableID: table.id, row: row, column: col,
+                        rect: cellRect, text: value))
+                }
+            }
+        }
+        return targets
+    }
+
+    /// خلايا جدول محددة بهندستها (للواجهة وأي تكامل لاحق).
+    func regionSelectionTableCells(
+        rect: CGRect, documentID: UUID, pageIndex: Int
+    ) -> [RegionTableCellTarget] {
+        guard let doc = document(documentID),
+              doc.pages.indices.contains(pageIndex) else { return [] }
+        return Self.tableCellTargets(
+            page: doc.pages[pageIndex], rect: rect)
+    }
+
+    /// جداول غطّى التحديد كل خلايا نصها غير الفارغة (ووُجدت
+    /// واحدة على الأقل)؛ معلومة وصفية للملخص فقط.
+    static func wholeTableColorIDs(
+        page: BoardPageData, targets: [RegionTableCellTarget]
+    ) -> Set<UUID> {
+        var result: Set<UUID> = []
+        for table in page.extras.tables {
+            let selected = Set(targets
+                .filter { $0.tableID == table.id }
+                .map { $0.row * 1000 + $0.column })
+            guard !selected.isEmpty else { continue }
+            var nonEmpty: Set<Int> = []
+            for row in table.cells.indices {
+                for col in table.cells[row].indices
+                where !table.cells[row][col].trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty {
+                    nonEmpty.insert(row * 1000 + col)
+                }
+            }
+            if !nonEmpty.isEmpty, nonEmpty.isSubset(of: selected) {
+                result.insert(table.id)
+            }
+        }
+        return result
     }
 
     /// لون جزء نص عبر styleRun أخير يفوز عند الرسم، مع حذف ألوان
@@ -1102,22 +1548,30 @@ extension EditorSession {
 
     // MARK: نص التحديد للترجمة + إدراج الترجمة
 
-    /// قطعة نص داخل التحديد مع موضعها، لترتيب القراءة.
+    /// قطعة نص داخل التحديد مع موضعها، لترتيب القراءة. حقول
+    /// المطبوع تحمل اتجاهه وحجم خطه المقاس لصنع طبقته الفوقية.
     private struct SelectionTextPiece {
         let text: String
         let rect: CGRect
         let printed: Bool
+        var printedRightToLeft: Bool = false
+        var printedFontSize: CGFloat = 12
     }
 
-    /// أسطر النص المطبوع (OCR خلفية مستوردة) المتقاطعة مع التحديد،
-    /// مقصوصة لحدود الكلمات عند تحديد جزء من السطر. فارغة إن لم
-    /// يكتمل OCR الصفحة بعد (المستدعي يشغّله عند الطلب).
+    /// قطع النص المطبوع (OCR خلفية مستوردة) داخل التحديد،
+    /// مقصوصة لكلمات بقياس فعلي: حجم خط يُلائم عرض صندوق OCR
+    /// بقياس النص بخط النظام، ثم مستطيل غليفات كل كلمة من
+    /// NSLayoutManager، فلا تقدير تناسبياً بعدد الحروف. خط
+    /// المطبوع الأصلي غير معروف، فالقياس تقريب بخط النظام
+    /// مضبوط على عرض الصندوق وارتفاعه. فارغة إن لم يكتمل OCR
+    /// الصفحة بعد (المستدعي يشغّله عند الطلب).
     private static func printedTextPieces(
         page: BoardPageData, rect: CGRect
     ) -> [SelectionTextPiece] {
         guard let key = HiddenOCRStore.key(for: page.background),
               let lines = HiddenOCRStore.shared.lines(forKey: key)
         else { return [] }
+        let selection = rect.standardized
         let pageWidth = page.pageSize.width
         let pageHeight = page.pageSize.height
         var pieces: [SelectionTextPiece] = []
@@ -1127,87 +1581,116 @@ extension EditorSession {
                 y: (1 - line.box.maxY) * pageHeight,
                 width: line.box.width * pageWidth,
                 height: line.box.height * pageHeight)
-                .insetBy(dx: -3, dy: -2)
-            let overlap = lineRect.intersection(rect.standardized)
+            guard lineRect.width > 1, lineRect.height > 1 else { continue }
+            let hitRect = lineRect.insetBy(dx: -3, dy: -2)
+            let overlap = hitRect.intersection(selection)
             guard !overlap.isNull,
-                  overlap.height >= min(lineRect.height * 0.4, 8),
-                  overlap.width >= min(12, lineRect.width * 0.25)
+                  overlap.height >= min(hitRect.height * 0.4, 8),
+                  overlap.width >= 3
             else { continue }
             let source = line.text as NSString
-            guard let clipped = clippedLineRange(
-                source: source,
-                range: NSRange(location: 0, length: source.length),
-                lineRect: lineRect, selection: rect.standardized,
-                rightToLeft: TextFlow.isRightToLeft(line.text) ?? false)
-            else { continue }
-            let text = source.substring(with: clipped.range)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { continue }
-            pieces.append(SelectionTextPiece(
-                text: text, rect: clipped.rect, printed: true))
+            guard source.length > 0 else { continue }
+            let rightToLeft = TextFlow.isRightToLeft(line.text) ?? false
+            // ملاءمة حجم الخط لعرض الصندوق بقياس فعلي متكرر مرة
+            // واحدة، بسقف من ارتفاع الصندوق حتى لا تتضخم كلمة
+            // قصيرة فات OCR بقية سطرها.
+            var fontSize = max(lineRect.height * 0.85, 4)
+            func measuredWidth(_ size: CGFloat) -> CGFloat {
+                TextFlow.measuredSize(
+                    line.text, font: TextFlow.appleFont(size: size),
+                    spacing: 1.5, arabic: rightToLeft,
+                    maxWidth: 100_000).width
+            }
+            let initialWidth = measuredWidth(fontSize)
+            if initialWidth > 0 {
+                let scale = min(max(lineRect.width / initialWidth,
+                                    0.45), 1.8)
+                fontSize = min(max(fontSize * scale, 4),
+                               max(lineRect.height * 1.15, 4))
+            }
+            let styled = TextFlow.attributed(
+                line.text, font: TextFlow.appleFont(size: fontSize),
+                spacing: 1.5, color: .black, arabic: rightToLeft,
+                alignment: rightToLeft ? .right : .left)
+            let storage = NSTextStorage(attributedString: styled)
+            let container = NSTextContainer(size: CGSize(
+                width: max(measuredWidth(fontSize) + 2, lineRect.width),
+                height: CGFloat.greatestFiniteMagnitude))
+            container.lineFragmentPadding = 0
+            let layout = NSLayoutManager()
+            layout.addTextContainer(container)
+            storage.addLayoutManager(layout)
+            layout.ensureLayout(for: container)
+            // مستطيلات الكلمات في إحداثيات الحاوية، ثم إزاحتها
+            // لترسو على صندوق OCR من جهة اتجاه السطر.
+            var tokens: [(range: NSRange, rect: CGRect)] =
+                tokenRanges(in: source,
+                            within: NSRange(location: 0,
+                                            length: source.length))
+                .compactMap { tokenRange in
+                    let glyphs = layout.glyphRange(
+                        forCharacterRange: tokenRange,
+                        actualCharacterRange: nil)
+                    guard glyphs.length > 0 else { return nil }
+                    let glyphRect = layout.boundingRect(
+                        forGlyphRange: glyphs, in: container)
+                    guard glyphRect.width > 0.5,
+                          glyphRect.minX.isFinite else { return nil }
+                    return (tokenRange, glyphRect)
+                }
+            guard !tokens.isEmpty else { continue }
+            let union = tokens.map(\.rect)
+                .reduce(CGRect.null) { $0.union($1) }
+            let dx = rightToLeft
+                ? lineRect.maxX - union.maxX
+                : lineRect.minX - union.minX
+            tokens = tokens.map { token in
+                (token.range, CGRect(
+                    x: token.rect.minX + dx, y: lineRect.minY,
+                    width: token.rect.width, height: lineRect.height))
+            }
+            for group in measuredSelectedTokens(
+                tokens, source: source, selection: selection) {
+                let text = source.substring(with: group.range)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                pieces.append(SelectionTextPiece(
+                    text: text, rect: group.rect, printed: true,
+                    printedRightToLeft: rightToLeft,
+                    printedFontSize: fontSize))
+            }
         }
         return pieces
     }
 
-    /// خلايا الجداول المتقاطعة مع التحديد، صفاً صفاً (حتى لو حُدّد
-    /// جزء من الجدول فقط؛ الجدول بعرض الهامش فلا يغطيه تحديد صغير).
+    /// خلايا الجداول المحددة، صفاً صفاً وبترتيب أعمدتها المنطقي
+    /// (الأول يميناً في RTL) حتى لو حُدّد جزء من الجدول فقط.
     private static func tableTextPieces(
         page: BoardPageData, rect: CGRect
     ) -> [SelectionTextPiece] {
-        let selection = rect.standardized
+        let targets = tableCellTargets(page: page, rect: rect)
+            .filter {
+                !$0.text.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty
+            }
         var pieces: [SelectionTextPiece] = []
-        for table in page.extras.tables {
-            let full = table.fullWidthRect(writable: page.writableRect)
-            guard full.intersects(selection),
-                  table.rowCount > 0, table.columnCount > 0
-            else { continue }
-            func edges(_ fractions: [CGFloat]?, count: Int,
-                       start: CGFloat, length: CGFloat) -> [CGFloat] {
-                var weights = (fractions?.count == count)
-                    ? fractions! : [CGFloat](repeating: 1, count: count)
-                weights = weights.map {
-                    $0.isFinite && $0 > 0 ? $0 : 1
+        var seenRows: Set<String> = []
+        for target in targets {
+            let rowKey = "\(target.tableID.uuidString)-\(target.row)"
+            guard seenRows.insert(rowKey).inserted else { continue }
+            let rowTargets = targets
+                .filter {
+                    $0.tableID == target.tableID && $0.row == target.row
                 }
-                let total = max(weights.reduce(0, +), 0.0001)
-                var result = [start]
-                var acc: CGFloat = 0
-                for weight in weights {
-                    acc += weight / total
-                    result.append(start + length * acc)
-                }
-                return result
-            }
-            let xs = edges(table.columnFractions,
-                           count: table.columnCount,
-                           start: full.minX, length: full.width)
-            let ys = edges(table.rowFractions, count: table.rowCount,
-                           start: full.minY, length: full.height)
-            for row in 0..<table.rowCount {
-                var cells: [String] = []
-                var rowRect = CGRect.null
-                for col in 0..<table.columnCount {
-                    let cellRect = CGRect(
-                        x: xs[col], y: ys[row],
-                        width: xs[col + 1] - xs[col],
-                        height: ys[row + 1] - ys[row])
-                    let overlap = cellRect.intersection(selection)
-                    guard !overlap.isNull, overlap.width > 2,
-                          overlap.height > 2,
-                          row < table.cells.count,
-                          col < table.cells[row].count
-                    else { continue }
-                    let value = table.cells[row][col]
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !value.isEmpty else { continue }
-                    cells.append(value)
-                    rowRect = rowRect.union(cellRect)
-                }
-                if !cells.isEmpty, !rowRect.isNull {
-                    pieces.append(SelectionTextPiece(
-                        text: cells.joined(separator: "\t"),
-                        rect: rowRect, printed: false))
-                }
-            }
+                .sorted { $0.column < $1.column }
+            pieces.append(SelectionTextPiece(
+                text: rowTargets.map {
+                    $0.text.trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                }.joined(separator: "\t"),
+                rect: rowTargets.map(\.rect)
+                    .reduce(CGRect.null) { $0.union($1) },
+                printed: false))
         }
         return pieces
     }
@@ -1250,7 +1733,13 @@ extension EditorSession {
             $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
         })
         pieces += Self.printedTextPieces(page: page, rect: rect)
-            .filter { !ownTexts.contains($0.text) }
+            .filter { piece in
+                // مطبوع غطّته طبقة فوقية ملوَّنة لا يتكرر مع نصها.
+                !ownTexts.contains(piece.text)
+                    && !page.extras.texts.contains {
+                        Self.coversPrintedPiece($0, piece: piece)
+                    }
+            }
 
         let cleaned = pieces.compactMap { piece -> SelectionTextPiece? in
             let text = piece.text

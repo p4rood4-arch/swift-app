@@ -551,11 +551,15 @@ final class MCPServerManager: ObservableObject {
         "http://\(Self.localIPAddress() ?? "localhost"):\(Self.port)/mcp"
     }
 
-    /// نص واحد جاهز للصق عند Muse في أول ربط: العنوان + الرمز + طريقة المصادقة.
+    /// نص واحد جاهز للصق عند Muse في أول ربط: العنوان + الرمز +
+    /// طريقة المصادقة. صدقاً: لا ربط تلقائياً من التطبيق وحده؛
+    /// الترحيل يعمل بعد لصق عمر هذا الإعداد في حساب النموذج.
+    /// سطور العنوان/الرمز/الموضوعات وترتيبها ثابتة كما هي حتى
+    /// لا ينكسر أي تنسيق يعتمد عليه Muse فعلياً.
     var connectionInfo: String {
         let relay = MuseRelayManager.shared
         return """
-        CivilBoard MCP (ربط تلقائي بلا نفق)
+        CivilBoard MCP (ربط بالترحيل بلا نفق، يبدأ بلصقك هذه المعلومات في محادثة Muse من حسابك؛ التطبيق لا يربط تلقائياً)
         Token: \(token)
         Relay: ntfy.envs.net
         Command topic (Muse -> app): \(relay.commandTopic)
@@ -568,7 +572,7 @@ final class MCPServerManager: ObservableObject {
         Listen results: GET https://ntfy.envs.net/\(relay.eventTopic)/json
         Local MCP URL: \(localAddress)
         Authorization: Bearer \(token)
-        ملاحظة: الربط التلقائي يعمل بلا نفق ما دام التطبيق مفتوحاً في المقدمة. لا تشارك الرمز؛ الموضوعات مشتقة منه سراً.
+        ملاحظة: الترحيل يعمل بعد لصقك هذه المعلومات بلا نفق ما دام التطبيق مفتوحاً في المقدمة. لا تشارك الرمز؛ الموضوعات مشتقة منه سراً.
         """
     }
 
@@ -2807,7 +2811,7 @@ struct MCPSettingsView: View {
                     set: { $0 ? server.start() : server.stop() }
                 ))
                 LabeledContent("الحالة", value: server.statusMessage)
-                LabeledContent("الربط التلقائي", value: relay.statusMessage)
+                LabeledContent("ترحيل MCP", value: relay.statusMessage)
                 LabeledContent("المنفذ", value: "\(MCPServerManager.port)")
                 LabeledContent("العنوان المحلي", value: server.localAddress)
                     .font(.footnote)
@@ -2861,7 +2865,7 @@ struct MCPSettingsView: View {
                 } label: {
                     Label("استعادة رابط المحادثة الافتراضي", systemImage: "arrow.uturn.backward")
                 }
-                Text("تسجيل دخولك في موقع Muse محفوظ داخل التطبيق ولا يضيع عند إغلاقه، والربط التلقائي (MCP) يعمل في الخلفية أثناء تصفحك الموقع من النافذة العلوية.")
+                Text("تسجيل دخولك في موقع Muse محفوظ داخل التطبيق ولا يضيع عند إغلاقه، وترحيل MCP يعمل في الخلفية بعد لصق معلومات الربط أول مرة أثناء تصفحك الموقع من النافذة العلوية.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
     }
@@ -2887,9 +2891,9 @@ struct MCPSettingsView: View {
 
     private var howToSection: some View {
             Section("طريقة الربط مع Muse") {
-                Text("الربط تلقائي الآن وبلا نفق: التطبيق يتصل صادراً إلى ntfy.envs.net بموضوعين سريين مشتقين من رمز الوصول، فيصل Muse إلى أدوات التطبيق، والدردشة تكون من واجهة Muse نفسه لا من داخل التطبيق.")
+                Text("الترحيل بلا نفق بعد إعدادك الأول: التطبيق يتصل صادراً إلى ntfy.envs.net بموضوعين سريين مشتقين من رمز الوصول، فيصل Muse إلى أدوات التطبيق، والدردشة تكون من واجهة Muse نفسه لا من داخل التطبيق.")
                 Text("1. شغّل الخادم من الأعلى (أو افتح نافذة Muse من أيقونتها) واترك التطبيق في المقدمة.")
-                Text("2. أول مرة فقط: اضغط «نسخ معلومات الربط كاملة» والصقها في محادثتك مع Muse في موقعه. بعدها يعمل الربط تلقائياً عند فتح التطبيق.")
+                Text("2. أول مرة فقط: اضغط «نسخ معلومات الربط كاملة» والصقها في محادثتك مع Muse في موقعه. بعدها يعيد الترحيل الاتصال عند فتح التطبيق.")
                 Text("النفق (Cloudflare Tunnel أو ngrok على المنفذ \(MCPServerManager.port)) صار اختيارياً لمن يريد MCP المحلي المباشر، وليس مطلوباً للربط التلقائي.")
                 Text("تنبيه أمان: موضوعات الربط مشتقة سراً من رمز الوصول؛ لا تشارك الرمز ولا معلومات الربط مع أحد غير Muse.")
                     .foregroundStyle(.secondary)
@@ -2901,7 +2905,7 @@ struct MCPSettingsView: View {
 
 // MARK: - Automatic relay via ntfy.envs.net (ربط تلقائي بلا نفق)
 
-/// الربط التلقائي: التطبيق يتصل صادراً إلى ntfy.envs.net بموضوعين سريين مشتقين من رمز MCP،
+/// ترحيل MCP: التطبيق يتصل صادراً إلى ntfy.envs.net بموضوعين سريين مشتقين من رمز MCP،
 /// فلا حاجة لنفق (Tunnel) ولا لعنوان عام. Muse ينشر الأوامر/الردود على موضوع cmd،
 /// والتطبيق ينشر النتائج على موضوع evt.
 /// اشتقاق الموضوع: base = "civilboard-" + أول 32 حرفاً سداسياً من SHA256(token)
@@ -2911,7 +2915,7 @@ final class MuseRelayManager: ObservableObject {
     static let shared = MuseRelayManager()
 
     @Published private(set) var isConnected = false
-    @Published private(set) var statusMessage = "الربط التلقائي متوقف"
+    @Published private(set) var statusMessage = "ترحيل MCP متوقف"
 
     private var streamTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
@@ -2942,7 +2946,7 @@ final class MuseRelayManager: ObservableObject {
             if Date().timeIntervalSince(lastLineAt) > 45 { restartStream() }
             return
         }
-        statusMessage = "جارٍ الاتصال بالربط التلقائي…"
+        statusMessage = "جارٍ اتصال ترحيل MCP…"
         lastLineAt = Date()
         streamTask = Task { @MainActor [weak self] in
             var backoff: UInt64 = 2
@@ -2954,7 +2958,7 @@ final class MuseRelayManager: ObservableObject {
                 } catch {
                     if Task.isCancelled { return }
                     self.isConnected = false
-                    self.statusMessage = "انقطع الربط التلقائي، إعادة محاولة…"
+                    self.statusMessage = "انقطع ترحيل MCP، إعادة محاولة…"
                 }
                 if Task.isCancelled { return }
                 try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
@@ -2969,7 +2973,7 @@ final class MuseRelayManager: ObservableObject {
         heartbeatTask?.cancel()
         heartbeatTask = nil
         isConnected = false
-        statusMessage = "الربط التلقائي متوقف"
+        statusMessage = "ترحيل MCP متوقف"
     }
 
     /// عودة التطبيق للمقدمة: انشر الحضور فوراً وأعد الاشتراك إن كان التيار صامتاً،

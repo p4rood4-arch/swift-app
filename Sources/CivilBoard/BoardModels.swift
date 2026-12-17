@@ -701,6 +701,90 @@ struct ParagraphStyle: Codable, Equatable {
         }
         return trimmed(result)
     }
+
+    /// يزيح الأنماط عند تغيّر نص كامل (ربط كيبورد الخلية/حقل محرر
+    /// الجدول) باستنتاج موضع التعديل من أطول بادئة ولاحقة مشتركتين،
+    /// فالكتابة والحذف واللصق والإملاء كلها تبقي كل نمط على فقرته.
+    /// إدراج سطر جديد وحده (Enter) يورّث النمط الفعّال المحسوم
+    /// لفقرة البداية كما يظهر فعلاً، مثل نص الجسم تماماً.
+    static func adjusted(_ styles: [ParagraphStyle], from oldText: String,
+                         to newText: String, arabic: Bool = true,
+                         defaultAlignment: NSTextAlignment? = nil) -> [ParagraphStyle] {
+        guard oldText != newText else { return trimmed(styles) }
+        let old = oldText as NSString
+        let new = newText as NSString
+        var prefix = 0
+        let shared = min(old.length, new.length)
+        while prefix < shared,
+              old.character(at: prefix) == new.character(at: prefix) {
+            prefix += 1
+        }
+        var suffix = 0
+        while suffix < shared - prefix,
+              old.character(at: old.length - 1 - suffix)
+                == new.character(at: new.length - 1 - suffix) {
+            suffix += 1
+        }
+        let replaced = NSRange(location: prefix,
+                               length: old.length - prefix - suffix)
+        let inserted = new.substring(
+            with: NSRange(location: prefix,
+                          length: new.length - prefix - suffix))
+        var inherited: ParagraphStyle?
+        if inserted == "\n" {
+            let lineRange = old.paragraphRange(
+                for: NSRange(location: min(prefix, old.length), length: 0))
+            let index = paragraphIndex(in: old, at: prefix)
+            inherited = TextFlow.effectiveParagraphStyle(
+                old.substring(with: lineRange), arabic: arabic,
+                defaultAlignment: defaultAlignment,
+                style: styles.indices.contains(index) ? styles[index] : nil)
+        }
+        return adjusted(styles, oldText: oldText, replacing: replaced,
+                        with: inserted, inherited: inherited)
+    }
+
+    /// محاذاة فقرة واحدة وحدها دون مسّ اتجاهها ولا بقية الفقرات.
+    static func applying(alignment: BoardTextAlignment,
+                         to styles: [ParagraphStyle],
+                         paragraph index: Int) -> [ParagraphStyle] {
+        guard index >= 0, index < maxParagraphs else { return trimmed(styles) }
+        var result = styles
+        if result.count <= index {
+            result += Array(repeating: ParagraphStyle(),
+                            count: index - result.count + 1)
+        }
+        result[index].alignment = alignment
+        return trimmed(result)
+    }
+
+    /// اتجاه فقرة واحدة وحدها: تنتقل لمحاذاة جهتها الطبيعية، إلا
+    /// إن كانت وسطاً/ضبطاً فتبقى محاذاتها ويتغير اتجاهها فقط
+    /// (نفس سلوك أزرار RTL/LTR في نص الجسم).
+    static func applyingDirection(rightToLeft: Bool,
+                                  to styles: [ParagraphStyle],
+                                  paragraph index: Int, line: String,
+                                  arabic: Bool = true,
+                                  defaultAlignment: NSTextAlignment? = nil)
+        -> [ParagraphStyle] {
+        guard index >= 0, index < maxParagraphs else { return trimmed(styles) }
+        var result = styles
+        if result.count <= index {
+            result += Array(repeating: ParagraphStyle(),
+                            count: index - result.count + 1)
+        }
+        let effective = TextFlow.effectiveParagraphStyle(
+            line, arabic: arabic, defaultAlignment: defaultAlignment,
+            style: result[index])
+        result[index].rightToLeft = rightToLeft
+        if effective.alignment == .center
+            || effective.alignment == .justified {
+            result[index].alignment = effective.alignment
+        } else {
+            result[index].alignment = rightToLeft ? .right : .left
+        }
+        return trimmed(result)
+    }
 }
 
 /// مرساة تسجيل صوتي موضوعة على سطر معين في الصفحة؛ النقر عليها يشغّل/يوقف التسجيل.
@@ -1188,14 +1272,23 @@ struct BoardTableCellImage: Codable, Equatable {
     /// عرض الصورة كنسبة من عرض الخلية (٠٫٣...١) لتغيير حجمها.
     var widthFraction: CGFloat
     var textAbove: String
-    init(fileName: String, aspectRatio: CGFloat, widthFraction: CGFloat = 0.92, textAbove: String = "") {
+    /// اتجاه/محاذاة كل فقرة في textAbove على حدة، مفهرسة برقمها.
+    /// اختياري: غيابه في الملفات القديمة = الافتراضي القديم
+    /// (وسط واتجاه أول حرف قوي)، ولا يُكتب إن كان كله افتراضياً.
+    var textAboveParagraphStyles: [ParagraphStyle]?
+    init(fileName: String, aspectRatio: CGFloat, widthFraction: CGFloat = 0.92, textAbove: String = "",
+         textAboveParagraphStyles: [ParagraphStyle]? = nil) {
         self.fileName = fileName
         self.aspectRatio = BoardSafe.finite(aspectRatio, fallback: 1, min: 0.05, max: 20)
         self.widthFraction = BoardSafe.finite(widthFraction, fallback: 0.92, min: 0.3, max: 1)
         self.textAbove = textAbove
+        let trimmed = ParagraphStyle.trimmed(textAboveParagraphStyles ?? [])
+        self.textAboveParagraphStyles = trimmed.isEmpty ? nil : trimmed
     }
 
-    private enum CodingKeys: String, CodingKey { case fileName, aspectRatio, widthFraction, textAbove }
+    private enum CodingKeys: String, CodingKey {
+        case fileName, aspectRatio, widthFraction, textAbove, textAboveParagraphStyles
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1205,6 +1298,10 @@ struct BoardTableCellImage: Codable, Equatable {
         widthFraction = BoardSafe.finite(try c.decodeIfPresent(CGFloat.self, forKey: .widthFraction) ?? 0.92,
                                          fallback: 0.92, min: 0.3, max: 1)
         textAbove = try c.decodeIfPresent(String.self, forKey: .textAbove) ?? ""
+        let trimmed = ParagraphStyle.trimmed(
+            try c.decodeIfPresent([ParagraphStyle].self,
+                                  forKey: .textAboveParagraphStyles) ?? [])
+        textAboveParagraphStyles = trimmed.isEmpty ? nil : trimmed
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1213,6 +1310,10 @@ struct BoardTableCellImage: Codable, Equatable {
         try c.encode(aspectRatio, forKey: .aspectRatio)
         try c.encode(widthFraction, forKey: .widthFraction)
         try c.encode(textAbove, forKey: .textAbove)
+        let trimmed = ParagraphStyle.trimmed(textAboveParagraphStyles ?? [])
+        if !trimmed.isEmpty {
+            try c.encode(trimmed, forKey: .textAboveParagraphStyles)
+        }
     }
     var image: UIImage? {
         let name = fileName
@@ -1272,6 +1373,17 @@ struct BoardTableObject: Identifiable, Codable, Equatable {
     var rowFractions: [CGFloat]?
     /// صور الخلايا بنفس شبكة cells؛ nil في الملفات القديمة.
     var cellImages: [[BoardTableCellImage?]]?
+    /// اتجاه/محاذاة كل فقرة داخل كل خلية على حدة: شبكة بنفس أبعاد
+    /// cells، وكل عنصر أنماط فقرات نص خليته مفهرسة برقم الفقرة.
+    /// اختيارية: nil في الملفات القديمة = الافتراضي القديم لكل
+    /// سطر (وسط واتجاه أول حرف قوي)، ولا تُكتب إن كانت كلها
+    /// افتراضية فيبقى شكل الملف كما كان.
+    var cellParagraphStyles: [[[ParagraphStyle]]]? = nil
+    /// لون نص كل خلية على حدة بنفس شبكة cells؛ nil للخلية يعني
+    /// لون الجدول كله textColorHex (أو الأسود إن غاب). اختيارية:
+    /// nil في الملفات القديمة، ولا تُكتب إن كانت كلها nil فيبقى
+    /// شكل الملف كما كان قبل وجودها.
+    var cellTextColorHexes: [[String?]]? = nil
     /// مرساة الجدول داخل تدفق نص الصفحة (مثل Pages): موضع حرفي في نص
     /// الصفحة الأساسي يقع الجدول عنده، فإضافة أسطر فارغة (Enter) قبله
     /// تدفعه لأسفل بمقدار سطر وحذفها ترفعه. nil في الملفات القديمة،
@@ -1342,8 +1454,83 @@ struct BoardTableObject: Identifiable, Codable, Equatable {
                 }
                 return Array(row.prefix(cols))
             }
-            cellImages = images
+            // كلها فارغة = لا حقل أصلاً، مثل الأنماط والألوان:
+            // ملف أنظف ومساواة ثابتة بعد حذف آخر صورة/صف/عمود.
+            cellImages = images.allSatisfy {
+                $0.allSatisfy { $0 == nil }
+            } ? nil : images
         }
+        if var styles = cellParagraphStyles {
+            // شبكة الأنماط تتبع شبكة الخلايا دائماً: زيادة/نقصان
+            // الصفوف والأعمدة من المقابض أو المحرر يمدّها/يقصّها
+            // من الأخير مثل الصور، فلا ينزاح نمط لخلية أخرى.
+            let rows = cells.count
+            if styles.count < rows {
+                styles += Array(repeating: Array(repeating: [ParagraphStyle](), count: cols),
+                                count: rows - styles.count)
+            } else if styles.count > rows {
+                styles = Array(styles.prefix(rows))
+            }
+            styles = styles.map { row in
+                let fitted = row.count < cols
+                    ? row + Array(repeating: [ParagraphStyle](), count: cols - row.count)
+                    : Array(row.prefix(cols))
+                return fitted.map { ParagraphStyle.trimmed($0) }
+            }
+            // كلها افتراضية = لا حقل أصلاً: ملف أنظف ومساواة ثابتة
+            // فلا تبدو معاينة المقبض مختلفة عن الجدول بلا تغيير.
+            cellParagraphStyles = styles.allSatisfy {
+                $0.allSatisfy { $0.isEmpty }
+            } ? nil : styles
+        }
+        if var colors = cellTextColorHexes {
+            // شبكة الألوان تتبع شبكة الخلايا مثل الصور والأنماط:
+            // تُمدّ بـ nil وتُقصّ من الأخير، فلا ينزاح لون لخلية
+            // أخرى عند تغيير الصفوف/الأعمدة من الأخير. الإدراج/
+            // الحذف من المنتصف يزاح صراحة في دوال insert/remove
+            // أدناه قبل أن يصل التطبيع إلى هنا.
+            let rows = cells.count
+            if colors.count < rows {
+                colors += Array(repeating: Array<String?>(repeating: nil, count: cols),
+                                count: rows - colors.count)
+            } else if colors.count > rows {
+                colors = Array(colors.prefix(rows))
+            }
+            colors = colors.map { row in
+                if row.count < cols {
+                    return row + Array<String?>(repeating: nil, count: cols - row.count)
+                }
+                return Array(row.prefix(cols))
+            }
+            cellTextColorHexes = colors.allSatisfy {
+                $0.allSatisfy { $0 == nil }
+            } ? nil : colors
+        }
+    }
+    /// أنماط فقرات نص خلية (فارغة = كل سطر على الافتراضي القديم).
+    func paragraphStyles(row: Int, col: Int) -> [ParagraphStyle] {
+        guard let cellParagraphStyles,
+              cellParagraphStyles.indices.contains(row),
+              cellParagraphStyles[row].indices.contains(col) else { return [] }
+        return cellParagraphStyles[row][col]
+    }
+    mutating func setCellParagraphStyles(_ styles: [ParagraphStyle],
+                                         row: Int, col: Int) {
+        normalizeCells()
+        guard cells.indices.contains(row), cells[row].indices.contains(col)
+        else { return }
+        if cellParagraphStyles == nil {
+            cellParagraphStyles = Array(
+                repeating: Array(repeating: [ParagraphStyle](),
+                                 count: columnCount),
+                count: rowCount)
+        }
+        guard var grid = cellParagraphStyles,
+              grid.indices.contains(row),
+              grid[row].indices.contains(col) else { return }
+        grid[row][col] = ParagraphStyle.trimmed(styles)
+        cellParagraphStyles = grid
+        normalizeCells()
     }
     func cellImage(row: Int, col: Int) -> BoardTableCellImage? {
         guard let cellImages, cellImages.indices.contains(row),
@@ -1359,6 +1546,131 @@ struct BoardTableObject: Identifiable, Codable, Equatable {
               images[row].indices.contains(col) else { return }
         images[row][col] = image
         cellImages = images.allSatisfy { $0.allSatisfy { $0 == nil } } ? nil : images
+    }
+    /// لون نص خلية وحدها؛ nil = لون الجدول كله textColorHex.
+    func cellTextColorHex(row: Int, col: Int) -> String? {
+        guard let cellTextColorHexes,
+              cellTextColorHexes.indices.contains(row),
+              cellTextColorHexes[row].indices.contains(col)
+        else { return nil }
+        return cellTextColorHexes[row][col]
+    }
+    mutating func setCellTextColorHex(_ hex: String?, row: Int, col: Int) {
+        normalizeCells()
+        guard cells.indices.contains(row), cells[row].indices.contains(col)
+        else { return }
+        if cellTextColorHexes == nil {
+            cellTextColorHexes = Array(
+                repeating: Array<String?>(repeating: nil, count: columnCount),
+                count: rowCount)
+        }
+        guard var grid = cellTextColorHexes,
+              grid.indices.contains(row),
+              grid[row].indices.contains(col) else { return }
+        grid[row][col] = hex
+        cellTextColorHexes = grid
+        normalizeCells()
+    }
+    /// إدراج صف فارغ عند موضع (يُثبَّت داخل النطاق): الصور
+    /// والأنماط والألوان تُزاح مع صفوفها فلا ينتقل أيٌّ منها
+    /// لخلية أخرى، بدل أن يقصّها normalizeCells من الأخير.
+    mutating func insertTableRow(at index: Int) {
+        normalizeCells()
+        guard cells.count < Self.maxRows else { return }
+        let at = min(max(index, 0), cells.count)
+        cells.insert(Array(repeating: "", count: columnCount), at: at)
+        if var images = cellImages {
+            images.insert(Array<BoardTableCellImage?>(
+                repeating: nil, count: columnCount), at: min(at, images.count))
+            cellImages = images
+        }
+        if var styles = cellParagraphStyles {
+            styles.insert(Array(repeating: [ParagraphStyle](),
+                                count: columnCount),
+                          at: min(at, styles.count))
+            cellParagraphStyles = styles
+        }
+        if var colors = cellTextColorHexes {
+            colors.insert(Array<String?>(repeating: nil, count: columnCount),
+                          at: min(at, colors.count))
+            cellTextColorHexes = colors
+        }
+        normalizeCells()
+    }
+    /// حذف صف بموضعه مع صوره وأنماطه وألوانه؛ حد أدنى صف واحد.
+    mutating func removeTableRow(at index: Int) {
+        normalizeCells()
+        guard cells.count > 1, cells.indices.contains(index) else { return }
+        cells.remove(at: index)
+        if var images = cellImages, images.indices.contains(index) {
+            images.remove(at: index)
+            cellImages = images
+        }
+        if var styles = cellParagraphStyles, styles.indices.contains(index) {
+            styles.remove(at: index)
+            cellParagraphStyles = styles
+        }
+        if var colors = cellTextColorHexes, colors.indices.contains(index) {
+            colors.remove(at: index)
+            cellTextColorHexes = colors
+        }
+        normalizeCells()
+    }
+    /// إدراج عمود فارغ عند موضع: كل الشبكات تُزاح معه.
+    mutating func insertTableColumn(at index: Int) {
+        normalizeCells()
+        guard columnCount < Self.maxColumns else { return }
+        let at = min(max(index, 0), columnCount)
+        for row in cells.indices {
+            cells[row].insert("", at: min(at, cells[row].count))
+        }
+        if var images = cellImages {
+            for row in images.indices {
+                images[row].insert(nil, at: min(at, images[row].count))
+            }
+            cellImages = images
+        }
+        if var styles = cellParagraphStyles {
+            for row in styles.indices {
+                styles[row].insert([ParagraphStyle](),
+                                   at: min(at, styles[row].count))
+            }
+            cellParagraphStyles = styles
+        }
+        if var colors = cellTextColorHexes {
+            for row in colors.indices {
+                colors[row].insert(nil, at: min(at, colors[row].count))
+            }
+            cellTextColorHexes = colors
+        }
+        normalizeCells()
+    }
+    /// حذف عمود بموضعه مع صوره وأنماطه وألوانه؛ حد أدنى عمود واحد.
+    mutating func removeTableColumn(at index: Int) {
+        normalizeCells()
+        guard columnCount > 1, index >= 0, index < columnCount else { return }
+        for row in cells.indices where cells[row].indices.contains(index) {
+            cells[row].remove(at: index)
+        }
+        if var images = cellImages {
+            for row in images.indices where images[row].indices.contains(index) {
+                images[row].remove(at: index)
+            }
+            cellImages = images
+        }
+        if var styles = cellParagraphStyles {
+            for row in styles.indices where styles[row].indices.contains(index) {
+                styles[row].remove(at: index)
+            }
+            cellParagraphStyles = styles
+        }
+        if var colors = cellTextColorHexes {
+            for row in colors.indices where colors[row].indices.contains(index) {
+                colors[row].remove(at: index)
+            }
+            cellTextColorHexes = colors
+        }
+        normalizeCells()
     }
     /// نسب صالحة دائماً: العدد الصحيح، كل نسبة ≥ ٠٫٠٥، والمجموع ١.
     static func resolvedFractions(_ fractions: [CGFloat]?, count: Int) -> [CGFloat] {
@@ -1381,7 +1693,8 @@ struct BoardTableObject: Identifiable, Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case id, x, y, w, h, cells, style, fontSize, lineSpacing, textColorHex
-        case columnFractions, rowFractions, cellImages, anchorOffset, anchorYOffset
+        case columnFractions, rowFractions, cellImages, cellParagraphStyles
+        case cellTextColorHexes, anchorOffset, anchorYOffset
     }
 
     // فك اصطناعي كان يدخل هندسة/خطاً/شبكة بلا أي سقف من ملف تالف؛
@@ -1407,6 +1720,26 @@ struct BoardTableObject: Identifiable, Codable, Equatable {
         columnFractions = try c.decodeIfPresent([CGFloat].self, forKey: .columnFractions)
         rowFractions = try c.decodeIfPresent([CGFloat].self, forKey: .rowFractions)
         cellImages = try c.decodeIfPresent([[BoardTableCellImage?]].self, forKey: .cellImages)
+        // شبكة أنماط مقصوصة بسقف الشبكة نفسه من ملف تالف، وكل
+        // خلية مقصوصة العناصر الافتراضية الأخيرة؛ كلها فارغة = nil.
+        let rawStyles = try c.decodeIfPresent(
+            [[[ParagraphStyle]]].self, forKey: .cellParagraphStyles)
+        let cappedStyles = rawStyles?.prefix(Self.maxRows).map { row in
+            row.prefix(Self.maxColumns).map { ParagraphStyle.trimmed($0) }
+        }
+        cellParagraphStyles = cappedStyles.flatMap { grid in
+            grid.allSatisfy { $0.allSatisfy { $0.isEmpty } } ? nil : grid
+        }
+        // شبكة ألوان مقصوصة بسقف الشبكة نفسه من ملف تالف؛ كلها
+        // nil = nil، وnormalizeCells يزامنها مع cells عند الحاجة.
+        let rawColors = try c.decodeIfPresent(
+            [[String?]].self, forKey: .cellTextColorHexes)
+        let cappedColors = rawColors?.prefix(Self.maxRows).map { row in
+            Array(row.prefix(Self.maxColumns))
+        }
+        cellTextColorHexes = cappedColors.flatMap { grid in
+            grid.allSatisfy { $0.allSatisfy { $0 == nil } } ? nil : grid
+        }
         anchorOffset = try c.decodeIfPresent(Int.self, forKey: .anchorOffset)
             .map { min(max($0, 0), 10_000_000) }
         anchorYOffset = try c.decodeIfPresent(CGFloat.self, forKey: .anchorYOffset)
@@ -1428,6 +1761,14 @@ struct BoardTableObject: Identifiable, Codable, Equatable {
         try c.encodeIfPresent(columnFractions, forKey: .columnFractions)
         try c.encodeIfPresent(rowFractions, forKey: .rowFractions)
         try c.encodeIfPresent(cellImages, forKey: .cellImages)
+        if let cellParagraphStyles,
+           !cellParagraphStyles.allSatisfy({ $0.allSatisfy { $0.isEmpty } }) {
+            try c.encode(cellParagraphStyles, forKey: .cellParagraphStyles)
+        }
+        if let cellTextColorHexes,
+           !cellTextColorHexes.allSatisfy({ $0.allSatisfy { $0 == nil } }) {
+            try c.encode(cellTextColorHexes, forKey: .cellTextColorHexes)
+        }
         try c.encodeIfPresent(anchorOffset, forKey: .anchorOffset)
         try c.encodeIfPresent(anchorYOffset, forKey: .anchorYOffset)
     }

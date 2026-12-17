@@ -153,6 +153,53 @@ enum TextFlow {
         return [.font: scaledFont, .foregroundColor: color, .paragraphStyle: style]
     }
 
+    /// نص خلية جدول منسَّق فقرةً فقرة: لكل سطر اتجاهه ومحاذاته
+    /// المستقلان، وغياب النمط = سلوك الخلية القديم تماماً (وسط
+    /// واتجاه أول حرف قوي). حجم الخط هو حجم الجدول المحفوظ نفسه
+    /// بلا معامل تصغير نص الجسم، وارتفاع السطر = قيادة الخط +
+    /// الحجم×(التباعد−١) كما كان يرسمه SwiftUI Text قبلاً، فلا
+    /// يتغير الحجم ولا التباعد المحفوظان. يُستخدم في عرض الجدول
+    /// وفي PDF معاً لأنهما يرسمان BoardTableView نفسه.
+    static func tableCellAttributed(_ text: String, font: UIFont,
+                                    lineSpacing: CGFloat, color: UIColor,
+                                    paragraphStyles: [ParagraphStyle] = [])
+        -> NSAttributedString {
+        let result = NSMutableAttributedString(string: text)
+        let source = text as NSString
+        let spacing = BoardSafe.finite(lineSpacing, fallback: 1.5,
+                                       min: 0.5, max: 4)
+        let lineHeight = font.lineHeight
+            + BoardSafe.fontSize(font.pointSize) * (spacing - 1)
+        var location = 0
+        var paragraphIndex = 0
+        while location < source.length {
+            let range = source.paragraphRange(
+                for: NSRange(location: location, length: 0))
+            guard range.length > 0, NSMaxRange(range) > location else { break }
+            let style = paragraphStyles.indices.contains(paragraphIndex)
+                ? paragraphStyles[paragraphIndex] : nil
+            // الجدول عربي الاتجاه (العمود الأول أقصى اليمين):
+            // سطر بلا حرف قوي يأخذ RTL افتراضياً، ومحاذاته الوسطى
+            // القديمة لا تتغير إلا بنمط صريح لهذا السطر وحده.
+            let effective = effectiveParagraphStyle(
+                source.substring(with: range), arabic: true,
+                defaultAlignment: .center, style: style)
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.baseWritingDirection = effective.rightToLeft == true
+                ? .rightToLeft : .leftToRight
+            paragraph.alignment = effective.alignment?.nsAlignment ?? .center
+            paragraph.minimumLineHeight = lineHeight
+            paragraph.maximumLineHeight = lineHeight
+            paragraph.lineBreakMode = .byWordWrapping
+            result.setAttributes(
+                [.font: font, .foregroundColor: color,
+                 .paragraphStyle: paragraph], range: range)
+            location = NSMaxRange(range)
+            paragraphIndex += 1
+        }
+        return result
+    }
+
     /// اتجاه نص محوَّل من أول حرف قوي فيه وحده، لا من لغة الصفحة ولا
     /// من نص حوله: كلمة إنجليزية وسط صفحة عربية تبقى LTR والعكس.
     /// بلا حرف قوي (أرقام/رموز) يُرجع nil فيقرر المستدعي.

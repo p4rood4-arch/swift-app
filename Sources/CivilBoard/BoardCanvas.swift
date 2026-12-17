@@ -252,7 +252,13 @@ final class BackgroundView: UIView {
         context.clip(to: pageSize.rect)
         
         for text in extras.texts {
-            text.draw(lineSpacing: lineSpacing)
+            // طبقة فوقية فوق مطبوع OCR: غطاء بلون الورق ثم النص
+            // الملوَّن، بدل رسم النص وحده فوق المطبوع فيزدوج.
+            if PrintedTextOverlay.isOverlay(text) {
+                PrintedTextOverlay.draw(text)
+            } else {
+                text.draw(lineSpacing: lineSpacing)
+            }
         }
         context.restoreGState()
     }
@@ -1934,7 +1940,7 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
                 }
                 guard !hits.isEmpty else { continue }
                 var updated = textItem
-                let scaledFont = textItem.font.withSize(textItem.font.pointSize * parent.lineSpacing / 1.5)
+                let scaledFont = textItem.font.withSize(textItem.font.pointSize * (PrintedTextOverlay.isOverlay(textItem) ? 1.5 : parent.lineSpacing) / 1.5)
                 // من الأخير إلى الأول حتى لا تنزاح مجالات الحروف الباقية.
                 for hit in hits.sorted(by: { $0.range.location > $1.range.location }) {
                     let placeholder = TextFlow.eraserPlaceholder(width: hit.rect.width,
@@ -1978,8 +1984,13 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             if let cached = wordRectCache[textItem.id], cached.key == key {
                 return cached.words
             }
+            // طبقة OCR الفوقية تُرسم بتباعد ١٫٥ ووسط مستطيلها
+            // (PrintedTextOverlay.draw) لا بتباعد الصفحة وإزاحة
+            // خط أساسها، فقياس ممحاتها يطابق رسمها.
+            let isOverlay = PrintedTextOverlay.isOverlay(textItem)
+            let effectiveSpacing = isOverlay ? 1.5 : parent.lineSpacing
             let styled = TextFlow.attributed(textItem.text, font: textItem.font,
-                                             spacing: parent.lineSpacing, color: .black,
+                                             spacing: effectiveSpacing, color: .black,
                                              arabic: textItem.isArabic,
                                              alignment: textItem.textAlignment,
                                              paragraphStyles: textItem.paragraphStyles)
@@ -1992,11 +2003,14 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
             storage.addLayoutManager(layout)
             layout.ensureLayout(for: container)
             let origin = CGPoint(x: textItem.rect.minX,
-                                 y: textItem.rect.minY + TextFlow.baselineShift(font: textItem.font, spacing: parent.lineSpacing))
+                                 y: isOverlay
+                                    ? textItem.rect.midY
+                                        - textItem.font.pointSize * 0.75
+                                    : textItem.rect.minY + TextFlow.baselineShift(font: textItem.font, spacing: parent.lineSpacing))
             let equations = TextFlow.equationRanges(in: source)
             // ارتفاع بصري للحرف أضيق من ارتفاع السطر الكامل، حتى لا
             // يمسح المرور على سطر حروفَ السطر الذي فوقه أو تحته.
-            let visualHeight = max(textItem.font.pointSize * parent.lineSpacing / 1.5 * 1.2, 6)
+            let visualHeight = max(textItem.font.pointSize * effectiveSpacing / 1.5 * 1.2, 6)
             var characters: [(range: NSRange, rect: CGRect, arabic: Bool)] = []
             for wordRange in TextFlow.wordRanges(in: source) {
                 if equations.contains(where: { NSIntersectionRange($0, wordRange).length > 0 }) { continue }

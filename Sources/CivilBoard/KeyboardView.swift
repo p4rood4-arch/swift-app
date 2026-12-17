@@ -84,6 +84,11 @@ struct GlobalKeyboardView: View {
     /// يمنع أي رد متأخر (إملاء/مؤقت) من الكتابة بعد إغلاق
     /// الكيبورد أو تبديل النص، فلا يظهر حرف مكرر عند إعادة الفتح.
     @State private var isKeyboardActive = true
+    /// اتجاه ومحاذاة فقرة المؤشر الفعّالان لتظليل زريهما في
+    /// شريط التنسيق؛ nil بلا حقل صفحة نشط أو عند اختلاف
+    /// فقرات التحديد، فلا يُظلَّل زر لا يمثل الكل.
+    @State private var activeParagraphRTL: Bool?
+    @State private var activeParagraphAlignment: BoardTextAlignment?
 
     // وضع المعادلات (الكتابة والمعاينة داخل الكيبورد)
     @State private var equationMode = false
@@ -227,7 +232,14 @@ struct GlobalKeyboardView: View {
         .ignoresSafeArea(.container, edges: .horizontal)
         .environment(\.layoutDirection, .leftToRight)
         .layoutPriority(1)
-        .onAppear { isKeyboardActive = true }
+        .onAppear {
+            isKeyboardActive = true
+            refreshParagraphState()
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .civilBoardParagraphStateChanged)) { _ in
+            refreshParagraphState()
+        }
         .onDisappear {
             isKeyboardActive = false
             fallbackBase = nil
@@ -285,16 +297,37 @@ struct GlobalKeyboardView: View {
                 formatButton("textformat.size.larger", s) { activeTextView?.adjustFontSize(by: 2) }
                 // اتجاه فقرة المؤشر وحدها: سطر يمين وسطر يسار في
                 // النص نفسه دون أن يتغير بقية الأسطر.
-                directionButton("RTL", s) { activeTextView?.applyDirection(rightToLeft: true) }
-                directionButton("LTR", s) { activeTextView?.applyDirection(rightToLeft: false) }
-                formatButton("text.alignright", s) { activeTextView?.applyAlignment(.right) }
-                formatButton("text.aligncenter", s) { activeTextView?.applyAlignment(.center) }
-                formatButton("text.alignleft", s) { activeTextView?.applyAlignment(.left) }
-                formatButton("text.justify", s) { activeTextView?.applyAlignment(.justified) }
+                directionButton("RTL", s, isActive: activeParagraphRTL == true) {
+                    activeTextView?.applyDirection(rightToLeft: true)
+                    refreshParagraphState()
+                }
+                directionButton("LTR", s, isActive: activeParagraphRTL == false) {
+                    activeTextView?.applyDirection(rightToLeft: false)
+                    refreshParagraphState()
+                }
+                formatButton("text.alignright", s, isActive: activeParagraphAlignment == .right) {
+                    activeTextView?.applyAlignment(.right)
+                    refreshParagraphState()
+                }
+                formatButton("text.aligncenter", s, isActive: activeParagraphAlignment == .center) {
+                    activeTextView?.applyAlignment(.center)
+                    refreshParagraphState()
+                }
+                formatButton("text.alignleft", s, isActive: activeParagraphAlignment == .left) {
+                    activeTextView?.applyAlignment(.left)
+                    refreshParagraphState()
+                }
+                formatButton("text.justify", s, isActive: activeParagraphAlignment == .justified) {
+                    activeTextView?.applyAlignment(.justified)
+                    refreshParagraphState()
+                }
                 formatButton("list.bullet", s) { activeTextView?.toggleList(numbered: false) }
                 formatButton("list.number", s) { activeTextView?.toggleList(numbered: true) }
                 formatButton("tablecells", s) { NotificationCenter.default.post(name: .civilBoardInsertTable, object: nil) }
-                formatButton("eraser", s) { activeTextView?.clearFormatting() }
+                formatButton("eraser", s) {
+                    activeTextView?.clearFormatting()
+                    refreshParagraphState()
+                }
             }
             .padding(.horizontal, 16 * s)
             .foregroundStyle(Color.primary)
@@ -303,20 +336,91 @@ struct GlobalKeyboardView: View {
         .environment(\.layoutDirection, .rightToLeft)
     }
 
-    private func formatButton(_ icon: String, _ s: CGFloat, action: @escaping () -> Void) -> some View {
+    /// زر تنسيق بأبعاد ثابتة دائماً (٦٤×٤٨ بوحدات التصميم):
+    /// الحالة النشطة تظليل داخل الإطار نفسه بلا أي تغيير في
+    /// حجم الزر أو الشريط أو الكيبورد.
+    private func formatButton(_ icon: String, _ s: CGFloat, isActive: Bool = false,
+                              action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: icon).font(.system(size: 34 * s, weight: .medium)).frame(width: 64 * s, height: 48 * s).contentShape(Rectangle())
+            Image(systemName: icon)
+                .font(.system(size: 34 * s, weight: .medium))
+                .foregroundStyle(isActive ? Color.white : Color.primary)
+                .frame(width: 64 * s, height: 48 * s)
+                .background(
+                    RoundedRectangle(cornerRadius: 14 * s, style: .continuous)
+                        .fill(isActive ? PagesTheme.accent : Color.clear)
+                )
+                .contentShape(Rectangle())
         }
         .buttonStyle(ReactiveKeyButtonStyle())
     }
 
     /// زر اتجاه الفقرة بنفس أبعاد أزرار التنسيق حتى لا يتغير
-    /// ارتفاع الشريط ولا حجم الكيبورد.
-    private func directionButton(_ label: String, _ s: CGFloat, action: @escaping () -> Void) -> some View {
+    /// ارتفاع الشريط ولا حجم الكيبورد، ويُظلَّل عند نشاط اتجاهه.
+    private func directionButton(_ label: String, _ s: CGFloat, isActive: Bool,
+                                 action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(label).font(.system(size: 26 * s, weight: .semibold)).frame(width: 64 * s, height: 48 * s).contentShape(Rectangle())
+            Text(label)
+                .font(.system(size: 26 * s, weight: .semibold))
+                .foregroundStyle(isActive ? Color.white : Color.primary)
+                .frame(width: 64 * s, height: 48 * s)
+                .background(
+                    RoundedRectangle(cornerRadius: 14 * s, style: .continuous)
+                        .fill(isActive ? PagesTheme.accent : Color.clear)
+                )
+                .contentShape(Rectangle())
         }
         .buttonStyle(ReactiveKeyButtonStyle())
+    }
+
+    /// يقرأ الاتجاه والمحاذاة الفعّالين لفقرة المؤشر (أو فقرات
+    /// التحديد إن اتفقت كلها) بنفس حساب TextFlow الذي يرسم
+    /// النص، فيطابق التظليل ما يراه عمر على الصفحة حتى للفقرة
+    /// الافتراضية بلا نمط صريح.
+    private func refreshParagraphState() {
+        guard !usesBindingOnly, let view = activeTextView else {
+            activeParagraphRTL = nil
+            activeParagraphAlignment = nil
+            return
+        }
+        let source = (view.text ?? "") as NSString
+        let location = min(max(view.selectedRange.location, 0), source.length)
+        let startParagraph = ParagraphStyle.paragraphIndex(in: source, at: location)
+        let endLocation = view.selectedRange.length > 0
+            ? min(max(NSMaxRange(view.selectedRange) - 1, location), source.length)
+            : location
+        let endParagraph = ParagraphStyle.paragraphIndex(in: source, at: endLocation)
+
+        var direction: Bool?
+        var alignment: BoardTextAlignment?
+        var mixedDirection = false
+        var mixedAlignment = false
+        var cursor = source.paragraphRange(
+            for: NSRange(location: location, length: 0)).location
+        for index in startParagraph...endParagraph {
+            let range = source.paragraphRange(
+                for: NSRange(location: min(cursor, source.length), length: 0))
+            let line = source.substring(with: range)
+            let effective = TextFlow.effectiveParagraphStyle(
+                line, arabic: isArabic,
+                defaultAlignment: view.paragraphAlignment,
+                style: view.paragraphStyles.indices.contains(index)
+                    ? view.paragraphStyles[index] : nil)
+            if let current = direction, current != effective.rightToLeft {
+                mixedDirection = true
+            } else {
+                direction = effective.rightToLeft
+            }
+            if let current = alignment, current != effective.alignment {
+                mixedAlignment = true
+            } else {
+                alignment = effective.alignment
+            }
+            if range.length == 0 { break }
+            cursor = NSMaxRange(range)
+        }
+        activeParagraphRTL = mixedDirection ? nil : direction
+        activeParagraphAlignment = mixedAlignment ? nil : alignment
     }
 
     private func rowHeight(_ index: Int, _ scale: CGFloat) -> CGFloat {
@@ -516,6 +620,7 @@ struct GlobalKeyboardView: View {
             insert(value)
             isShifted = false
         }
+        refreshParagraphState()
     }
 
     /// الإملاء الصوتي: يُكتب مباشرة في الأسطر (وليس داخل الكيبورد) ويُحدَّث أثناء الكلام.
@@ -529,6 +634,7 @@ struct GlobalKeyboardView: View {
             fallbackBase = final ? nil : base
             text = base + value
         }
+        refreshParagraphState()
     }
 
     private func insert(_ value: String) {

@@ -1,3 +1,4 @@
+import PDFKit
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -280,7 +281,7 @@ private struct PageActionsSheet: View {
 
     private enum Phase {
         case menu
-        case importing(current: Int, total: Int, fileName: String)
+        case importing(PDFImportProgress)
         case finished(EditorSession.PDFInsertionResult)
     }
 
@@ -301,8 +302,8 @@ private struct PageActionsSheet: View {
                     case .menu:
                         importCard
                         optionsCard
-                    case .importing(let current, let total, let fileName):
-                        importingCard(current: current, total: total, fileName: fileName)
+                    case .importing(let progress):
+                        importingCard(progress)
                     case .finished(let result):
                         finishedCard(result)
                     }
@@ -458,29 +459,37 @@ private struct PageActionsSheet: View {
 
     // MARK: حالة الاستيراد داخل الورقة
 
-    private func importingCard(current: Int, total: Int, fileName: String) -> some View {
+    private func importingCard(_ progress: PDFImportProgress) -> some View {
         VStack(alignment: .leading, spacing: PagesTheme.spacingM) {
             HStack(spacing: PagesTheme.spacingM) {
                 ProgressView()
                     .tint(PagesTheme.accent)
-                Text(isCancelling
-                     ? "جارٍ الإلغاء…"
-                     : "جارٍ استيراد الملف \(current) من \(total)")
+                Text(importingTitle(progress))
                     .font(.headline)
             }
 
-            ProgressView(value: Double(max(current - 1, 0)), total: Double(max(total, 1)))
+            ProgressView(value: Double(progress.barDone),
+                         total: Double(max(progress.barTotal, 1)))
                 .tint(PagesTheme.accent)
 
-            Text(fileName)
+            if progress.pageTotal > 0 {
+                Text(progress.preparing
+                     ? "صفحة \(progress.pageCurrent) من \(progress.pageTotal) في هذا الملف، وجُهّزت \(progress.pagesDone) من \(progress.pagesTotal) صفحة"
+                     : "صفحة \(progress.pageCurrent) من \(progress.pageTotal) في هذا الملف، واكتمل تصيير \(progress.pagesDone) من \(progress.pagesTotal) صفحة")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text(progress.fileName)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
 
             Text(isCancelling
-                 ? "سيتوقف الاستيراد بعد انتهاء تصيير الملف الحالي، ولن يتغيّر المستند."
-                 : "تُصيَّر الصفحات في الخلفية، ولن يتغيّر المستند حتى يكتمل الاستيراد كله ثم تُدرج الصفحات دفعة واحدة.")
+                 ? "سيتوقف الاستيراد بعد إنهاء تصيير الصفحة الحالية فقط، ولن يتغيّر المستند."
+                 : "تُصيَّر الصفحات صفحةً صفحة في الخلفية، والإلغاء يوقف العمل عند الصفحة الحالية لا عند نهاية الملف. ولن يتغيّر المستند حتى يكتمل الاستيراد كله ثم تُدرج الصفحات دفعة واحدة.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -488,6 +497,14 @@ private struct PageActionsSheet: View {
         .padding(PagesTheme.spacingL)
         .frame(maxWidth: .infinity, alignment: .leading)
         .pagesCard()
+    }
+
+    private func importingTitle(_ progress: PDFImportProgress) -> String {
+        if isCancelling { return "جارٍ الإلغاء…" }
+        if progress.pageTotal == 0 { return "جارٍ فحص الملفات…" }
+        return progress.preparing
+            ? "جارٍ تجهيز الملف \(progress.fileCurrent) من \(progress.fileTotal)"
+            : "جارٍ استيراد الملف \(progress.fileCurrent) من \(progress.fileTotal)"
     }
 
     private func finishedCard(_ result: EditorSession.PDFInsertionResult) -> some View {
@@ -641,22 +658,389 @@ private struct PageActionsSheet: View {
         }
     }
 
+    /// الاستيراد على مستوى الصفحة: يُقسَّم كل ملف أولاً إلى
+    /// ملفات مؤقتة من صفحة واحدة، ثم تُمرَّر كلها في استدعاء
+    /// إدراج واحد للجلسة. هكذا يصل التقدم صفحةً صفحة، ويُفحص
+    /// الإلغاء بين الصفحات فيوقف تصيير الملف الحالي عند صفحته
+    /// الجارية بدل انتظار نهايته، ويبقى الإدراج ذرّياً كما هو:
+    /// لا تُدرج أي صفحة حتى تكتمل العملية كلها، والتراجع خطوة
+    /// واحدة. الملفات المؤقتة تُحذف في كل المسارات.
     private func startImport(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
+        guard !urls.isEmpty, !isImporting else { return }
         isCancelling = false
-        phase = .importing(current: 1, total: urls.count,
-                            fileName: urls[0].lastPathComponent)
+        phase = .importing(PDFImportProgress(
+            fileCurrent: 1, fileTotal: urls.count,
+            fileName: urls[0].lastPathComponent,
+            pageCurrent: 0, pageTotal: 0,
+            pagesDone: 0, pagesTotal: 0,
+            barDone: 0, barTotal: 1, preparing: true))
         importTask = Task { @MainActor in
-            let result = await session.importPDFsAfterPage(
-                urls: urls,
+            guard let document = session.document(documentID),
+                  document.pages.indices.contains(pageIndex) else {
+                var result = EditorSession.PDFInsertionResult()
+                result.failures = urls.map {
+                    EditorSession.PDFInsertionFailure(
+                        fileName: PDFImportPreparer.displayName(for: $0),
+                        reason: "المستند غير متاح")
+                }
+                isCancelling = false
+                phase = .finished(result)
+                return
+            }
+
+            let preparation = await PDFImportPreparer.prepare(urls: urls) { progress in
+                if isImporting { phase = .importing(progress) }
+            }
+            defer { PDFImportPreparer.cleanUp(preparation) }
+
+            if preparation.cancelled || Task.isCancelled {
+                var result = EditorSession.PDFInsertionResult()
+                result.cancelled = true
+                isCancelling = false
+                phase = .finished(result)
+                return
+            }
+
+            guard !preparation.pageURLs.isEmpty else {
+                var result = EditorSession.PDFInsertionResult()
+                result.failures = preparation.failures.map(\.failure)
+                isCancelling = false
+                phase = .finished(result)
+                return
+            }
+
+            let refs = preparation.pageRefs
+            let sessionResult = await session.importPDFsAfterPage(
+                urls: preparation.pageURLs,
                 documentID: documentID,
                 after: pageIndex,
                 undoManager: undoManager
-            ) { current, total, fileName in
-                phase = .importing(current: current, total: total, fileName: fileName)
+            ) { current, _, _ in
+                guard refs.indices.contains(current - 1) else { return }
+                let ref = refs[current - 1]
+                phase = .importing(PDFImportProgress(
+                    fileCurrent: ref.fileIndex + 1, fileTotal: urls.count,
+                    fileName: ref.fileName,
+                    pageCurrent: ref.pageIndex + 1, pageTotal: ref.pageTotal,
+                    pagesDone: current - 1, pagesTotal: refs.count,
+                    barDone: refs.count + current - 1,
+                    barTotal: 2 * refs.count, preparing: false))
             }
             isCancelling = false
-            phase = .finished(result)
+            phase = .finished(mergedResult(sessionResult, preparation: preparation))
         }
+    }
+
+    /// يعيد نتيجة الجلسة (المحسوبة على ملفات الصفحة الواحدة
+    /// المؤقتة) إلى مستوى الملفات الأصلية: فشل صفحة منفردة
+    /// يُتخطى كما كان داخل الملف الواحد، ولا يُبلَّغ عن ملف إلا
+    /// إن فشلت صفحاته كلها، والاقتطاع يُذكر مرة واحدة لكل ملف،
+    /// وعدد الملفات المستوردة هو الملفات التي أسهمت بصفحة
+    /// مدرجة فعلاً. الإلغاء لا يُدرج شيئاً مهما صُيّر قبله.
+    private func mergedResult(
+        _ sessionResult: EditorSession.PDFInsertionResult,
+        preparation: PDFImportPreparation
+    ) -> EditorSession.PDFInsertionResult {
+        var failedPages = Set<PDFImportPageKey>()
+        var failureReasonByFile: [Int: String] = [:]
+        for failure in sessionResult.failures {
+            guard let key = PDFImportPreparer.pageKey(fromEncodedName: failure.fileName)
+            else { continue }
+            failedPages.insert(key)
+            if failureReasonByFile[key.fileIndex] == nil {
+                failureReasonByFile[key.fileIndex] = failure.reason
+            }
+        }
+        var truncatedPages = Set<PDFImportPageKey>()
+        var sessionTruncatedFiles = Set<Int>()
+        for name in sessionResult.truncatedFileNames {
+            guard let key = PDFImportPreparer.pageKey(fromEncodedName: name)
+            else { continue }
+            truncatedPages.insert(key)
+            sessionTruncatedFiles.insert(key.fileIndex)
+        }
+
+        let contributedFiles = Set(preparation.pageRefs.compactMap { ref -> Int? in
+            let key = PDFImportPageKey(fileIndex: ref.fileIndex, pageIndex: ref.pageIndex)
+            return failedPages.contains(key) || truncatedPages.contains(key)
+                ? nil : ref.fileIndex
+        })
+        let pagesByFile = Dictionary(grouping: preparation.pageRefs, by: \.fileIndex)
+
+        var failures = preparation.failures
+        for (fileIndex, refs) in pagesByFile {
+            let allFailed = refs.allSatisfy {
+                failedPages.contains(PDFImportPageKey(fileIndex: $0.fileIndex,
+                                                      pageIndex: $0.pageIndex))
+            }
+            if allFailed, let reason = failureReasonByFile[fileIndex] {
+                failures.append(PDFImportFileFailure(
+                    fileIndex: fileIndex,
+                    failure: EditorSession.PDFInsertionFailure(
+                        fileName: preparation.displayNames[fileIndex],
+                        reason: reason)))
+            }
+        }
+        failures.sort { $0.fileIndex < $1.fileIndex }
+
+        var truncatedFiles = sessionTruncatedFiles
+        for fileIndex in preparation.truncatedFileIndices
+        where contributedFiles.contains(fileIndex) {
+            truncatedFiles.insert(fileIndex)
+        }
+
+        var result = EditorSession.PDFInsertionResult()
+        result.failures = failures.map(\.failure)
+        let reportedTruncated = sessionResult.cancelled
+            ? sessionTruncatedFiles : truncatedFiles
+        result.truncatedFileNames = reportedTruncated.sorted()
+            .filter { preparation.displayNames.indices.contains($0) }
+            .map { preparation.displayNames[$0] }
+        if sessionResult.cancelled {
+            result.cancelled = true
+            return result
+        }
+        result.insertedPageCount = sessionResult.insertedPageCount
+        result.firstInsertedIndex = sessionResult.firstInsertedIndex
+        result.importedFileCount = sessionResult.insertedPageCount > 0
+            ? contributedFiles.count : 0
+        return result
+    }
+}
+
+// MARK: - تجهيز استيراد PDF صفحةً صفحة
+
+/// تقدم الاستيراد لحظة بلحظة: الملف الحالي وصفحة التصيير
+/// الجارية فيه، وعدد الصفحات المكتملة من مجموع العملية.
+private struct PDFImportProgress {
+    var fileCurrent: Int
+    var fileTotal: Int
+    var fileName: String
+    /// صفر قبل معرفة عدد صفحات الملف (مرحلة الفحص).
+    var pageCurrent: Int
+    var pageTotal: Int
+    var pagesDone: Int
+    var pagesTotal: Int
+    /// موضع شريط التقدم عبر المرحلتين معاً (التجهيز نصف
+    /// والتصيير نصف) حتى لا يرجع الشريط للصفر بينهما.
+    var barDone: Int
+    var barTotal: Int
+    /// true أثناء تقسيم الملفات لصفحات مفردة، وfalse أثناء تصييرها.
+    var preparing: Bool
+}
+
+/// صفحة واحدة من ملف أصلي، بموضعها فيه لعرض التقدم وإعادة
+/// تجميع النتيجة على مستوى الملفات الأصلية.
+private struct PDFImportPageRef {
+    let fileIndex: Int
+    let pageIndex: Int
+    /// صفحات الملف التي ستُستورد (بسقف ٥٠٠ للملف كما في الجلسة).
+    let pageTotal: Int
+    let fileName: String
+}
+
+private struct PDFImportPageKey: Hashable {
+    let fileIndex: Int
+    let pageIndex: Int
+}
+
+private struct PDFImportFileFailure {
+    let fileIndex: Int
+    let failure: EditorSession.PDFInsertionFailure
+}
+
+/// حصيلة التقسيم: ملفات مؤقتة من صفحة واحدة بترتيب الاختيار
+/// والصفحات، وما فشل أو اقتُطع قبل أي تصيير.
+private struct PDFImportPreparation {
+    var pageURLs: [URL] = []
+    var pageRefs: [PDFImportPageRef] = []
+    var failures: [PDFImportFileFailure] = []
+    /// ملفات تجاوزت سقف ٥٠٠ صفحة للملف الواحد.
+    var truncatedFileIndices: Set<Int> = []
+    /// اسم العرض لكل ملف أصلي بترتيب الاختيار.
+    var displayNames: [String] = []
+    var directory: URL?
+    var cancelled = false
+}
+
+/// يقسّم ملفات PDF المختارة إلى ملفات مؤقتة من صفحة واحدة
+/// خارج الخيط الرئيسي، مع فحص الإلغاء قبل كل صفحة فيتوقف
+/// التقسيم نفسه فوراً أيضاً. الفحص المسبق (تالف/محمي/فارغ)
+/// وسقف ٥٠٠ صفحة للملف يطابقان سلوك استيراد الجلسة القائم،
+/// والسقف الإجمالي والإدراج الذرّي يبقيان على الجلسة.
+private enum PDFImportPreparer {
+    /// سقف صفحات الملف الواحد نفسه في تصيير الجلسة.
+    private static let maximumPagesPerFile = 500
+
+    static func displayName(for url: URL) -> String {
+        let trimmed = url.deletingPathExtension().lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "PDF مستورد" : trimmed
+    }
+
+    static func cleanUp(_ preparation: PDFImportPreparation) {
+        guard let directory = preparation.directory else { return }
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    /// يستخرج (الملف، الصفحة) من اسم ملف مؤقت مشفّر بصيغة
+    /// «الاسم__cbimp__رقم الملف__رقم الصفحة» كما يعود في
+    /// فشل/اقتطاع نتيجة الجلسة.
+    static func pageKey(fromEncodedName name: String) -> PDFImportPageKey? {
+        let parts = name.components(separatedBy: "__")
+        guard parts.count >= 4,
+              parts[parts.count - 3] == "cbimp",
+              let fileIndex = Int(parts[parts.count - 2]),
+              let pageIndex = Int(parts[parts.count - 1]) else { return nil }
+        return PDFImportPageKey(fileIndex: fileIndex, pageIndex: pageIndex)
+    }
+
+    private static func temporaryFileName(base: String, fileIndex: Int, pageIndex: Int) -> String {
+        var sanitized = base
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if sanitized.isEmpty { sanitized = "PDF" }
+        sanitized = String(sanitized.prefix(60))
+        return "\(sanitized)__cbimp__\(fileIndex)__\(pageIndex).pdf"
+    }
+
+    /// فحص ملف واحد بلا تصيير: عدد صفحاته أو سبب رفضه،
+    /// بنفس أسباب الجلسة حرفياً.
+    private static func inspect(_ url: URL) -> (pageCount: Int, failureReason: String?) {
+        let shouldStopAccessing = url.startAccessingSecurityScopedResource()
+        defer { if shouldStopAccessing { url.stopAccessingSecurityScopedResource() } }
+        guard let document = PDFDocument(url: url) else {
+            return (0, "ملف تالف أو غير مقروء")
+        }
+        if document.isLocked { return (0, "محمي بكلمة مرور") }
+        guard document.pageCount > 0 else { return (0, "لا يحتوي أي صفحة") }
+        return (document.pageCount, nil)
+    }
+
+    /// يكتب صفحة واحدة ملفاً مؤقتاً مستقلاً بأصلها المتجهي،
+    /// كما تحفظ الجلسة أصل كل صفحة مستوردة.
+    private static func writeSinglePage(_ document: PDFDocument, pageIndex: Int,
+                                        to destination: URL) -> Bool {
+        autoreleasepool {
+            guard let page = document.page(at: pageIndex) else { return false }
+            let single = PDFDocument()
+            single.insert(page, at: 0)
+            guard let data = single.dataRepresentation() else { return false }
+            do {
+                try data.write(to: destination)
+                return true
+            } catch {
+                return false
+            }
+        }
+    }
+
+    nonisolated static func prepare(
+        urls: [URL],
+        progress: @MainActor (PDFImportProgress) -> Void
+    ) async -> PDFImportPreparation {
+        var preparation = PDFImportPreparation()
+        preparation.displayNames = urls.map { displayName(for: $0) }
+
+        // فحص كل الملفات أولاً حتى يُعرف مجموع الصفحات قبل
+        // بدء العمل، فيكون شريط التقدم صادقاً من أول صفحة.
+        var pageCounts: [Int] = []
+        for (fileIndex, url) in urls.enumerated() {
+            if Task.isCancelled {
+                preparation.cancelled = true
+                return preparation
+            }
+            await progress(PDFImportProgress(
+                fileCurrent: fileIndex + 1, fileTotal: urls.count,
+                fileName: url.lastPathComponent,
+                pageCurrent: 0, pageTotal: 0,
+                pagesDone: 0, pagesTotal: 0,
+                barDone: 0, barTotal: 1, preparing: true))
+            let inspection = inspect(url)
+            if let reason = inspection.failureReason {
+                preparation.failures.append(PDFImportFileFailure(
+                    fileIndex: fileIndex,
+                    failure: EditorSession.PDFInsertionFailure(
+                        fileName: preparation.displayNames[fileIndex],
+                        reason: reason)))
+                pageCounts.append(0)
+            } else {
+                pageCounts.append(inspection.pageCount)
+                if inspection.pageCount > maximumPagesPerFile {
+                    preparation.truncatedFileIndices.insert(fileIndex)
+                }
+            }
+        }
+        let pagesTotal = pageCounts.reduce(0) { $0 + min($1, maximumPagesPerFile) }
+        guard pagesTotal > 0 else { return preparation }
+
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CivilBoardPDFImport-\(UUID().uuidString)",
+                                    isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true)
+        } catch {
+            preparation.failures = urls.indices.map { fileIndex in
+                PDFImportFileFailure(
+                    fileIndex: fileIndex,
+                    failure: EditorSession.PDFInsertionFailure(
+                        fileName: preparation.displayNames[fileIndex],
+                        reason: "تعذّر تجهيز الاستيراد"))
+            }
+            return preparation
+        }
+        preparation.directory = directory
+
+        var pagesDone = 0
+        for (fileIndex, url) in urls.enumerated() where pageCounts[fileIndex] > 0 {
+            let pageTotal = min(pageCounts[fileIndex], maximumPagesPerFile)
+            let shouldStopAccessing = url.startAccessingSecurityScopedResource()
+            let document = PDFDocument(url: url)
+            var writtenPages = 0
+            if let document {
+                for pageIndex in 0..<pageTotal {
+                    if Task.isCancelled {
+                        if shouldStopAccessing {
+                            url.stopAccessingSecurityScopedResource()
+                        }
+                        preparation.cancelled = true
+                        return preparation
+                    }
+                    await progress(PDFImportProgress(
+                        fileCurrent: fileIndex + 1, fileTotal: urls.count,
+                        fileName: url.lastPathComponent,
+                        pageCurrent: pageIndex + 1, pageTotal: pageTotal,
+                        pagesDone: pagesDone, pagesTotal: pagesTotal,
+                        barDone: pagesDone, barTotal: 2 * pagesTotal,
+                        preparing: true))
+                    let destination = directory.appendingPathComponent(
+                        temporaryFileName(base: preparation.displayNames[fileIndex],
+                                          fileIndex: fileIndex, pageIndex: pageIndex))
+                    // صفحة لا تُكتب تُتخطى وحدها كما تُتخطى صفحة
+                    // لا تُصيَّر داخل الملف الواحد عند الجلسة.
+                    if writeSinglePage(document, pageIndex: pageIndex, to: destination) {
+                        preparation.pageURLs.append(destination)
+                        preparation.pageRefs.append(PDFImportPageRef(
+                            fileIndex: fileIndex, pageIndex: pageIndex,
+                            pageTotal: pageTotal, fileName: url.lastPathComponent))
+                        writtenPages += 1
+                    }
+                    pagesDone += 1
+                }
+            }
+            if shouldStopAccessing { url.stopAccessingSecurityScopedResource() }
+            if writtenPages == 0 {
+                preparation.failures.append(PDFImportFileFailure(
+                    fileIndex: fileIndex,
+                    failure: EditorSession.PDFInsertionFailure(
+                        fileName: preparation.displayNames[fileIndex],
+                        reason: "ملف تالف أو غير مقروء")))
+                preparation.truncatedFileIndices.remove(fileIndex)
+            }
+        }
+        preparation.failures.sort { $0.fileIndex < $1.fileIndex }
+        return preparation
     }
 }

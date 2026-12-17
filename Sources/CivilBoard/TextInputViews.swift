@@ -1,6 +1,13 @@
 import SwiftUI
 import UIKit
 
+extension Notification.Name {
+    /// تحرّك مؤشر/تحديد حقل نص الصفحة أو تغيّر نصه: شريط تنسيق
+    /// الكيبورد يعيد قراءة اتجاه ومحاذاة فقرة المؤشر لتظليلهما.
+    static let civilBoardParagraphStateChanged =
+        Notification.Name("CivilBoard.ParagraphStateChanged")
+}
+
 // MARK: - Custom TextField & TextView
 
 struct CustomUITextField: UIViewRepresentable {
@@ -114,8 +121,12 @@ struct CustomUITextView: UIViewRepresentable {
         func textViewDidChangeSelection(_ textView: UITextView) {
             (textView as? CustomTextView)?.snapSelectionOutOfEquations()
             (textView as? CustomTextView)?.refreshTypingAttributes()
+            NotificationCenter.default.post(
+                name: .civilBoardParagraphStateChanged, object: textView)
         }
         func textViewDidChange(_ textView: UITextView) {
+            NotificationCenter.default.post(
+                name: .civilBoardParagraphStateChanged, object: textView)
             let current: String = textView.text ?? ""
             let previous: String = parent.text
             if current.elementsEqual(previous) { return }

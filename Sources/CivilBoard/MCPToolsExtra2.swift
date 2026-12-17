@@ -64,34 +64,36 @@ extension MCPTools {
                 while t.cells[row].count <= col { t.cells[row].append("") }
                 t.cells[row][col] = text
             }
+        // الإدراج/الحذف عبر دوال النموذج حتى تُزاح صور الخلايا
+        // وأنماط فقراتها وألوانها مع صفوفها/أعمدتها، لا أن
+        // يقصّها normalizeCells من الأخير فتنتقل لخلايا أخرى.
         case "add_table_row":
             return try editTable { t in
-                let at = min(max(intArg(args, "row") ?? t.cells.count, 0), t.cells.count)
-                t.cells.insert(Array(repeating: "", count: t.columnCount), at: at)
+                t.insertTableRow(at: intArg(args, "row") ?? t.cells.count)
             }
         case "remove_table_row":
             return try editTable { t in
-                let row = intArg(args, "row") ?? (t.cells.count - 1)
-                if t.cells.count > 1, t.cells.indices.contains(row) { t.cells.remove(at: row) }
+                t.removeTableRow(at: intArg(args, "row") ?? (t.cells.count - 1))
             }
         case "add_table_column":
             return try editTable { t in
-                let at = min(max(intArg(args, "col") ?? t.columnCount, 0), t.columnCount)
-                for r in t.cells.indices { t.cells[r].insert("", at: min(at, t.cells[r].count)) }
+                t.insertTableColumn(at: intArg(args, "col") ?? t.columnCount)
             }
         case "remove_table_column":
             return try editTable { t in
-                let col = intArg(args, "col") ?? (t.columnCount - 1)
-                if t.columnCount > 1 {
-                    for r in t.cells.indices where t.cells[r].indices.contains(col) { t.cells[r].remove(at: col) }
-                }
+                t.removeTableColumn(at: intArg(args, "col") ?? (t.columnCount - 1))
             }
         case "set_table_style":
             return try editTable { t in
                 if let s = intArg(args, "style") { t.style = min(max(s, 0), 3) }
                 if let f = doubleArg(args, "fontSize") { t.fontSize = CGFloat(min(max(f, 6), 48)) }
                 if let s = doubleArg(args, "lineSpacing") { t.lineSpacing = CGFloat(min(max(s, 0.8), 3)) }
-                if let c = stringArg(args, "textColorHex") ?? stringArg(args, "colorHex") { t.textColorHex = c }
+                if let c = stringArg(args, "textColorHex") ?? stringArg(args, "colorHex") {
+                    // لون الجدول كله يلغي ألوان الخلايا المفردة
+                    // وإلا بقيت فوقه وبدا بلا أثر عليها.
+                    t.textColorHex = c
+                    t.cellTextColorHexes = nil
+                }
             }
         case "fit_table_margins":
             let i = try tableIndex()

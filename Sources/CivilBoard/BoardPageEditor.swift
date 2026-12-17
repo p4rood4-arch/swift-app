@@ -155,6 +155,10 @@ struct BoardPageEditor: View {
     @State private var editingCellRow = 0
     @State private var editingCellCol = 0
     @State private var cellDraft = ""
+    /// آخر نص مسودة حُسبت أنماط فقراته: يميّز كتابة المستخدم من
+    /// تعيين المسودة برمجياً عند فتح خلية/التنقل بين الخلايا، فلا
+    /// تُزاح الأنماط عند مجرد الانتقال لخلية أخرى.
+    @State private var cellDraftAccountedText = ""
     @State private var cellEditBeforeExtras: PageExtras?
     
     private let horizontalPagePadding: CGFloat = 0
@@ -190,9 +194,19 @@ struct BoardPageEditor: View {
         }
         .ignoresSafeArea(.container, edges: .top)
         .onChange(of: cellDraft) { _, newValue in
-            if let tableID = editingCellTableID {
-                session.updateTableCellLive(tableID: tableID, row: editingCellRow, col: editingCellCol, text: newValue, documentID: documentID, pageIndex: pageIndex)
+            guard let tableID = editingCellTableID,
+                  newValue != cellDraftAccountedText else { return }
+            // أنماط فقرات الخلية تُزاح مع النص نفسه (Enter يرث
+            // اتجاه ومحاذاة سابقه) وتُحفظ حياً مثل النص، ولقطة
+            // التراجع الواحدة عند الإنهاء تشملهما معاً.
+            let oldValue = cellDraftAccountedText
+            cellDraftAccountedText = newValue
+            mutateEditingCellParagraphStyles { styles in
+                ParagraphStyle.adjusted(styles, from: oldValue,
+                                        to: newValue,
+                                        defaultAlignment: .center)
             }
+            session.updateTableCellLive(tableID: tableID, row: editingCellRow, col: editingCellCol, text: newValue, documentID: documentID, pageIndex: pageIndex)
         }
         .sheet(item: $capturedImage) { captured in CapturedImageSheet(captured: captured) { capturedImage = nil } }
         .onAppear { normalizePageIndex(); lastDeleteSelectionRequest = deleteSelectionRequest; showMarginGuides = false; prefetchAdjacentPages() }
@@ -255,6 +269,7 @@ struct BoardPageEditor: View {
                     }
                     .padding(.horizontal, 14).padding(.vertical, 8)
                     .background(Color(uiColor: .secondarySystemBackground))
+                    cellParagraphStyleBar
                     GlobalKeyboardView(text: $cellDraft, title: "خلية الجدول", usesBindingOnly: true, showsFormatBar: false, fixedScreenSize: true) {
                         finishCellEditing()
                     }
@@ -263,6 +278,146 @@ struct BoardPageEditor: View {
             }
     }
     
+    /// جدول الخلية الجارية تحريرها كما هو محفوظ الآن.
+    private var editingCellTable: BoardTableObject? {
+        guard let tableID = editingCellTableID,
+              let document = session.document(documentID),
+              document.pages.indices.contains(pageIndex) else { return nil }
+        return document.pages[pageIndex].extras.tables
+            .first { $0.id == tableID }
+    }
+
+    /// فقرة موضع الكتابة: كيبورد الخلية يكتب عند نهاية النص
+    /// دائماً، فهي الفقرة الأخيرة (Enter ينشئ فقرة جديدة ترث
+    /// نمط سابقها ثم تُعدَّل من هنا قبل الكتابة فيها).
+    private var editingCellParagraphIndex: Int {
+        ParagraphStyle.paragraphCount(in: cellDraft) - 1
+    }
+
+    private var editingCellParagraphLine: String {
+        let source = cellDraft as NSString
+        let range = source.paragraphRange(
+            for: NSRange(location: source.length, length: 0))
+        return source.substring(with: range)
+    }
+
+    private var editingCellEffectiveStyle: ParagraphStyle {
+        let styles = editingCellTable?.paragraphStyles(
+            row: editingCellRow, col: editingCellCol) ?? []
+        let index = editingCellParagraphIndex
+        return TextFlow.effectiveParagraphStyle(
+            editingCellParagraphLine, arabic: true,
+            defaultAlignment: .center,
+            style: styles.indices.contains(index) ? styles[index] : nil)
+    }
+
+    /// يعدّل أنماط فقرات الخلية الجارية في المستند مباشرة ويحفظ،
+    /// مثل كتابة النص الحي: بلا لقطة تراجع لكل ضغطة، ولقطة
+    /// إنهاء التحرير الواحدة تشمل النص والأنماط معاً.
+    private func mutateEditingCellParagraphStyles(
+        _ mutate: ([ParagraphStyle]) -> [ParagraphStyle]
+    ) {
+        guard let tableID = editingCellTableID,
+              let di = session.documents.firstIndex(
+                where: { $0.id == documentID }),
+              session.documents[di].pages.indices.contains(pageIndex),
+              let ti = session.documents[di].pages[pageIndex]
+                .extras.tables.firstIndex(where: { $0.id == tableID })
+        else { return }
+        var table = session.documents[di].pages[pageIndex]
+            .extras.tables[ti]
+        let current = table.paragraphStyles(row: editingCellRow,
+                                            col: editingCellCol)
+        let updated = mutate(current)
+        guard updated != current else { return }
+        table.setCellParagraphStyles(updated, row: editingCellRow,
+                                     col: editingCellCol)
+        session.documents[di].pages[pageIndex].extras.tables[ti] = table
+        session.documents[di].modifiedAt = Date()
+        session.scheduleSave()
+    }
+
+    /// شريط سفلي لاتجاه ومحاذاة سطر الكتابة وحده داخل الخلية:
+    /// تغييره لا يمسّ بقية أسطر الخلية ولا بقية الخلايا.
+    private var cellParagraphStyleBar: some View {
+        let effective = editingCellEffectiveStyle
+        let index = editingCellParagraphIndex
+        return HStack(spacing: 8) {
+            Text("سطر \(index + 1)")
+                .font(.caption).foregroundStyle(.secondary)
+            cellStyleButton(title: "RTL",
+                            active: effective.rightToLeft == true) {
+                mutateEditingCellParagraphStyles { styles in
+                    ParagraphStyle.applyingDirection(
+                        rightToLeft: true, to: styles, paragraph: index,
+                        line: editingCellParagraphLine,
+                        defaultAlignment: .center)
+                }
+            }
+            cellStyleButton(title: "LTR",
+                            active: effective.rightToLeft == false) {
+                mutateEditingCellParagraphStyles { styles in
+                    ParagraphStyle.applyingDirection(
+                        rightToLeft: false, to: styles, paragraph: index,
+                        line: editingCellParagraphLine,
+                        defaultAlignment: .center)
+                }
+            }
+            Divider().frame(height: 22)
+            cellStyleButton(systemImage: "text.alignright",
+                            active: effective.alignment == .right) {
+                mutateEditingCellParagraphStyles {
+                    ParagraphStyle.applying(alignment: .right, to: $0,
+                                            paragraph: index)
+                }
+            }
+            cellStyleButton(systemImage: "text.aligncenter",
+                            active: effective.alignment == .center) {
+                mutateEditingCellParagraphStyles {
+                    ParagraphStyle.applying(alignment: .center, to: $0,
+                                            paragraph: index)
+                }
+            }
+            cellStyleButton(systemImage: "text.alignleft",
+                            active: effective.alignment == .left) {
+                mutateEditingCellParagraphStyles {
+                    ParagraphStyle.applying(alignment: .left, to: $0,
+                                            paragraph: index)
+                }
+            }
+            cellStyleButton(systemImage: "text.justify",
+                            active: effective.alignment == .justified) {
+                mutateEditingCellParagraphStyles {
+                    ParagraphStyle.applying(alignment: .justified, to: $0,
+                                            paragraph: index)
+                }
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 14).padding(.vertical, 6)
+        .background(Color(uiColor: .secondarySystemBackground))
+    }
+
+    private func cellStyleButton(title: String? = nil,
+                                 systemImage: String? = nil,
+                                 active: Bool,
+                                 action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Group {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                } else {
+                    Text(title ?? "").font(.caption.bold())
+                }
+            }
+            .frame(minWidth: 40, minHeight: 32)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.bordered)
+        .tint(active ? PagesTheme.accent : Color.secondary)
+        .accessibilityLabel(title ?? systemImage ?? "")
+    }
+
     private func beginCellEditing(table: BoardTableObject, row: Int, col: Int, page: BoardPageData) {
         guard editingTable == nil else { return }
         if activeTextId != nil { onDoneEditing?() }
@@ -275,6 +430,7 @@ struct BoardPageEditor: View {
         editingCellRow = row
         editingCellCol = col
         cellDraft = (row >= 0 && col >= 0 && row < table.cells.count && col < table.cells[row].count) ? table.cells[row][col] : ""
+        cellDraftAccountedText = cellDraft
     }
 
     private func finishCellEditing() {
@@ -285,6 +441,7 @@ struct BoardPageEditor: View {
         editingCellTableID = nil
         cellEditBeforeExtras = nil
         cellDraft = ""
+        cellDraftAccountedText = ""
     }
 
     /// التنقل بين خلايا الجدول أثناء الكتابة (التالي يلف لبداية الصف التالي).
@@ -305,6 +462,7 @@ struct BoardPageEditor: View {
         editingCellCol = next % cols
         let r = editingCellRow, c = editingCellCol
         cellDraft = (r >= 0 && c >= 0 && r < table.cells.count && c < table.cells[r].count) ? table.cells[r][c] : ""
+        cellDraftAccountedText = cellDraft
     }
 
     /// زر X أحمر واضح لحذف شكل مباشرة بمنطقة لمس 44×44 (قابل للتراجع).
@@ -2852,6 +3010,119 @@ struct BoardShapeView: View {
     }
 }
 
+/// رسم نص خلية جدول فقرةً فقرة باتجاه ومحاذاة مستقلين لكل سطر
+/// (بما فيه الضبط الكامل واتجاه أساس الفقرة للمختلط عربي/إنجليزي،
+/// وهو ما لا يوفّره SwiftUI Text). العرض وPDF يرسمان BoardTableView
+/// نفسه فالنتيجة واحدة. إن تجاوز النص ارتفاع الخلية صغُر الخط
+/// تدريجياً حتى ٠٫٤٥ كما كان minimumScaleFactor يفعل، ثم يُقصّ.
+private struct TableCellTextLabel: UIViewRepresentable {
+    let attributed: NSAttributedString
+    /// بصمة الأنماط/الخط/اللون: تغيير المحاذاة وحدها بنفس النص
+    /// والأبعاد يجب أن يعيد الرسم، فلا يكفي النص مفتاحاً للتخزين.
+    let styleKey: String
+    let width: CGFloat
+    let maxHeight: CGFloat
+
+    final class Coordinator {
+        var key = ""
+        var fitted = NSAttributedString()
+        var fittedHeight: CGFloat = 0
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UILabel {
+        let label = UILabel()
+        label.numberOfLines = 0
+        label.lineBreakMode = .byWordWrapping
+        label.backgroundColor = .clear
+        label.isUserInteractionEnabled = false
+        return label
+    }
+
+    func updateUIView(_ label: UILabel, context: Context) {
+        let fitted = fittedText(context: context)
+        if label.attributedText != fitted.text {
+            label.attributedText = fitted.text
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UILabel,
+                      context: Context) -> CGSize? {
+        let fitted = fittedText(context: context)
+        return CGSize(width: width, height: fitted.height)
+    }
+
+    /// النص بعد التصغير اللازم ليناسب ارتفاع الخلية، مع تخزين
+    /// مؤقت بمفتاح المحتوى والأبعاد حتى لا يُقاس عند كل رسم.
+    private func fittedText(context: Context)
+        -> (text: NSAttributedString, height: CGFloat) {
+        let coordinator = context.coordinator
+        let key = "\(attributed.string)|\(styleKey)|"
+            + "\(Int(width.rounded()))x\(Int(maxHeight.rounded()))"
+        if coordinator.key == key {
+            return (coordinator.fitted, coordinator.fittedHeight)
+        }
+        var scale: CGFloat = 1
+        var text = attributed
+        var height = measuredHeight(text)
+        if height > maxHeight, maxHeight > 1 {
+            // بحث ثنائي عن أكبر معامل تصغير يناسب الارتفاع.
+            var low: CGFloat = 0.45
+            var high: CGFloat = 1
+            for _ in 0..<7 {
+                let mid = (low + high) / 2
+                if measuredHeight(scaled(attributed, by: mid)) <= maxHeight {
+                    low = mid
+                } else {
+                    high = mid
+                }
+            }
+            scale = low
+            text = scaled(attributed, by: scale)
+            height = measuredHeight(text)
+        }
+        coordinator.key = key
+        coordinator.fitted = text
+        coordinator.fittedHeight = height
+        return (text, height)
+    }
+
+    private func measuredHeight(_ text: NSAttributedString) -> CGFloat {
+        guard text.length > 0 else { return 0 }
+        let rect = text.boundingRect(
+            with: CGSize(width: max(width, 1),
+                         height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            context: nil)
+        return rect.height.isFinite ? ceil(rect.height) : 0
+    }
+
+    private func scaled(_ text: NSAttributedString,
+                        by scale: CGFloat) -> NSAttributedString {
+        guard scale < 1 else { return text }
+        let result = NSMutableAttributedString(attributedString: text)
+        let full = NSRange(location: 0, length: result.length)
+        result.enumerateAttribute(.font, in: full) { value, range, _ in
+            if let font = value as? UIFont {
+                result.addAttribute(
+                    .font,
+                    value: font.withSize(max(font.pointSize * scale, 1)),
+                    range: range)
+            }
+        }
+        result.enumerateAttribute(.paragraphStyle, in: full) { value, range, _ in
+            if let style = (value as? NSParagraphStyle)?.mutableCopy()
+                as? NSMutableParagraphStyle {
+                style.minimumLineHeight *= scale
+                style.maximumLineHeight *= scale
+                result.addAttribute(.paragraphStyle, value: style,
+                                    range: range)
+            }
+        }
+        return result
+    }
+}
+
 struct BoardTableView: View {
     let table: BoardTableObject
     var editingRow: Int? = nil
@@ -2904,18 +3175,34 @@ struct BoardTableView: View {
         let isEditing: Bool = editingRow == row && editingCol == col
         let below: String = isEditing ? editingDraft + "▏" : cellText(row: row, col: col)
         let cellImage: BoardTableCellImage? = table.cellImage(row: row, col: col)
+        // لون الخلية وحدها إن وُجد، وإلا لون الجدول كله
+        // (textColor الممرَّر). PDF/التصدير يرسمان هذا العرض
+        // نفسه بـ ImageRenderer فيتبعان لون كل خلية تلقائياً.
+        let cellColor: Color = table.cellTextColorHex(row: row, col: col)
+            .flatMap { UIColor(hex: $0) }
+            .map { Color(uiColor: $0) } ?? textColor
         let background: Color = isEditing ? PagesTheme.selection.opacity(0.14) : Color.white
         let borderColor: Color = isEditing ? PagesTheme.selection : Color.gray.opacity(0.55)
         let borderWidth: CGFloat = isEditing ? 2 : 0.5
+        // مساحة النص داخل حشوة الخلية؛ كل فقرة تُرسم باتجاهها
+        // ومحاذاتها المستقلين (فوق الصورة وتحتها على حد سواء).
+        let textWidth = max(width - 8, 1)
+        let textHeight = max(height - 6, 1)
         return VStack(spacing: 4) {
             if let cellImage {
                 if !cellImage.textAbove.isEmpty {
-                    cellLabel(cellImage.textAbove, textColor: textColor, bold: false)
+                    cellLabel(cellImage.textAbove, textColor: cellColor,
+                              bold: false,
+                              styles: cellImage.textAboveParagraphStyles ?? [],
+                              width: textWidth, maxHeight: textHeight)
                 }
                 cellImageView(cellImage, cellWidth: width, cellHeight: height)
             }
             if !below.isEmpty || cellImage == nil {
-                cellLabel(below, textColor: textColor, bold: isBoldCell(row: row, col: col))
+                cellLabel(below, textColor: cellColor,
+                          bold: isBoldCell(row: row, col: col),
+                          styles: table.paragraphStyles(row: row, col: col),
+                          width: textWidth, maxHeight: textHeight)
             }
         }
         .padding(.horizontal, 4)
@@ -2933,13 +3220,26 @@ struct BoardTableView: View {
         return table.cells[row][col]
     }
 
-    private func cellLabel(_ value: String, textColor: Color, bold: Bool) -> some View {
-        Text(value)
-            .font(.system(size: table.fontSize, weight: bold ? .bold : .regular))
-            .foregroundStyle(textColor)
-            .lineSpacing(table.fontSize * (table.lineSpacing - 1))
-            .multilineTextAlignment(.center)
-            .minimumScaleFactor(0.45)
+    private func cellLabel(_ value: String, textColor: Color, bold: Bool,
+                           styles: [ParagraphStyle],
+                           width: CGFloat, maxHeight: CGFloat) -> some View {
+        let attributed = TextFlow.tableCellAttributed(
+            value,
+            font: .systemFont(ofSize: table.fontSize,
+                              weight: bold ? .bold : .regular),
+            lineSpacing: table.lineSpacing, color: UIColor(textColor),
+            paragraphStyles: styles)
+        let styleKey = styles.map {
+            "\($0.alignment?.rawValue ?? "-")/"
+                + "\($0.rightToLeft.map { $0 ? "rtl" : "ltr" } ?? "-")"
+        }.joined(separator: ",")
+            + "|\(table.fontSize)|\(table.lineSpacing)|\(bold)"
+            // لون هذه الخلية فعلياً (لا لون الجدول كله): تغيير
+            // لون خلية وحدها يجب أن يعيد رسمها وحدها.
+            + "|\(UIColor(textColor).hexString)"
+        return TableCellTextLabel(attributed: attributed,
+                                  styleKey: styleKey,
+                                  width: width, maxHeight: maxHeight)
     }
 
     /// الصورة تأخذ مساحتها داخل الخلية بين النصين، وتصغر عند الحاجة
@@ -3069,6 +3369,7 @@ struct BoardTableEditorView: View {
                         Slider(value: $table.lineSpacing, in: 1.0...2.5, step: 0.25)
                     }
                     cellImageSection
+                    cellParagraphStylesSection
                     HStack(spacing: 10) {
                         Button { addRow() } label: { Label("صف +", systemImage: "plus") }
                         Button { removeRow() } label: { Label("صف −", systemImage: "minus") }
@@ -3087,10 +3388,13 @@ struct BoardTableEditorView: View {
                     }
                     .buttonStyle(.bordered)
                     Menu {
-                        Button("أسود") { table.textColorHex = UIColor.black.hexString }
-                        Button("أحمر") { table.textColorHex = UIColor.systemRed.hexString }
-                        Button("أزرق") { table.textColorHex = UIColor.systemBlue.hexString }
-                        Button("أخضر") { table.textColorHex = UIColor.systemGreen.hexString }
+                        // لون الجدول كله يلغي ألوان الخلايا المفردة،
+                        // وإلا بقيت خلية ملوّنة وحدها فوق اختياره
+                        // وبدا الزر بلا أثر عليها.
+                        Button("أسود") { setWholeTableColor(UIColor.black) }
+                        Button("أحمر") { setWholeTableColor(UIColor.systemRed) }
+                        Button("أزرق") { setWholeTableColor(UIColor.systemBlue) }
+                        Button("أخضر") { setWholeTableColor(UIColor.systemGreen) }
                     } label: {
                         Label("لون نص الجدول", systemImage: "paintpalette")
                     }
@@ -3098,10 +3402,11 @@ struct BoardTableEditorView: View {
                         HStack(spacing: 8) {
                             Text("\(row + 1)").font(.caption).foregroundStyle(.secondary).frame(width: 22)
                             ForEach(0..<table.columnCount, id: \.self) { col in
-                                TextField(columnLetter(col), text: cellBinding(row: row, col: col))
+                                TextField(columnLetter(col), text: cellBinding(row: row, col: col), axis: .vertical)
                                     .textFieldStyle(.roundedBorder)
                                     .font(.system(size: table.fontSize))
                                     .multilineTextAlignment(.center)
+                                    .lineLimit(1...4)
                             }
                         }
                     }
@@ -3187,12 +3492,14 @@ struct BoardTableEditorView: View {
                 Text(cellImageError).font(.footnote).foregroundStyle(.red)
             }
             if selectedCellImage != nil {
-                TextField("نص فوق الصورة", text: textAboveBinding)
+                TextField("نص فوق الصورة", text: textAboveBinding, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: table.fontSize))
-                TextField("نص تحت الصورة", text: cellBinding(row: selectedRow, col: selectedCol))
+                    .lineLimit(1...4)
+                TextField("نص تحت الصورة", text: cellBinding(row: selectedRow, col: selectedCol), axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: table.fontSize))
+                    .lineLimit(1...4)
                 HStack(spacing: 12) {
                     Text("حجم الصورة")
                     Slider(value: imageWidthBinding, in: 0.3...1.0, step: 0.05)
@@ -3201,12 +3508,134 @@ struct BoardTableEditorView: View {
         }
     }
 
+    // MARK: اتجاه ومحاذاة كل سطر داخل الخلية المحددة
+
+    /// لكل فقرة في الخلية المحددة (نص فوق الصورة إن وجدت، ثم نص
+    /// الخلية تحتها) أزرار اتجاه ومحاذاة مستقلة: تغيير سطر لا
+    /// يمسّ بقية الأسطر. Enter في حقول النص ينشئ سطراً جديداً
+    /// يرث اتجاه ومحاذاة سابقه.
+    @ViewBuilder private var cellParagraphStylesSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("اتجاه ومحاذاة أسطر الخلية (صف \(selectedRow + 1) · عمود \(columnLetter(selectedCol)))")
+                .font(.headline)
+            Text("كل سطر مستقل: اختر RTL أو LTR ومحاذاته وحده. الأسطر بلا اختيار تبقى وسطاً باتجاه أول حرف فيها.")
+                .font(.footnote).foregroundStyle(.secondary)
+            if let image = selectedCellImage, !image.textAbove.isEmpty {
+                Text("نص فوق الصورة").font(.subheadline.bold())
+                paragraphStyleRows(
+                    text: image.textAbove,
+                    styles: image.textAboveParagraphStyles ?? []
+                ) { updated in
+                    var copy = image
+                    copy.textAboveParagraphStyles = updated.isEmpty
+                        ? nil : updated
+                    table.setCellImage(copy, row: selectedRow,
+                                       col: selectedCol)
+                }
+            }
+            if selectedCellImage != nil {
+                Text("نص تحت الصورة").font(.subheadline.bold())
+            }
+            paragraphStyleRows(
+                text: cellBinding(row: selectedRow, col: selectedCol)
+                    .wrappedValue,
+                styles: table.paragraphStyles(row: selectedRow,
+                                              col: selectedCol)
+            ) { updated in
+                table.setCellParagraphStyles(updated, row: selectedRow,
+                                             col: selectedCol)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func paragraphStyleRows(
+        text: String, styles: [ParagraphStyle],
+        onChange: @escaping ([ParagraphStyle]) -> Void
+    ) -> some View {
+        let lines = text.components(separatedBy: "\n")
+        ForEach(lines.indices, id: \.self) { index in
+            let line = lines[index]
+            let effective = TextFlow.effectiveParagraphStyle(
+                line, arabic: true, defaultAlignment: .center,
+                style: styles.indices.contains(index) ? styles[index] : nil)
+            HStack(spacing: 8) {
+                Text("سطر \(index + 1)")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .frame(width: 44, alignment: .leading)
+                Text(line.isEmpty ? "—" : line)
+                    .font(.caption).lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                editorStyleButton(title: "RTL",
+                                  active: effective.rightToLeft == true) {
+                    onChange(ParagraphStyle.applyingDirection(
+                        rightToLeft: true, to: styles, paragraph: index,
+                        line: line, defaultAlignment: .center))
+                }
+                editorStyleButton(title: "LTR",
+                                  active: effective.rightToLeft == false) {
+                    onChange(ParagraphStyle.applyingDirection(
+                        rightToLeft: false, to: styles, paragraph: index,
+                        line: line, defaultAlignment: .center))
+                }
+                editorStyleButton(systemImage: "text.alignright",
+                                  active: effective.alignment == .right) {
+                    onChange(ParagraphStyle.applying(
+                        alignment: .right, to: styles, paragraph: index))
+                }
+                editorStyleButton(systemImage: "text.aligncenter",
+                                  active: effective.alignment == .center) {
+                    onChange(ParagraphStyle.applying(
+                        alignment: .center, to: styles, paragraph: index))
+                }
+                editorStyleButton(systemImage: "text.alignleft",
+                                  active: effective.alignment == .left) {
+                    onChange(ParagraphStyle.applying(
+                        alignment: .left, to: styles, paragraph: index))
+                }
+                editorStyleButton(systemImage: "text.justify",
+                                  active: effective.alignment == .justified) {
+                    onChange(ParagraphStyle.applying(
+                        alignment: .justified, to: styles, paragraph: index))
+                }
+            }
+        }
+    }
+
+    private func editorStyleButton(title: String? = nil,
+                                   systemImage: String? = nil,
+                                   active: Bool,
+                                   action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Group {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                } else {
+                    Text(title ?? "").font(.caption.bold())
+                }
+            }
+            .frame(minWidth: 38, minHeight: 30)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.bordered)
+        .tint(active ? PagesTheme.accent : Color.secondary)
+        .accessibilityLabel(title ?? systemImage ?? "")
+    }
+
     private var textAboveBinding: Binding<String> {
         Binding(
             get: { selectedCellImage?.textAbove ?? "" },
             set: { newValue in
                 guard var image = selectedCellImage else { return }
+                // أنماط فقرات نص فوق الصورة تُزاح مع تعديله،
+                // وEnter يرث اتجاه ومحاذاة سابقه.
+                let adjusted = ParagraphStyle.adjusted(
+                    image.textAboveParagraphStyles ?? [],
+                    from: image.textAbove, to: newValue,
+                    defaultAlignment: .center)
                 image.textAbove = newValue
+                image.textAboveParagraphStyles = adjusted.isEmpty
+                    ? nil : adjusted
                 table.setCellImage(image, row: selectedRow, col: selectedCol)
             }
         )
@@ -3228,6 +3657,11 @@ struct BoardTableEditorView: View {
         BoardTableFormatPreferences.save(fontSize: table.fontSize, lineSpacing: table.lineSpacing)
     }
 
+    private func setWholeTableColor(_ color: UIColor) {
+        table.textColorHex = color.hexString
+        table.cellTextColorHexes = nil
+    }
+
     private func insertCellImage(_ uiImage: UIImage) {
         guard let saved = BoardTableImageStore.save(uiImage) else {
             cellImageError = "تعذّر حفظ الصورة داخل الخلية."
@@ -3238,7 +3672,8 @@ struct BoardTableEditorView: View {
         let image = BoardTableCellImage(fileName: saved.fileName,
                                         aspectRatio: saved.aspectRatio,
                                         widthFraction: previous?.widthFraction ?? 0.92,
-                                        textAbove: previous?.textAbove ?? "")
+                                        textAbove: previous?.textAbove ?? "",
+                                        textAboveParagraphStyles: previous?.textAboveParagraphStyles)
         table.setCellImage(image, row: selectedRow, col: selectedCol)
         growRowForImage(row: selectedRow, col: selectedCol)
     }
@@ -3251,6 +3686,21 @@ struct BoardTableEditorView: View {
             if selectedRow >= 0, selectedCol >= 0, selectedRow < table.cells.count, selectedCol < table.cells[selectedRow].count {
                 let below = table.cells[selectedRow][selectedCol]
                 table.cells[selectedRow][selectedCol] = below.isEmpty ? image.textAbove : image.textAbove + "\n" + below
+                // أنماط فقرات النصين تندمج بنفس ترتيب الدمج فلا
+                // يفقد أي سطر اتجاهه أو محاذاته بحذف الصورة.
+                let aboveStyles = image.textAboveParagraphStyles ?? []
+                let belowStyles = table.paragraphStyles(
+                    row: selectedRow, col: selectedCol)
+                let aboveCount = ParagraphStyle.paragraphCount(
+                    in: image.textAbove)
+                var merged = aboveStyles
+                if merged.count < aboveCount {
+                    merged += Array(repeating: ParagraphStyle(),
+                                    count: aboveCount - merged.count)
+                }
+                if !below.isEmpty { merged += belowStyles }
+                table.setCellParagraphStyles(merged, row: selectedRow,
+                                             col: selectedCol)
             }
         }
         table.setCellImage(nil, row: selectedRow, col: selectedCol)
@@ -3343,38 +3793,68 @@ struct BoardTableEditorView: View {
         if let last = body.last, last.first?.trimmingCharacters(in: .whitespaces) == "المجموع" {
             totalsRow = [last]; body.removeLast()
         }
-        // صور الخلايا تسافر مع صفوفها عند الترتيب.
-        var imageRows: [[BoardTableCellImage?]] = table.cellImages ?? []
+        // صور الخلايا وأنماط فقراتها وألوانها تسافر مع صفوفها عند
+        // الترتيب، فلا ينتقل اتجاه/محاذاة/لون سطر لخلية أخرى.
+        let cols = max(table.columnCount, 1)
+        var imageRows: [[BoardTableCellImage?]] = table.cellImages
+            ?? Array(repeating: Array<BoardTableCellImage?>(
+                repeating: nil, count: cols), count: body.count)
+        var styleRows: [[[ParagraphStyle]]] = table.cellParagraphStyles
+            ?? Array(repeating: Array(repeating: [ParagraphStyle](),
+                                      count: cols), count: body.count)
+        var colorRows: [[String?]] = table.cellTextColorHexes
+            ?? Array(repeating: Array<String?>(
+                repeating: nil, count: cols), count: body.count)
         var totalsImageRow: [[BoardTableCellImage?]] = []
+        var totalsStyleRow: [[[ParagraphStyle]]] = []
+        var totalsColorRow: [[String?]] = []
         if !totalsRow.isEmpty, imageRows.count == body.count + 1 {
             totalsImageRow = [imageRows[imageRows.count - 1]]
             imageRows.removeLast()
         }
-        if imageRows.count == body.count, table.cellImages != nil {
-            let paired = zip(body, imageRows).sorted { pairA, pairB in
-                let a = pairA.0
-                let b = pairB.0
-                let av = col < a.count ? a[col] : ""
-                let bv = col < b.count ? b[col] : ""
-                if let an = parseNumber(av), let bn = parseNumber(bv) {
-                    return ascending ? an < bn : an > bn
-                }
-                return ascending ? av < bv : av > bv
-            }
-            body = paired.map { $0.0 }
-            imageRows = paired.map { $0.1 }
-            table.cellImages = imageRows + totalsImageRow
-        } else {
-            body.sort { a, b in
+        if !totalsRow.isEmpty, styleRows.count == body.count + 1 {
+            totalsStyleRow = [styleRows[styleRows.count - 1]]
+            styleRows.removeLast()
+        }
+        if !totalsRow.isEmpty, colorRows.count == body.count + 1 {
+            totalsColorRow = [colorRows[colorRows.count - 1]]
+            colorRows.removeLast()
+        }
+        // شبكة ناقصة الأبعاد (ملف قديم/تالف) تُستكمل فارغة حتى
+        // يبقى الاقتران بالصفوف صحيحاً دائماً.
+        while imageRows.count < body.count {
+            imageRows.append(Array<BoardTableCellImage?>(
+                repeating: nil, count: cols))
+        }
+        while styleRows.count < body.count {
+            styleRows.append(Array(repeating: [ParagraphStyle](),
+                                   count: cols))
+        }
+        while colorRows.count < body.count {
+            colorRows.append(Array<String?>(repeating: nil, count: cols))
+        }
+        let paired = zip(body, zip(imageRows, zip(styleRows, colorRows)))
+            .sorted { pairA, pairB in
+            let a = pairA.0
+            let b = pairB.0
             let av = col < a.count ? a[col] : ""
             let bv = col < b.count ? b[col] : ""
             if let an = parseNumber(av), let bn = parseNumber(bv) {
                 return ascending ? an < bn : an > bn
             }
             return ascending ? av < bv : av > bv
-            }
         }
+        body = paired.map { $0.0 }
+        imageRows = paired.map { $0.1.0 }
+        styleRows = paired.map { $0.1.1.0 }
+        colorRows = paired.map { $0.1.1.1 }
         table.cells = body + totalsRow
+        let allImages = imageRows + totalsImageRow
+        table.cellImages = allImages.allSatisfy {
+            $0.allSatisfy { $0 == nil }
+        } ? nil : allImages
+        table.cellParagraphStyles = styleRows + totalsStyleRow
+        table.cellTextColorHexes = colorRows + totalsColorRow
         table.normalizeCells()
     }
 
@@ -3423,7 +3903,15 @@ struct BoardTableEditorView: View {
             set: { newValue in
                 table.normalizeCells()
                 if row >= 0 && col >= 0 && row < table.cells.count && col < table.cells[row].count {
+                    // أنماط فقرات الخلية تُزاح مع تعديل نصها من
+                    // المحرر أيضاً، وEnter يرث نمط سابقه.
+                    let adjusted = ParagraphStyle.adjusted(
+                        table.paragraphStyles(row: row, col: col),
+                        from: table.cells[row][col], to: newValue,
+                        defaultAlignment: .center)
                     table.cells[row][col] = newValue
+                    table.setCellParagraphStyles(adjusted, row: row,
+                                                 col: col)
                 }
             }
         )

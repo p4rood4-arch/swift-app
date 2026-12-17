@@ -1584,7 +1584,15 @@ final class EditorSession: ObservableObject {
     private func drawTexts(_ texts: [BoardText], lineSpacing: CGFloat, pageSize: BoardPageSize, in context: CGContext) {
         context.saveGState()
         context.clip(to: pageSize.rect)
-        for text in texts { text.draw(lineSpacing: lineSpacing) }
+        for text in texts {
+            // طبقة OCR الفوقية في التصدير كما على الشاشة تماماً:
+            // غطاء بلون الورق ثم النص الملوَّن فوق المطبوع.
+            if PrintedTextOverlay.isOverlay(text) {
+                PrintedTextOverlay.draw(text)
+            } else {
+                text.draw(lineSpacing: lineSpacing)
+            }
+        }
         context.restoreGState()
     }
     
