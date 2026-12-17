@@ -1,6 +1,7 @@
 import SwiftUI
 
 // Board icons are drawn with SwiftUI shapes so they match the Pages-style theme.
+// Icons stay vector-drawn at every size so toolbar glyphs remain crisp on iPad.
 
 // MARK: - Split screen icon
 
