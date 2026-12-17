@@ -1971,14 +1971,18 @@ struct BoardCanvasRepresentable: UIViewRepresentable {
         private func measuredCharacters(for textItem: BoardText) -> [(range: NSRange, rect: CGRect, arabic: Bool)] {
             let source = textItem.text as NSString
             guard source.length > 0, textItem.rect.width > 4 else { return [] }
-            let key = "\(source.length)|\(textItem.text.hashValue)|\(textItem.rect)|\(textItem.fontSize)|\(textItem.fontName ?? "")|\(textItem.isBold)|\(textItem.isItalic)|\(parent.lineSpacing)|\(textItem.alignment.rawValue)"
+            let paragraphKey = textItem.paragraphStyles.map {
+                "\($0.alignment?.rawValue ?? "-")/\($0.rightToLeft.map { $0 ? "rtl" : "ltr" } ?? "-")"
+            }.joined(separator: ",")
+            let key = "\(source.length)|\(textItem.text.hashValue)|\(textItem.rect)|\(textItem.fontSize)|\(textItem.fontName ?? "")|\(textItem.isBold)|\(textItem.isItalic)|\(parent.lineSpacing)|\(textItem.alignment.rawValue)|\(paragraphKey)"
             if let cached = wordRectCache[textItem.id], cached.key == key {
                 return cached.words
             }
             let styled = TextFlow.attributed(textItem.text, font: textItem.font,
                                              spacing: parent.lineSpacing, color: .black,
                                              arabic: textItem.isArabic,
-                                             alignment: textItem.textAlignment)
+                                             alignment: textItem.textAlignment,
+                                             paragraphStyles: textItem.paragraphStyles)
             let storage = NSTextStorage(attributedString: styled)
             let container = NSTextContainer(size: CGSize(width: textItem.rect.width,
                                                          height: .greatestFiniteMagnitude))

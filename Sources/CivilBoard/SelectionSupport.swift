@@ -136,6 +136,13 @@ struct RegionSelectionSummary: Equatable {
     var strokes = 0
     var textBoxes = 0
     var bodyLines = 0
+    /// أسطر محددة جزئياً داخل صناديق نص عائمة (محوَّلة/كيبورد).
+    var partialTextLines = 0
+    /// أسطر نص مطبوع (OCR الخلفية المستوردة) داخل التحديد.
+    /// لا تدخل total: المطبوع جزء من صورة الخلفية، يُترجم ويُنسخ
+    /// ولا يُنقل ولا يُلوَّن.
+    var printedLines = 0
+    var hasTableText = false
     var images = 0
     var shapes = 0
     var tables = 0
@@ -145,13 +152,19 @@ struct RegionSelectionSummary: Equatable {
     var singleImageID: UUID?
 
     var total: Int {
-        strokes + textBoxes + bodyLines + images + shapes + tables
-            + videos + highlights + anchors
+        strokes + textBoxes + bodyLines + partialTextLines + images
+            + shapes + tables + videos + highlights + anchors
     }
     var isEmpty: Bool { total == 0 }
     /// ما يمكن تلوينه: حبر/نص/شكل/جدول/هايلايتر (لا صورة/فيديو/مرساة).
     var hasColorable: Bool {
-        strokes + textBoxes + bodyLines + shapes + tables + highlights > 0
+        strokes + textBoxes + bodyLines + partialTextLines + shapes
+            + tables + highlights > 0
+    }
+    /// نص قابل للترجمة داخل التحديد: مطبوع/محوَّل/كيبورد/جسم/جدول.
+    var hasTranslatableText: Bool {
+        textBoxes + bodyLines + partialTextLines + printedLines > 0
+            || hasTableText
     }
 }
 
@@ -170,12 +183,19 @@ struct RegionSelectionContents {
     var bodyTextID: UUID?
     var bodyLineRanges: [NSRange] = []
     var bodyExtractedBox: BoardText?
+    /// أسطر محددة جزئياً داخل صناديق عائمة لم يغطِّ التحديد مركزها
+    /// ولا نصفها (صندوق محوَّل/كيبورد متعدد الأسطر حُدّد سطر منه):
+    /// مجالات الحروف لكل صندوق + صناديق مستخرجة جاهزة، فتعمل
+    /// الترجمة واللون والنقل والحذف والنسخ على الجزء المحدد وحده
+    /// كما تعمل على أسطر الجسم تماماً.
+    var partialTextLineRanges: [UUID: [NSRange]] = [:]
+    var partialExtractedBoxes: [BoardText] = []
 
     var isEmpty: Bool {
         strokeIndices.isEmpty && textIDs.isEmpty && imageIDs.isEmpty
             && shapeIDs.isEmpty && tableIDs.isEmpty && videoIDs.isEmpty
             && highlightIDs.isEmpty && anchorIDs.isEmpty
-            && bodyLineRanges.isEmpty
+            && bodyLineRanges.isEmpty && partialTextLineRanges.isEmpty
     }
 }
 
@@ -238,6 +258,12 @@ extension EditorSession {
         summary.videos = contents.videoIDs.count
         summary.highlights = contents.highlightIDs.count
         summary.anchors = contents.anchorIDs.count
+        summary.partialTextLines = contents.partialTextLineRanges.values
+            .reduce(0) { $0 + $1.count }
+        summary.printedLines = Self.printedTextPieces(
+            page: page, rect: rect).count
+        summary.hasTableText = !Self.tableTextPieces(
+            page: page, rect: rect).isEmpty
         summary.singleImageID = contents.imageIDs.count == 1
             ? contents.imageIDs.first : nil
         return summary
@@ -288,9 +314,22 @@ extension EditorSession {
                         body: text, lines: lines)
                 }
             } else if !text.text.trimmingCharacters(
-                        in: .whitespacesAndNewlines).isEmpty,
-                      isRegionSelected(itemRect: text.rect, by: rect) {
-                contents.textIDs.insert(text.id)
+                        in: .whitespacesAndNewlines).isEmpty {
+                if isRegionSelected(itemRect: text.rect, by: rect) {
+                    contents.textIDs.insert(text.id)
+                } else if rect.intersects(text.rect) {
+                    // صندوق عائم كبير حُدّد بعض أسطره فقط: الأسطر
+                    // البصرية المتقاطعة هي المحددة، لا الصندوق كله
+                    // ولا لا شيء (كان اللون والترجمة يفوّتانه كلياً).
+                    let lines = selectedBodyLines(
+                        body: text, page: page, rect: rect)
+                    if !lines.isEmpty {
+                        contents.partialTextLineRanges[text.id] =
+                            lines.map { $0.range }
+                        contents.partialExtractedBoxes.append(
+                            extractedBodyBox(body: text, lines: lines))
+                    }
+                }
             }
         }
         for image in page.extras.images
@@ -334,7 +373,8 @@ extension EditorSession {
         let storage = NSTextStorage(attributedString: TextFlow.attributed(
             body.text, font: body.font, spacing: page.lineSpacing,
             color: .black, arabic: body.isArabic,
-            alignment: body.textAlignment))
+            alignment: body.textAlignment,
+            paragraphStyles: body.paragraphStyles))
         let container = NSTextContainer(
             size: CGSize(width: max(body.rect.width, 1),
                          height: CGFloat.greatestFiniteMagnitude))
@@ -364,9 +404,74 @@ extension EditorSession {
                   overlap.height >= min(lineRect.height * 0.4, 8),
                   overlap.width >= min(12, lineRect.width * 0.25)
             else { return }
-            result.append((charRange, lineRect))
+            // تحديد جزء من السطر أفقياً (كلمة أو عبارة) يقصّ مجال
+            // الحروف لحدود كلمات، فلا يُلوَّن/يُترجم السطر كله.
+            // اتجاه الفقرة الصريح يسبق اتجاه أول حرف عند قصّ
+            // التحديد أفقياً، فيبقى القصّ على الكلمات نفسها.
+            let paragraphIndex = ParagraphStyle.paragraphIndex(
+                in: source, at: charRange.location)
+            let explicitDirection = body.paragraphStyles.indices
+                .contains(paragraphIndex)
+                ? body.paragraphStyles[paragraphIndex].rightToLeft : nil
+            if let clipped = Self.clippedLineRange(
+                source: source, range: charRange, lineRect: lineRect,
+                selection: rect,
+                rightToLeft: explicitDirection
+                    ?? TextFlow.isRightToLeft(lineText)
+                    ?? body.isArabic) {
+                result.append(clipped)
+            }
         }
         return result
+    }
+
+    /// قصّ مجال سطر بصري على الجزء الواقع داخل التحديد أفقياً،
+    /// بتقدير موضع الحروف تناسبياً ثم التوسيع لحدود الكلمات حتى
+    /// لا تنقطع كلمة. تغطية شبه كاملة للسطر تعني السطر كله كما كان.
+    static func clippedLineRange(
+        source: NSString, range: NSRange, lineRect: CGRect,
+        selection: CGRect, rightToLeft: Bool
+    ) -> (range: NSRange, rect: CGRect)? {
+        var base = range
+        while base.length > 0,
+              source.character(at: NSMaxRange(base) - 1) == 0x0A {
+            base.length -= 1
+        }
+        guard base.length > 0, lineRect.width > 0 else { return nil }
+        let overlap = lineRect.intersection(selection)
+        guard !overlap.isNull, overlap.width > 0 else { return nil }
+        guard overlap.width < lineRect.width * 0.85 else {
+            return (range, lineRect)
+        }
+        let startFraction = min(max(
+            (overlap.minX - lineRect.minX) / lineRect.width, 0), 1)
+        let endFraction = min(max(
+            (overlap.maxX - lineRect.minX) / lineRect.width, 0), 1)
+        let length = CGFloat(base.length)
+        var start = Int((rightToLeft
+            ? (1 - endFraction) * length
+            : startFraction * length).rounded(.down))
+        var end = Int((rightToLeft
+            ? (1 - startFraction) * length
+            : endFraction * length).rounded(.up))
+        start = min(max(start, 0), base.length)
+        end = min(max(end, start), base.length)
+        func isSpace(_ offset: Int) -> Bool {
+            guard let scalar = UnicodeScalar(
+                source.character(at: base.location + offset))
+            else { return true }
+            return CharacterSet.whitespacesAndNewlines.contains(scalar)
+        }
+        while start > 0, !isSpace(start - 1) { start -= 1 }
+        while end < base.length, !isSpace(end) { end += 1 }
+        while start < end, isSpace(start) { start += 1 }
+        while end > start, isSpace(end - 1) { end -= 1 }
+        guard end > start else { return nil }
+        let clippedRect = CGRect(
+            x: overlap.minX, y: lineRect.minY,
+            width: overlap.width, height: lineRect.height)
+        return (NSRange(location: base.location + start,
+                        length: end - start), clippedRect)
     }
 
     /// صندوق نص عائم يحمل أسطر الجسم المحددة بنفس التنسيق،
@@ -379,6 +484,8 @@ extension EditorSession {
         var joined = ""
         var previousEnd: Int?
         var previousStrippedNewline = false
+        var extractedStyles: [ParagraphStyle] = []
+        var extractedParagraph = 0
         for line in lines {
             var range = line.range
             // إسقاط فاصل السطر الأخير من القطعة؛ الفواصل بين القطع
@@ -396,7 +503,19 @@ extension EditorSession {
                 let wrappedContinuation = range.location == previousEnd
                     && !previousStrippedNewline
                 joined += wrappedContinuation ? "" : "\n"
+                if !wrappedContinuation { extractedParagraph += 1 }
             }
+            // نمط فقرة القطعة الأصلية ينتقل لفقرتها في الصندوق.
+            let sourceParagraph = ParagraphStyle.paragraphIndex(
+                in: source, at: range.location)
+            if extractedStyles.count <= extractedParagraph {
+                extractedStyles += Array(
+                    repeating: ParagraphStyle(),
+                    count: extractedParagraph - extractedStyles.count + 1)
+            }
+            extractedStyles[extractedParagraph] =
+                body.paragraphStyles.indices.contains(sourceParagraph)
+                ? body.paragraphStyles[sourceParagraph] : ParagraphStyle()
             pieces.append((source.substring(with: range), range,
                            (joined as NSString).length))
             joined += source.substring(with: range)
@@ -415,10 +534,21 @@ extension EditorSession {
             }
         }
         let union = lines.map { $0.rect }.reduce(CGRect.null) { $0.union($1) }
+        // عرض الصندوق لا يقل عن عرض النص المقاس كما يُرسم: قصّ
+        // كلمة من وسط سطر يجعل اتحاد الأسطر أضيق من الكلمة نفسها،
+        // وبدون هذا يلتف النص داخل صندوقه ويقفز لسطر ثانٍ.
+        let measured = TextFlow.measuredSize(
+            joined, font: body.font, spacing: 1.5,
+            arabic: body.isArabic, maxWidth: 10_000,
+            paragraphStyles: extractedStyles)
+        let boxWidth = max(union.isNull ? 60 : union.width,
+                           measured.width + 2, 60)
+        let boxX = body.isArabic && !union.isNull
+            ? union.maxX - boxWidth : union.minX
         let boxRect = union.isNull
             ? body.rect
-            : CGRect(x: union.minX, y: union.minY,
-                     width: max(union.width, 60),
+            : CGRect(x: boxX, y: union.minY,
+                     width: boxWidth,
                      height: max(union.height, body.fontSize))
         return BoardText(
             text: joined, rect: boxRect, languageCode: body.languageCode,
@@ -427,28 +557,35 @@ extension EditorSession {
             isStrikethrough: body.isStrikethrough,
             alignment: body.alignment,
             forceRightToLeft: body.forceRightToLeft,
-            styleRuns: runs, fontName: body.fontName)
+            styleRuns: runs, fontName: body.fontName,
+            paragraphStyles: extractedStyles)
     }
 
     /// تفريغ أسطر الجسم المحددة بمسافات بنفس الطول: يبقى تخطيط
     /// بقية النص ثابتاً (لا انسياب مفاجئ) ويظهر مكانها فارغاً.
     private static func blankBodyLines(in page: inout BoardPageData,
                                        contents: RegionSelectionContents) {
-        guard let bodyID = contents.bodyTextID,
-              !contents.bodyLineRanges.isEmpty,
-              let index = page.extras.texts.firstIndex(
-                where: { $0.id == bodyID }) else { return }
-        let source = page.extras.texts[index].text as NSString
-        let mutable = NSMutableString(string: page.extras.texts[index].text)
-        for range in contents.bodyLineRanges
-        where NSMaxRange(range) <= source.length {
-            for location in range.location..<NSMaxRange(range)
-            where source.character(at: location) != 0x0A {
-                mutable.replaceCharacters(
-                    in: NSRange(location: location, length: 1), with: " ")
-            }
+        var rangesByID = contents.partialTextLineRanges
+        if let bodyID = contents.bodyTextID,
+           !contents.bodyLineRanges.isEmpty {
+            rangesByID[bodyID, default: []] += contents.bodyLineRanges
         }
-        page.extras.texts[index].text = mutable as String
+        for (textID, ranges) in rangesByID {
+            guard let index = page.extras.texts.firstIndex(
+                where: { $0.id == textID }) else { continue }
+            let source = page.extras.texts[index].text as NSString
+            let mutable = NSMutableString(
+                string: page.extras.texts[index].text)
+            for range in ranges where NSMaxRange(range) <= source.length {
+                for location in range.location..<NSMaxRange(range)
+                where source.character(at: location) != 0x0A {
+                    mutable.replaceCharacters(
+                        in: NSRange(location: location, length: 1),
+                        with: " ")
+                }
+            }
+            page.extras.texts[index].text = mutable as String
+        }
     }
 }
 
@@ -712,20 +849,28 @@ extension EditorSession {
             }
         }
 
-        // أسطر الجسم تخرج صندوقاً عائماً عند أول حركة فعلية، ويُفرَّغ
-        // مكانها في الجسم حتى لا يتضاعف النص.
+        // أسطر الجسم والصناديق الجزئية تخرج صناديق عائمة عند أول
+        // حركة فعلية، ويُفرَّغ مكانها في أصلها حتى لا يتضاعف النص.
+        var extractedBoxes: [BoardText] = []
         if let box = contents.bodyExtractedBox,
            !contents.bodyLineRanges.isEmpty {
+            extractedBoxes.append(box)
+        }
+        extractedBoxes += contents.partialExtractedBoxes
+        if !extractedBoxes.isEmpty {
             blankBodyLines(in: &page, contents: contents)
-            var movedBox = box
-            movedBox.setRect(mapRect(box.rect))
-            movedBox.fontSize = scaleFont(box.fontSize)
-            for runIndex in movedBox.styleRuns.indices {
-                if let size = movedBox.styleRuns[runIndex].fontSize {
-                    movedBox.styleRuns[runIndex].fontSize = scaleFont(size)
+            for box in extractedBoxes {
+                var movedBox = box
+                movedBox.setRect(mapRect(box.rect))
+                movedBox.fontSize = scaleFont(box.fontSize)
+                for runIndex in movedBox.styleRuns.indices {
+                    if let size = movedBox.styleRuns[runIndex].fontSize {
+                        movedBox.styleRuns[runIndex].fontSize =
+                            scaleFont(size)
+                    }
                 }
+                page.extras.texts.append(movedBox)
             }
-            page.extras.texts.append(movedBox)
         }
 
         for index in page.extras.images.indices
@@ -911,6 +1056,16 @@ extension EditorSession {
                         &page.extras.texts[index], range: range, hex: hex)
                 }
             }
+            // أسطر جزئية داخل صناديق عائمة: اللون على المجالات
+            // المحددة وحدها، بلا لمس موضع الصندوق ولا حجمه.
+            for (textID, ranges) in contents.partialTextLineRanges {
+                guard let index = page.extras.texts.firstIndex(
+                    where: { $0.id == textID }) else { continue }
+                for range in ranges {
+                    Self.applyRegionTextColor(
+                        &page.extras.texts[index], range: range, hex: hex)
+                }
+            }
             for index in page.extras.shapes.indices
             where contents.shapeIDs.contains(page.extras.shapes[index].id) {
                 page.extras.shapes[index].strokeHex = hex
@@ -945,6 +1100,262 @@ extension EditorSession {
             colorHex: hex))
     }
 
+    // MARK: نص التحديد للترجمة + إدراج الترجمة
+
+    /// قطعة نص داخل التحديد مع موضعها، لترتيب القراءة.
+    private struct SelectionTextPiece {
+        let text: String
+        let rect: CGRect
+        let printed: Bool
+    }
+
+    /// أسطر النص المطبوع (OCR خلفية مستوردة) المتقاطعة مع التحديد،
+    /// مقصوصة لحدود الكلمات عند تحديد جزء من السطر. فارغة إن لم
+    /// يكتمل OCR الصفحة بعد (المستدعي يشغّله عند الطلب).
+    private static func printedTextPieces(
+        page: BoardPageData, rect: CGRect
+    ) -> [SelectionTextPiece] {
+        guard let key = HiddenOCRStore.key(for: page.background),
+              let lines = HiddenOCRStore.shared.lines(forKey: key)
+        else { return [] }
+        let pageWidth = page.pageSize.width
+        let pageHeight = page.pageSize.height
+        var pieces: [SelectionTextPiece] = []
+        for line in lines {
+            let lineRect = CGRect(
+                x: line.box.minX * pageWidth,
+                y: (1 - line.box.maxY) * pageHeight,
+                width: line.box.width * pageWidth,
+                height: line.box.height * pageHeight)
+                .insetBy(dx: -3, dy: -2)
+            let overlap = lineRect.intersection(rect.standardized)
+            guard !overlap.isNull,
+                  overlap.height >= min(lineRect.height * 0.4, 8),
+                  overlap.width >= min(12, lineRect.width * 0.25)
+            else { continue }
+            let source = line.text as NSString
+            guard let clipped = clippedLineRange(
+                source: source,
+                range: NSRange(location: 0, length: source.length),
+                lineRect: lineRect, selection: rect.standardized,
+                rightToLeft: TextFlow.isRightToLeft(line.text) ?? false)
+            else { continue }
+            let text = source.substring(with: clipped.range)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            pieces.append(SelectionTextPiece(
+                text: text, rect: clipped.rect, printed: true))
+        }
+        return pieces
+    }
+
+    /// خلايا الجداول المتقاطعة مع التحديد، صفاً صفاً (حتى لو حُدّد
+    /// جزء من الجدول فقط؛ الجدول بعرض الهامش فلا يغطيه تحديد صغير).
+    private static func tableTextPieces(
+        page: BoardPageData, rect: CGRect
+    ) -> [SelectionTextPiece] {
+        let selection = rect.standardized
+        var pieces: [SelectionTextPiece] = []
+        for table in page.extras.tables {
+            let full = table.fullWidthRect(writable: page.writableRect)
+            guard full.intersects(selection),
+                  table.rowCount > 0, table.columnCount > 0
+            else { continue }
+            func edges(_ fractions: [CGFloat]?, count: Int,
+                       start: CGFloat, length: CGFloat) -> [CGFloat] {
+                var weights = (fractions?.count == count)
+                    ? fractions! : [CGFloat](repeating: 1, count: count)
+                weights = weights.map {
+                    $0.isFinite && $0 > 0 ? $0 : 1
+                }
+                let total = max(weights.reduce(0, +), 0.0001)
+                var result = [start]
+                var acc: CGFloat = 0
+                for weight in weights {
+                    acc += weight / total
+                    result.append(start + length * acc)
+                }
+                return result
+            }
+            let xs = edges(table.columnFractions,
+                           count: table.columnCount,
+                           start: full.minX, length: full.width)
+            let ys = edges(table.rowFractions, count: table.rowCount,
+                           start: full.minY, length: full.height)
+            for row in 0..<table.rowCount {
+                var cells: [String] = []
+                var rowRect = CGRect.null
+                for col in 0..<table.columnCount {
+                    let cellRect = CGRect(
+                        x: xs[col], y: ys[row],
+                        width: xs[col + 1] - xs[col],
+                        height: ys[row + 1] - ys[row])
+                    let overlap = cellRect.intersection(selection)
+                    guard !overlap.isNull, overlap.width > 2,
+                          overlap.height > 2,
+                          row < table.cells.count,
+                          col < table.cells[row].count
+                    else { continue }
+                    let value = table.cells[row][col]
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !value.isEmpty else { continue }
+                    cells.append(value)
+                    rowRect = rowRect.union(cellRect)
+                }
+                if !cells.isEmpty, !rowRect.isNull {
+                    pieces.append(SelectionTextPiece(
+                        text: cells.joined(separator: "\t"),
+                        rect: rowRect, printed: false))
+                }
+            }
+        }
+        return pieces
+    }
+
+    /// كل نص داخل مستطيل التحديد بترتيب قراءة صحيح: مطبوع OCR
+    /// ومحوَّل وكيبورد وأسطر جسم وخلايا جدول، مجمّعة في صفوف
+    /// بصرية (أعلى لأسفل، وداخل الصف باتجاه لغة الصف).
+    func regionSelectionText(rect: CGRect, documentID: UUID,
+                             pageIndex: Int) -> String {
+        guard let doc = document(documentID),
+              doc.pages.indices.contains(pageIndex) else { return "" }
+        let page = doc.pages[pageIndex]
+        let contents = Self.captureRegionContents(page: page, rect: rect)
+        var pieces: [SelectionTextPiece] = []
+        // أسطر الجسم والصناديق الجزئية قطعاً بسطر بصري واحد،
+        // حتى يصح ترتيب القراءة مع ما يجاورها في الصف نفسه.
+        var lineSourceIDs: [UUID] = []
+        if let bodyID = contents.bodyTextID { lineSourceIDs.append(bodyID) }
+        lineSourceIDs += contents.partialTextLineRanges.keys
+        for textID in lineSourceIDs {
+            guard let text = page.extras.texts.first(
+                where: { $0.id == textID }) else { continue }
+            let source = text.text as NSString
+            for line in Self.selectedBodyLines(
+                body: text, page: page, rect: rect)
+            where NSMaxRange(line.range) <= source.length {
+                pieces.append(SelectionTextPiece(
+                    text: source.substring(with: line.range),
+                    rect: line.rect, printed: false))
+            }
+        }
+        for text in page.extras.texts
+        where contents.textIDs.contains(text.id) {
+            pieces.append(SelectionTextPiece(
+                text: text.text, rect: text.rect, printed: false))
+        }
+        pieces += Self.tableTextPieces(page: page, rect: rect)
+        // المطبوع المطابق تماماً لنص محوَّل/مكتوب فوقه لا يتكرر.
+        let ownTexts = Set(pieces.map {
+            $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        })
+        pieces += Self.printedTextPieces(page: page, rect: rect)
+            .filter { !ownTexts.contains($0.text) }
+
+        let cleaned = pieces.compactMap { piece -> SelectionTextPiece? in
+            let text = piece.text
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            return SelectionTextPiece(
+                text: text, rect: piece.rect, printed: piece.printed)
+        }
+        // تجميع في صفوف بصرية متداخلة عمودياً.
+        var rows: [[SelectionTextPiece]] = []
+        for piece in cleaned.sorted(by: {
+            $0.rect.minY != $1.rect.minY
+                ? $0.rect.minY < $1.rect.minY
+                : $0.rect.minX < $1.rect.minX
+        }) {
+            if var last = rows.last,
+               let band = last.map(\.rect).reduce(
+                   Optional<CGRect>.none, { acc, r in
+                       acc.map { $0.union(r) } ?? r }),
+               piece.rect.midY >= band.minY
+                   && piece.rect.midY <= band.maxY {
+                last.append(piece)
+                rows[rows.count - 1] = last
+            } else {
+                rows.append([piece])
+            }
+        }
+        var ordered: [String] = []
+        for row in rows {
+            let arabicCount = row.reduce(0) { sum, piece in
+                sum + piece.text.unicodeScalars.filter {
+                    (0x0600...0x06FF).contains($0.value)
+                }.count
+            }
+            let latinCount = row.reduce(0) { sum, piece in
+                sum + piece.text.unicodeScalars.filter {
+                    (0x41...0x5A).contains($0.value)
+                        || (0x61...0x7A).contains($0.value)
+                }.count
+            }
+            let sortedRow = arabicCount > latinCount
+                ? row.sorted { $0.rect.minX > $1.rect.minX }
+                : row.sorted { $0.rect.minX < $1.rect.minX }
+            ordered += sortedRow.map(\.text)
+        }
+        return ordered.joined(separator: "\n")
+    }
+
+    /// إدراج نص مترجم صندوقاً مستقلاً مركزه عند نقطة الإفلات
+    /// بالضبط (مقيّداً بحدود الورقة)، خط Apple النظامي، تراجع
+    /// واحد، بلا أي إعادة تدفق لنص الصفحة. يُرجع مستطيل الصندوق.
+    @discardableResult
+    func insertTranslatedText(_ value: String, centeredAt center: CGPoint,
+                              documentID: UUID,
+                              pageIndex: Int) -> CGRect? {
+        let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty,
+              let doc = document(documentID),
+              doc.pages.indices.contains(pageIndex) else { return nil }
+        let page = doc.pages[pageIndex]
+        let pageRect = page.pageSize.rect
+        let arabicCount = clean.unicodeScalars.filter {
+            (0x0600...0x06FF).contains($0.value)
+        }.count
+        let latinCount = clean.unicodeScalars.filter {
+            (0x41...0x5A).contains($0.value)
+                || (0x61...0x7A).contains($0.value)
+        }.count
+        let arabic = arabicCount >= latinCount
+        let body = page.extras.texts.first { $0.id == page.id }
+        let fontSize = body?.fontSize ?? PageMetrics.fontSize
+        let spacing = BoardSafe.spacing(page.lineSpacing)
+        let maxWidth = max(min(pageRect.width - 16,
+                               max(page.writableRect.width, 120)), 40)
+        let measured = TextFlow.measuredSize(
+            clean, font: TextFlow.appleFont(size: fontSize),
+            spacing: spacing, arabic: arabic, maxWidth: maxWidth)
+        let width = min(max(measured.width + 4, 40), maxWidth)
+        let height = max(measured.height + 4, fontSize * spacing)
+        let safeCenter = CGPoint(
+            x: BoardSafe.coord(center.x, fallback: pageRect.midX),
+            y: BoardSafe.coord(center.y, fallback: pageRect.midY))
+        var rect = CGRect(x: safeCenter.x - width / 2,
+                          y: safeCenter.y - height / 2,
+                          width: width, height: height)
+        rect.origin.x = min(max(rect.origin.x, pageRect.minX + 4),
+                            max(pageRect.maxX - 4 - width,
+                                pageRect.minX + 4))
+        rect.origin.y = min(max(rect.origin.y, pageRect.minY + 4),
+                            max(pageRect.maxY - 4 - height,
+                                pageRect.minY + 4))
+        let box = BoardText(
+            text: clean, rect: rect,
+            languageCode: arabic ? "ar" : "en-US",
+            fontSize: fontSize,
+            alignment: arabic ? .right : .left,
+            forceRightToLeft: arabic,
+            fontName: nil)
+        performPageEdit(documentID: documentID, pageIndex: pageIndex,
+                        actionName: "إدراج الترجمة") { page in
+            page.extras.texts.append(box)
+        }
+        return rect
+    }
+
     var regionSelectionClipboardAvailable: Bool {
         RegionSelectionClipboardStore.shared.payload != nil
             || selectionClipboard != nil
@@ -972,6 +1383,7 @@ extension EditorSession {
             contents.textIDs.contains($0.id)
         }
         if let box = contents.bodyExtractedBox { payload.texts.append(box) }
+        payload.texts += contents.partialExtractedBoxes
         payload.images = page.extras.images.filter {
             contents.imageIDs.contains($0.id)
         }

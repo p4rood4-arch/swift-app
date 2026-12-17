@@ -283,6 +283,10 @@ struct GlobalKeyboardView: View {
                 .buttonStyle(ReactiveKeyButtonStyle())
                 formatButton("textformat.size.smaller", s) { activeTextView?.adjustFontSize(by: -2) }
                 formatButton("textformat.size.larger", s) { activeTextView?.adjustFontSize(by: 2) }
+                // اتجاه فقرة المؤشر وحدها: سطر يمين وسطر يسار في
+                // النص نفسه دون أن يتغير بقية الأسطر.
+                directionButton("RTL", s) { activeTextView?.applyDirection(rightToLeft: true) }
+                directionButton("LTR", s) { activeTextView?.applyDirection(rightToLeft: false) }
                 formatButton("text.alignright", s) { activeTextView?.applyAlignment(.right) }
                 formatButton("text.aligncenter", s) { activeTextView?.applyAlignment(.center) }
                 formatButton("text.alignleft", s) { activeTextView?.applyAlignment(.left) }
@@ -302,6 +306,15 @@ struct GlobalKeyboardView: View {
     private func formatButton(_ icon: String, _ s: CGFloat, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon).font(.system(size: 34 * s, weight: .medium)).frame(width: 64 * s, height: 48 * s).contentShape(Rectangle())
+        }
+        .buttonStyle(ReactiveKeyButtonStyle())
+    }
+
+    /// زر اتجاه الفقرة بنفس أبعاد أزرار التنسيق حتى لا يتغير
+    /// ارتفاع الشريط ولا حجم الكيبورد.
+    private func directionButton(_ label: String, _ s: CGFloat, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label).font(.system(size: 26 * s, weight: .semibold)).frame(width: 64 * s, height: 48 * s).contentShape(Rectangle())
         }
         .buttonStyle(ReactiveKeyButtonStyle())
     }

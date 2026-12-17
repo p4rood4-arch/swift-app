@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct PageListDismissModifier: ViewModifier {
     let onDismiss: () -> Void
@@ -29,6 +30,14 @@ struct PageListView: View {
     @State private var showTemplates = false
     /// الصفحة المنتظرة تأكيد حذفها نهائياً من السلة.
     @State private var pendingPermanentDelete: TrashedPage?
+    /// الصفحة المضغوطة مطوّلاً: تفتح ورقة سفلية بخياراتها
+    /// واستيراد PDF بعدها.
+    @State private var actionTarget: PageActionTarget?
+    /// لحظة نجاح الضغط المطوّل: تُكبح نقرة الإفلات التي تليه
+    /// حتى لا تُفتح الصفحة فوق الورقة.
+    @State private var longPressAt: Date?
+    /// نفس مدير تراجع المحرر: تراجع الاستيراد خطوة واحدة عليه.
+    @Environment(\.undoManager) private var undoManager
 
     private var document: BoardDocument? {
         session.document(documentID)
@@ -59,46 +68,22 @@ struct PageListView: View {
                         } else {
                             ForEach(document.pages.indices, id: \.self) { index in
                                 pageCell(page: document.pages[index], index: index, isDeleted: false)
+                                    .contentShape(Rectangle())
                                     .onTapGesture {
+                                        // نقرة إفلات الضغط المطوّل لا تفتح الصفحة.
+                                        if let longPressAt,
+                                           Date().timeIntervalSince(longPressAt) < 0.6 {
+                                            self.longPressAt = nil
+                                            return
+                                        }
+                                        longPressAt = nil
                                         selectedPageIndex = index
                                         onClose()
                                     }
-                                    .contextMenu {
-                                        Button {
-                                            selectedPageIndex = index
-                                            onClose()
-                                        } label: {
-                                            Label("فتح", systemImage: "doc.text")
-                                        }
-
-                                        Button {
-                                            duplicatePage(at: index)
-                                        } label: {
-                                            Label("تكرار", systemImage: "doc.on.doc")
-                                        }
-
-                                        Button {
-                                            addPage(after: index)
-                                        } label: {
-                                            Label("إضافة بعدها", systemImage: "plus.rectangle.portrait")
-                                        }
-
-                                        Button {
-                                            selectedPageIndex = index
-                                            showTemplates = true
-                                        } label: {
-                                            Label("صفحة من قالب…", systemImage: "rectangle.stack.badge.plus")
-                                        }
-
-                                        Divider()
-
-                                        Button(role: .destructive) {
-                                            deletePage(at: index)
-                                        } label: {
-                                            Label(document.pages.count > 1 ? "حذف الصفحة" : "لا يمكن حذف آخر صفحة",
-                                                  systemImage: "trash")
-                                        }
-                                        .disabled(document.pages.count <= 1)
+                                    .onLongPressGesture(minimumDuration: 0.45) {
+                                        longPressAt = Date()
+                                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                        actionTarget = PageActionTarget(index: index)
                                     }
                             }
                         }
@@ -108,6 +93,33 @@ struct PageListView: View {
             }
         }
         .modifier(PageListDismissModifier { onClose() })
+        .sheet(item: $actionTarget) { target in
+            PageActionsSheet(
+                session: session,
+                documentID: documentID,
+                pageIndex: target.index,
+                pageCount: document?.pages.count ?? 1,
+                undoManager: undoManager,
+                onOpen: {
+                    selectedPageIndex = target.index
+                    onClose()
+                },
+                onDuplicate: { duplicatePage(at: target.index) },
+                onAddAfter: { addPage(after: target.index) },
+                onTemplate: {
+                    selectedPageIndex = target.index
+                    // قالب بعد إغلاق ورقة الخيارات حتى لا تتنافس ورقتان.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        showTemplates = true
+                    }
+                },
+                onDelete: { deletePage(at: target.index) },
+                onImported: { firstInsertedIndex in
+                    selectedPageIndex = firstInsertedIndex
+                    onClose()
+                }
+            )
+        }
         .sheet(isPresented: $showTemplates) {
             TemplatePickerView { template in
                 showTemplates = false
@@ -232,4 +244,419 @@ struct PageListShareSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
+// MARK: - ورقة خيارات الصفحة (ضغط مطوّل)
+
+/// هدف ورقة الخيارات: فهرس الصفحة المضغوطة مطوّلاً.
+struct PageActionTarget: Identifiable {
+    let index: Int
+    var id: Int { index }
+}
+
+/// ورقة سفلية أنيقة تفتح بالضغط المطوّل على مصغّرة صفحة:
+/// خيارات الصفحة القائمة نفسها، وفوقها استيراد PDF بعد هذه
+/// الصفحة لدمج ملف أو عدة ملفات في المستند. التقدم والحالة
+/// داخل الورقة نفسها بلا تنبيه منبثق، وكل الأزرار في الأسفل.
+private struct PageActionsSheet: View {
+    @ObservedObject var session: EditorSession
+    let documentID: UUID
+    let pageIndex: Int
+    let pageCount: Int
+    let undoManager: UndoManager?
+    let onOpen: () -> Void
+    let onDuplicate: () -> Void
+    let onAddAfter: () -> Void
+    let onTemplate: () -> Void
+    let onDelete: () -> Void
+    /// أول صفحة مستوردة: الأب يحددها ويغلق قائمة الصفحات.
+    let onImported: (Int) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var showImporter = false
+    @State private var phase: Phase = .menu
+    @State private var isCancelling = false
+    @State private var importTask: Task<Void, Never>?
+
+    private enum Phase {
+        case menu
+        case importing(current: Int, total: Int, fileName: String)
+        case finished(EditorSession.PDFInsertionResult)
+    }
+
+    private var isImporting: Bool {
+        if case .importing = phase { return true }
+        return false
+    }
+
+    var body: some View {
+        ZStack {
+            PagesTheme.groupedBackground.ignoresSafeArea()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: PagesTheme.spacingL) {
+                    header
+
+                    switch phase {
+                    case .menu:
+                        importCard
+                        optionsCard
+                    case .importing(let current, let total, let fileName):
+                        importingCard(current: current, total: total, fileName: fileName)
+                    case .finished(let result):
+                        finishedCard(result)
+                    }
+                }
+                .padding(PagesTheme.spacingXL)
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .interactiveDismissDisabled(isImporting)
+        .environment(\.layoutDirection, .rightToLeft)
+        .fileImporter(isPresented: $showImporter,
+                      allowedContentTypes: [.pdf],
+                      allowsMultipleSelection: true) { result in
+            handleImporterResult(result)
+        }
+        .onDisappear {
+            // إغلاق الورقة أثناء الاستيراد إلغاء له: لا إدراج
+            // صامت بلا حالة يراها عمر.
+            if isImporting { importTask?.cancel() }
+        }
+    }
+
+    // MARK: رأس الورقة (بلا أي زر علوي)
+
+    private var header: some View {
+        HStack(spacing: PagesTheme.spacingM) {
+            Image(systemName: "doc.text.fill")
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(PagesTheme.accent)
+                .frame(width: 48, height: 48)
+                .background(PagesTheme.accentSoft,
+                            in: RoundedRectangle(cornerRadius: PagesTheme.radiusMedium, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("صفحة \(pageIndex + 1)")
+                    .font(.headline)
+                Text("من \(pageCount) صفحة في هذا المستند")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+        }
+    }
+
+    // MARK: بطاقة الاستيراد
+
+    private var importCard: some View {
+        Button {
+            showImporter = true
+        } label: {
+            HStack(spacing: PagesTheme.spacingM) {
+                Image(systemName: "square.and.arrow.down.fill")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(Color.white)
+                    .frame(width: 44, height: 44)
+                    .background(PagesTheme.accent, in: Circle())
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("استيراد PDF بعد هذه الصفحة")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text("اختر ملفاً أو عدة ملفات من جهازك، وتُدرج كل صفحاتها مباشرة بعد صفحة \(pageIndex + 1) وبالترتيب، لدمجها في هذا المستند.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(PagesTheme.spacingL)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(PagesTheme.accentSoft,
+                        in: RoundedRectangle(cornerRadius: PagesTheme.radiusLarge, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: PagesTheme.radiusLarge, style: .continuous)
+                    .stroke(PagesTheme.accent.opacity(0.45), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: خيارات الصفحة القائمة
+
+    private var optionsCard: some View {
+        VStack(spacing: 0) {
+            optionRow(title: "فتح الصفحة", systemImage: "doc.text") {
+                dismiss()
+                onOpen()
+            }
+            optionDivider
+            optionRow(title: "تكرار", systemImage: "doc.on.doc") {
+                dismiss()
+                onDuplicate()
+            }
+            optionDivider
+            optionRow(title: "إضافة صفحة بعدها", systemImage: "plus.rectangle.portrait") {
+                dismiss()
+                onAddAfter()
+            }
+            optionDivider
+            optionRow(title: "صفحة من قالب…", systemImage: "rectangle.stack.badge.plus") {
+                dismiss()
+                onTemplate()
+            }
+            optionDivider
+            optionRow(title: pageCount > 1 ? "حذف الصفحة" : "لا يمكن حذف آخر صفحة",
+                      systemImage: "trash",
+                      tint: .red, titleTint: .red,
+                      disabled: pageCount <= 1) {
+                dismiss()
+                onDelete()
+            }
+        }
+        .pagesCard()
+    }
+
+    private var optionDivider: some View {
+        Divider().padding(.leading, 52)
+    }
+
+    private func optionRow(title: String, systemImage: String,
+                           tint: Color = PagesTheme.accent,
+                           titleTint: Color = .primary,
+                           disabled: Bool = false,
+                           action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: PagesTheme.spacingM) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(tint)
+                    .frame(width: 28)
+                Text(title)
+                    .font(.system(size: 16))
+                    .foregroundStyle(titleTint)
+                Spacer()
+            }
+            .padding(.horizontal, PagesTheme.spacingL)
+            .padding(.vertical, 13)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.45 : 1)
+    }
+
+    // MARK: حالة الاستيراد داخل الورقة
+
+    private func importingCard(current: Int, total: Int, fileName: String) -> some View {
+        VStack(alignment: .leading, spacing: PagesTheme.spacingM) {
+            HStack(spacing: PagesTheme.spacingM) {
+                ProgressView()
+                    .tint(PagesTheme.accent)
+                Text(isCancelling
+                     ? "جارٍ الإلغاء…"
+                     : "جارٍ استيراد الملف \(current) من \(total)")
+                    .font(.headline)
+            }
+
+            ProgressView(value: Double(max(current - 1, 0)), total: Double(max(total, 1)))
+                .tint(PagesTheme.accent)
+
+            Text(fileName)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Text(isCancelling
+                 ? "سيتوقف الاستيراد بعد انتهاء تصيير الملف الحالي، ولن يتغيّر المستند."
+                 : "تُصيَّر الصفحات في الخلفية، ولن يتغيّر المستند حتى يكتمل الاستيراد كله ثم تُدرج الصفحات دفعة واحدة.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(PagesTheme.spacingL)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .pagesCard()
+    }
+
+    private func finishedCard(_ result: EditorSession.PDFInsertionResult) -> some View {
+        VStack(alignment: .leading, spacing: PagesTheme.spacingM) {
+            HStack(spacing: PagesTheme.spacingM) {
+                Image(systemName: finishedIcon(result))
+                    .font(.system(size: 26, weight: .semibold))
+                    .foregroundStyle(finishedTint(result))
+                Text(finishedTitle(result))
+                    .font(.headline)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            ForEach(Array(result.failures.enumerated()), id: \.offset) { _, failure in
+                statusLine(systemImage: "exclamationmark.triangle.fill", tint: .orange,
+                           text: "تعذّر استيراد «\(failure.fileName)»: \(failure.reason).")
+            }
+            ForEach(Array(result.truncatedFileNames.enumerated()), id: \.offset) { _, name in
+                statusLine(systemImage: "scissors", tint: .orange,
+                           text: "أُدرجت أول صفحات «\(name)» فقط لبلوغ حد الصفحات.")
+            }
+            if result.insertedPageCount > 0, undoManager != nil {
+                statusLine(systemImage: "arrow.uturn.backward", tint: .secondary,
+                           text: "التراجع مرة واحدة من شريط المحرر السفلي يزيل الصفحات المستوردة كلها.")
+            }
+        }
+        .padding(PagesTheme.spacingL)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .pagesCard()
+    }
+
+    private func statusLine(systemImage: String, tint: Color, text: String) -> some View {
+        HStack(alignment: .top, spacing: PagesTheme.spacingS) {
+            Image(systemName: systemImage)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(tint)
+                .padding(.top, 2)
+            Text(text)
+                .font(.system(size: 14))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func finishedIcon(_ result: EditorSession.PDFInsertionResult) -> String {
+        if result.cancelled { return "xmark.circle.fill" }
+        if result.insertedPageCount == 0 { return "exclamationmark.triangle.fill" }
+        return result.failures.isEmpty && result.truncatedFileNames.isEmpty
+            ? "checkmark.circle.fill" : "exclamationmark.circle.fill"
+    }
+
+    private func finishedTint(_ result: EditorSession.PDFInsertionResult) -> Color {
+        if result.cancelled { return .secondary }
+        if result.insertedPageCount == 0 { return .orange }
+        return result.failures.isEmpty && result.truncatedFileNames.isEmpty
+            ? PagesTheme.success : .orange
+    }
+
+    private func finishedTitle(_ result: EditorSession.PDFInsertionResult) -> String {
+        if result.cancelled {
+            return "أُلغي الاستيراد، ولم يتغيّر المستند."
+        }
+        if result.insertedPageCount == 0 {
+            return "لم تُدرج أي صفحة، ولم يتغيّر المستند."
+        }
+        return "أُدرجت \(result.insertedPageCount) صفحة من \(result.importedFileCount) ملف مباشرة بعد صفحة \(pageIndex + 1)."
+    }
+
+    // MARK: أزرار سفلية فقط
+
+    @ViewBuilder
+    private var bottomBar: some View {
+        VStack(spacing: 10) {
+            switch phase {
+            case .menu:
+                secondaryBottomButton(title: "إلغاء") { dismiss() }
+            case .importing:
+                secondaryBottomButton(title: "إلغاء الاستيراد", tint: .red) {
+                    isCancelling = true
+                    importTask?.cancel()
+                }
+                .disabled(isCancelling)
+                .opacity(isCancelling ? 0.45 : 1)
+            case .finished(let result):
+                if let firstInsertedIndex = result.firstInsertedIndex {
+                    primaryBottomButton(title: "فتح أول صفحة مستوردة") {
+                        dismiss()
+                        onImported(firstInsertedIndex)
+                    }
+                    secondaryBottomButton(title: "البقاء في قائمة الصفحات") { dismiss() }
+                } else {
+                    primaryBottomButton(title: "اختيار ملفات PDF") {
+                        phase = .menu
+                        showImporter = true
+                    }
+                    secondaryBottomButton(title: "إغلاق") { dismiss() }
+                }
+            }
+        }
+        .padding(.horizontal, PagesTheme.spacingL)
+        .padding(.top, 10)
+        .padding(.bottom, 12)
+        .background(PagesTheme.groupedBackground)
+    }
+
+    private func primaryBottomButton(title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.headline)
+                .foregroundStyle(Color.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
+                .background(PagesTheme.accent,
+                            in: RoundedRectangle(cornerRadius: PagesTheme.radiusMedium, style: .continuous))
+                .shadow(color: PagesTheme.accent.opacity(0.28), radius: 10, y: 4)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func secondaryBottomButton(title: String, tint: Color = .primary,
+                                       action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
+                .background(PagesTheme.card,
+                            in: RoundedRectangle(cornerRadius: PagesTheme.radiusMedium, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: PagesTheme.radiusMedium, style: .continuous)
+                        .stroke(PagesTheme.hairline, lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: تشغيل الاستيراد
+
+    private func handleImporterResult(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            startImport(urls)
+        case .failure(let error):
+            // إلغاء الاختيار من منتقي الملفات ليس خطأ: نبقى في القائمة.
+            if (error as? CocoaError)?.code == .userCancelled { return }
+            var failure = EditorSession.PDFInsertionResult()
+            failure.failures = [EditorSession.PDFInsertionFailure(
+                fileName: "الملفات المختارة", reason: error.localizedDescription)]
+            phase = .finished(failure)
+        }
+    }
+
+    private func startImport(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        isCancelling = false
+        phase = .importing(current: 1, total: urls.count,
+                            fileName: urls[0].lastPathComponent)
+        importTask = Task { @MainActor in
+            let result = await session.importPDFsAfterPage(
+                urls: urls,
+                documentID: documentID,
+                after: pageIndex,
+                undoManager: undoManager
+            ) { current, total, fileName in
+                phase = .importing(current: current, total: total, fileName: fileName)
+            }
+            isCancelling = false
+            phase = .finished(result)
+        }
+    }
 }

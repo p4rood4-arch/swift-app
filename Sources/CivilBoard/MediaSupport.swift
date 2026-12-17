@@ -389,6 +389,39 @@ struct ScreenRecording: Identifiable, Equatable {
     var dateDescription: String { Self.dateFormatter.string(from: createdAt) }
 }
 
+/// مقبض إلغاء جلسة تصدير القص. onCancel في withTaskCancellationHandler
+/// ‏@Sendable ويُستدعى من خيط الإلغاء، بينما AVAssetExportSession غير
+/// Sendable فالتقاطها مباشرة تحذير. هذا الصندوق هو الواجهة الوحيدة
+/// العابرة للخيوط: الحالة كلها تحت قفل، والجلسة لا تُعدَّل بعد إنشاء
+/// الصندوق، والعملية الوحيدة من خارج عزل الخيط الرئيسي هي
+/// cancelExport مرة واحدة بعد بدء التصدير فعلاً؛ إلغاء يصل قبل البدء
+/// يُسجَّل ويمنع البدء بدل إلغاء جلسة لم تعمل بعد.
+private final class BoardExportCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private let session: AVAssetExportSession
+    private var started = false
+    private var cancelRequested = false
+
+    init(session: AVAssetExportSession) { self.session = session }
+
+    /// يعيد false إن وصل الإلغاء قبل بدء التصدير فلا يبدأ أصلاً.
+    func begin() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if cancelRequested { return false }
+        started = true
+        return true
+    }
+
+    func cancel() {
+        lock.lock()
+        let shouldCancelSession = started && !cancelRequested
+        cancelRequested = true
+        lock.unlock()
+        if shouldCancelSession { session.cancelExport() }
+    }
+}
+
 @MainActor
 final class ScreenRecorder: ObservableObject {
     @Published private(set) var isRecording = false
@@ -571,7 +604,12 @@ struct RecordingLibraryView: View {
                     Button("تم") { dismiss() }
                         .font(.headline)
                         .lineLimit(1)
-                        .frame(minWidth: 72, height: 44)
+                        // لا توجد frame(minWidth:height:) في SwiftUI:
+                        // عائلة min/max منفصلة عن عائلة width/height،
+                        // فالدمج بينهما خطأ «Extra argument 'height'».
+                        // التسلسل يعطي النتيجة المقصودة نفسها تماماً.
+                        .frame(minWidth: 72)
+                        .frame(height: 44)
                 }
                 .padding(.horizontal, 20)
                 .frame(height: 60)
@@ -893,12 +931,40 @@ extension ScreenRecorder {
 
             // إعداد متوافق مع التركيب فعلاً (صوت وحده/أبعاد غريبة):
             // HighestQuality غير المتوافق كان يفشل أو ينهار بالجلسة.
-            let compatible = AVAssetExportSession.exportPresets(compatibleWith: composition)
-            let preset = [AVAssetExportPresetHighestQuality,
-                          AVAssetExportPresetMediumQuality,
-                          AVAssetExportPresetLowQuality,
-                          AVAssetExportPresetPassthrough]
-                .first { compatible.contains($0) }
+            // exportPresets(compatibleWith:) مهملة منذ iOS 16 ولا بديل
+            // async يعيد قائمة؛ البديل الرسمي فحص كل إعداد على حدة بـ
+            // compatibility(ofExportPreset:with:outputFileType:) async.
+            // نوع الإخراج nil عمداً كما كان الفحص القديم بلا نوع، فيبقى
+            // اختيار mp4/mov من supportedFileTypes بعده كما هو.
+            var preset: String?
+            for candidate in [AVAssetExportPresetHighestQuality,
+                              AVAssetExportPresetMediumQuality,
+                              AVAssetExportPresetLowQuality,
+                              AVAssetExportPresetPassthrough] {
+                try Task.checkCancellation()
+                let isCompatible: Bool
+                if #available(iOS 18, *) {
+                    isCompatible = await AVAssetExportSession.compatibility(
+                        ofExportPreset: candidate, with: composition,
+                        outputFileType: nil)
+                } else {
+                    // قبل iOS 18: نفس الفحص بصيغة completion handler
+                    // (غير مهملة) بدل إبقاء الاستدعاء المهمل.
+                    isCompatible = await withCheckedContinuation { continuation in
+                        AVAssetExportSession.determineCompatibility(
+                            ofExportPreset: candidate, with: composition,
+                            outputFileType: nil) { compatible in
+                            continuation.resume(returning: compatible)
+                        }
+                    }
+                }
+                if isCompatible {
+                    preset = candidate
+                    break
+                }
+            }
+            // إلغاء أثناء الفحص لا يظهر رسالة «تعذّر تجهيز التصدير».
+            try Task.checkCancellation()
             guard let preset,
                   let session = AVAssetExportSession(asset: composition, presetName: preset) else {
                 errorMessage = "تعذّر تجهيز التصدير لهذا المقطع."
@@ -935,10 +1001,14 @@ extension ScreenRecorder {
             try Task.checkCancellation()
             // إغلاق الورقة أثناء التصدير يلغي الجلسة فوراً بدل تركها
             // تعمل على حالة محرَّرة أو تكتب ملفاً جزئياً يظهر تالفاً.
+            // onCancel ‏@Sendable: يلتقط مقبض الإلغاء المقفل فقط، لا
+            // الجلسة غير الـSendable نفسها.
+            let cancellation = BoardExportCancellation(session: session)
             try await withTaskCancellationHandler {
+                guard cancellation.begin() else { throw CancellationError() }
                 try await session.export(to: candidate, as: fileType)
             } onCancel: {
-                session.cancelExport()
+                cancellation.cancel()
             }
             if Task.isCancelled {
                 try? FileManager.default.removeItem(at: candidate)
@@ -1610,7 +1680,10 @@ final class AudioAnchorRecorder: ObservableObject {
     }
 
     /// يرفع مستوى WAV PCM16 إلى ذروة 0.9 حتى يُسمع الصوت بوضوح حتى لو كان التسجيل هادئاً.
-    private static func normalizeWAV(at url: URL) {
+    /// nonisolated صراحة: تُستدعى من DispatchQueue.global، والكلاس
+    /// @MainActor فبدونها ترث عزل الخيط الرئيسي (تحذير، وربما تجميد).
+    /// لا تلمس أي حالة للكلاس: ملف فقط.
+    private nonisolated static func normalizeWAV(at url: URL) {
         // تسجيل ضخم: تخطّي التطبيع بدل قراءة/نسخ مئات الميغابايت
         // في الذاكرة (الصوت نفسه يبقى كما هو صالحاً للتشغيل).
         let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0

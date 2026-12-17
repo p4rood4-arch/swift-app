@@ -767,13 +767,22 @@ final class EditorSession: ObservableObject {
         scheduleSave()
     }
 
-    /// محاذاة صندوق نص (من شريط تنسيق الكيبورد) قابلة للتراجع.
-    func updateTextAlignment(id: UUID, alignment: BoardTextAlignment, documentID: UUID, pageIndex: Int) {
-        performPageEdit(documentID: documentID, pageIndex: pageIndex, actionName: "محاذاة النص") { page in
-            if let ti = page.extras.texts.firstIndex(where: { $0.id == id }) {
-                page.extras.texts[ti].alignment = alignment
-            }
-        }
+    /// اتجاه/محاذاة فقرات نص (كل سطر على حدة، من شريط تنسيق
+    /// الكيبورد): تُحفظ فوراً مثل styleRuns، وتراجع الكيبورد
+    /// يغطيها من داخل المحرر، فلا لقطة صفحة عند كل Enter.
+    func updateTextParagraphStyles(id: UUID, styles: [ParagraphStyle],
+                                   documentID: UUID, pageIndex: Int) {
+        guard let di = documentIndex(documentID),
+              documents[di].pages.indices.contains(pageIndex),
+              let ti = documents[di].pages[pageIndex].extras.texts
+                  .firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = ParagraphStyle.trimmed(styles)
+        guard documents[di].pages[pageIndex].extras.texts[ti]
+                .paragraphStyles != trimmed else { return }
+        documents[di].pages[pageIndex].extras.texts[ti]
+            .paragraphStyles = trimmed
+        documents[di].modifiedAt = Date()
+        scheduleSave()
     }
 
     func updateText(id: UUID, text: String, documentID: UUID, pageIndex: Int) {
@@ -982,7 +991,239 @@ final class EditorSession: ObservableObject {
         guard !pages.isEmpty else { return nil }
         return createDocument(name: displayName, pages: pages)
     }
-    
+
+    // MARK: - استيراد PDF بعد صفحة (دمج عدة ملفات في مستند واحد)
+
+    /// ملف تعذّر استيراده وسبب ذلك، لعرضه داخل ورقة الاستيراد
+    /// نفسها بلا أي تنبيه منبثق.
+    struct PDFInsertionFailure: Equatable {
+        let fileName: String
+        let reason: String
+    }
+
+    /// حصيلة عملية استيراد كاملة واحدة: كم صفحة أُدرجت وأين،
+    /// وما تعذّر أو اقتُطع لبلوغ سقف الصفحات.
+    struct PDFInsertionResult: Equatable {
+        var insertedPageCount: Int = 0
+        var firstInsertedIndex: Int? = nil
+        var importedFileCount: Int = 0
+        var failures: [PDFInsertionFailure] = []
+        var truncatedFileNames: [String] = []
+        var cancelled: Bool = false
+    }
+
+    /// يستورد ملف PDF أو عدة ملفات ويُدرج كل صفحاتها مباشرة بعد
+    /// الصفحة المحددة، ملفاً بعد ملف بترتيب الاختيار، لدمجها في
+    /// المستند نفسه. التصيير كله بالاستيراد الخلفي القائم وسقوفه
+    /// (٥٠٠ صفحة للملف، أطول ضلع مرسوم ≤ ٣٠٠٠px) فلا عمل على
+    /// الخيط الرئيسي، ويضاف سقف إجمالي لعملية الدمج كلها حتى لا
+    /// تبني عدة ملفات ضخمة آلاف الخلفيات في الذاكرة والحفظ.
+    /// الإدراج ذرّي: تُصيَّر الملفات كلها أولاً ثم تُدرج دفعة
+    /// واحدة، فالإلغاء أو فشل الكل لا يغيّر المستند، والتراجع
+    /// خطوة واحدة للعملية كلها عبر UndoManager (زر التراجع في
+    /// المحرر يقع عليه بعد فراغ مكدس تعديلات الصفحة، والمكدس
+    /// يُفرَّغ هنا كما في كل تغيير بنيوي للصفحات).
+    @discardableResult
+    func importPDFsAfterPage(urls: [URL], documentID: UUID, after pageIndex: Int,
+                             undoManager: UndoManager?,
+                             progress: (@MainActor (Int, Int, String) -> Void)? = nil) async -> PDFInsertionResult {
+        var result = PDFInsertionResult()
+        guard !urls.isEmpty else { return result }
+        guard let initialIndex = documentIndex(documentID),
+              documents[initialIndex].pages.indices.contains(pageIndex) else {
+            result.failures = urls.map {
+                PDFInsertionFailure(fileName: $0.lastPathComponent, reason: "المستند غير متاح")
+            }
+            return result
+        }
+        // مرساة بالهوية لا بالفهرس: لو تغيّرت الصفحات أثناء
+        // التصيير الطويل يبقى الإدراج بعد الصفحة نفسها.
+        let anchorPageID = documents[initialIndex].pages[pageIndex].id
+        let maximumTotalPages = 1000
+        var collected: [BoardPageData] = []
+
+        for (offset, url) in urls.enumerated() {
+            if Task.isCancelled {
+                result.cancelled = true
+                return result
+            }
+            let displayName = cleanedName(url.deletingPathExtension().lastPathComponent,
+                                          fallback: "PDF مستورد")
+            progress?(offset + 1, urls.count, url.lastPathComponent)
+
+            if collected.count >= maximumTotalPages {
+                result.truncatedFileNames.append(displayName)
+                continue
+            }
+            // فحص مسبق في الخلفية: التالف والمحمي بكلمة مرور
+            // يُرفضان قبل أي تصيير، وعدد الصفحات يكشف الاقتطاع
+            // بسقف الملف الواحد أو السقف الإجمالي.
+            let precheck = await Task.detached(priority: .userInitiated) {
+                Self.pdfImportPrecheck(url: url)
+            }.value
+            if let reason = precheck.failureReason {
+                result.failures.append(PDFInsertionFailure(fileName: displayName, reason: reason))
+                continue
+            }
+            let pages = await pagesFromPDF(url: url, sourceName: displayName)
+            if Task.isCancelled {
+                result.cancelled = true
+                return result
+            }
+            guard !pages.isEmpty else {
+                result.failures.append(PDFInsertionFailure(fileName: displayName,
+                                                           reason: "ملف تالف أو غير مقروء"))
+                continue
+            }
+            let accepted = Array(pages.prefix(maximumTotalPages - collected.count))
+            if accepted.count < precheck.pageCount {
+                result.truncatedFileNames.append(displayName)
+            }
+            collected.append(contentsOf: accepted)
+            result.importedFileCount += 1
+        }
+
+        guard !collected.isEmpty, let documentIdx = documentIndex(documentID) else { return result }
+        let anchorIndex = documents[documentIdx].pages.firstIndex { $0.id == anchorPageID }
+            ?? min(max(pageIndex, 0), documents[documentIdx].pages.count - 1)
+        let insertIndex = min(anchorIndex + 1, documents[documentIdx].pages.count)
+        documents[documentIdx].pages.insert(contentsOf: collected, at: insertIndex)
+        documents[documentIdx].renumberPages()
+        documents[documentIdx].modifiedAt = Date()
+        shiftPageIndicesForInsertion(documentID: documentID, insertIndex: insertIndex,
+                                     count: collected.count)
+        pruneUndoForIndexShift(documentID: documentID)
+        result.insertedPageCount = collected.count
+        result.firstInsertedIndex = insertIndex
+        registerImportedPagesUndo(documentID: documentID, anchorPageID: anchorPageID,
+                                  fallbackIndex: insertIndex, pages: collected,
+                                  undoManager: undoManager)
+        scheduleSave()
+        return result
+    }
+
+    /// فتح الملف وعدّ صفحاته وكشف قفله، خارج الخيط الرئيسي دائماً.
+    private nonisolated static func pdfImportPrecheck(url: URL) -> (pageCount: Int, failureReason: String?) {
+        let shouldStopAccessing = url.startAccessingSecurityScopedResource()
+        defer { if shouldStopAccessing { url.stopAccessingSecurityScopedResource() } }
+        guard let pdfDocument = PDFDocument(url: url) else {
+            return (0, "ملف تالف أو غير مقروء")
+        }
+        if pdfDocument.isLocked {
+            return (0, "محمي بكلمة مرور")
+        }
+        guard pdfDocument.pageCount > 0 else {
+            return (0, "لا يحتوي أي صفحة")
+        }
+        return (pdfDocument.pageCount, nil)
+    }
+
+    /// الفهارس النشطة بعد موضع الإدراج تنزاح بقدر الصفحات
+    /// المدرجة فتبقى كل نافذة على صفحتها نفسها؛ الواجهة تنقل
+    /// تحديدها هي إلى أول صفحة مستوردة بعد ذلك.
+    private func shiftPageIndicesForInsertion(documentID: UUID, insertIndex: Int, count: Int) {
+        if activeDocumentID == documentID, activePageIndex >= insertIndex {
+            activePageIndex += count
+        }
+        if secondaryDocumentID == documentID, secondaryPageIndex >= insertIndex {
+            secondaryPageIndex += count
+        }
+    }
+
+    private func registerImportedPagesUndo(documentID: UUID, anchorPageID: UUID,
+                                           fallbackIndex: Int, pages: [BoardPageData],
+                                           undoManager: UndoManager?) {
+        guard let undoManager, !pages.isEmpty else { return }
+        undoManager.registerUndo(withTarget: self) { session in
+            // التراجع يُستدعى من واجهة المحرر على الخيط الرئيسي.
+            MainActor.assumeIsolated {
+                session.removeImportedPages(documentID: documentID, anchorPageID: anchorPageID,
+                                            fallbackIndex: fallbackIndex, pages: pages,
+                                            undoManager: undoManager)
+            }
+        }
+        undoManager.setActionName("استيراد PDF")
+    }
+
+    /// تراجع الاستيراد: إزالة الصفحات المستوردة كلها بهوياتها
+    /// أينما صارت، خطوة واحدة، مع تسجيل إعادتها.
+    private func removeImportedPages(documentID: UUID, anchorPageID: UUID,
+                                     fallbackIndex: Int, pages: [BoardPageData],
+                                     undoManager: UndoManager?) {
+        guard let documentIdx = documentIndex(documentID) else { return }
+        let importedIDs = Set(pages.map(\.id))
+        let removedIndices = documents[documentIdx].pages.indices.filter {
+            importedIDs.contains(documents[documentIdx].pages[$0].id)
+        }
+        guard !removedIndices.isEmpty else { return }
+        // النسخ الحالية كما هي في المستند (بأي تعديل لاحق عليها)
+        // هي ما تعيده الإعادة، لا نسخ لحظة الاستيراد.
+        let presentPages = documents[documentIdx].pages.filter { importedIDs.contains($0.id) }
+        for page in presentPages {
+            for video in page.extras.videos {
+                BoardVideoPlaybackCenter.shared.stop(videoID: video.id)
+            }
+        }
+        documents[documentIdx].pages.removeAll { importedIDs.contains($0.id) }
+        if documents[documentIdx].pages.isEmpty { documents[documentIdx].pages = [BoardPageData()] }
+        documents[documentIdx].renumberPages()
+        documents[documentIdx].modifiedAt = Date()
+        adjustPageIndicesAfterRemoval(documentID: documentID, removedIndices: removedIndices,
+                                      anchorPageID: anchorPageID)
+        pruneUndoForIndexShift(documentID: documentID)
+        if let undoManager {
+            undoManager.registerUndo(withTarget: self) { session in
+                MainActor.assumeIsolated {
+                    session.reinsertImportedPages(documentID: documentID, anchorPageID: anchorPageID,
+                                                  fallbackIndex: fallbackIndex, pages: presentPages,
+                                                  undoManager: undoManager)
+                }
+            }
+            undoManager.setActionName("استيراد PDF")
+        }
+        scheduleSave()
+    }
+
+    /// إعادة الاستيراد المتراجَع عنه: الصفحات نفسها بعد الصفحة
+    /// المرساة نفسها، مع تسجيل تراجعها من جديد.
+    private func reinsertImportedPages(documentID: UUID, anchorPageID: UUID,
+                                       fallbackIndex: Int, pages: [BoardPageData],
+                                       undoManager: UndoManager?) {
+        guard let documentIdx = documentIndex(documentID), !pages.isEmpty else { return }
+        let existingIDs = Set(documents[documentIdx].pages.map(\.id))
+        let missing = pages.filter { !existingIDs.contains($0.id) }
+        guard !missing.isEmpty else { return }
+        let anchorIndex = documents[documentIdx].pages.firstIndex { $0.id == anchorPageID }
+        let insertIndex = anchorIndex.map { min($0 + 1, documents[documentIdx].pages.count) }
+            ?? min(max(fallbackIndex, 0), documents[documentIdx].pages.count)
+        documents[documentIdx].pages.insert(contentsOf: missing, at: insertIndex)
+        documents[documentIdx].renumberPages()
+        documents[documentIdx].modifiedAt = Date()
+        shiftPageIndicesForInsertion(documentID: documentID, insertIndex: insertIndex,
+                                     count: missing.count)
+        pruneUndoForIndexShift(documentID: documentID)
+        registerImportedPagesUndo(documentID: documentID, anchorPageID: anchorPageID,
+                                  fallbackIndex: insertIndex, pages: missing,
+                                  undoManager: undoManager)
+        scheduleSave()
+    }
+
+    private func adjustPageIndicesAfterRemoval(documentID: UUID, removedIndices: [Int],
+                                               anchorPageID: UUID) {
+        guard let documentIdx = documentIndex(documentID) else { return }
+        let lastIndex = max(documents[documentIdx].pages.count - 1, 0)
+        func adjusted(_ index: Int) -> Int {
+            if removedIndices.contains(index),
+               let anchorIndex = documents[documentIdx].pages.firstIndex(where: { $0.id == anchorPageID }) {
+                return anchorIndex
+            }
+            let removedBefore = removedIndices.filter { $0 < index }.count
+            return min(max(index - removedBefore, 0), lastIndex)
+        }
+        if activeDocumentID == documentID { activePageIndex = adjusted(activePageIndex) }
+        if secondaryDocumentID == documentID { secondaryPageIndex = adjusted(secondaryPageIndex) }
+    }
+
     private func pagesFromPDF(url: URL, sourceName: String?) async -> [BoardPageData] {
         // العمل كله في الخلفية: كان الرسم وPNG لكل صفحة على الخيط
         // الرئيسي (EditorSession @MainActor) فيجمّد الواجهة ويستدعي
@@ -1576,6 +1817,13 @@ extension EditorSession {
                 runs.append(run)
             }
         }
+        // أنماط الفقرات المستخرجة تنتقل معها بنفس ترتيبها.
+        var extractedStyles: [ParagraphStyle] = []
+        for index in first...last {
+            extractedStyles.append(body.paragraphStyles.indices.contains(index)
+                                   ? body.paragraphStyles[index]
+                                   : ParagraphStyle())
+        }
         let extracted = BoardText(text: extractedText,
                                   rect: CGRect(x: rect.minX, y: writable.minY + CGFloat(first) * lineHeight,
                                                width: max(rect.width, 120), height: CGFloat(selected.count) * lineHeight),
@@ -1583,7 +1831,7 @@ extension EditorSession {
                                   isBold: body.isBold, isItalic: body.isItalic,
                                   isUnderlined: body.isUnderlined, isStrikethrough: body.isStrikethrough,
                                   alignment: body.alignment, forceRightToLeft: body.forceRightToLeft,
-                                  styleRuns: runs)
+                                  styleRuns: runs, paragraphStyles: extractedStyles)
         if removing {
             var deleteRange = charRange
             if NSMaxRange(deleteRange) < source.length {
@@ -1592,6 +1840,9 @@ extension EditorSession {
                 deleteRange.location -= 1
                 deleteRange.length += 1
             }
+            body.paragraphStyles = ParagraphStyle.adjusted(
+                body.paragraphStyles, oldText: body.text,
+                replacing: deleteRange, with: "")
             body.text = source.replacingCharacters(in: deleteRange, with: "")
             body.styleRuns = TextStyleRun.adjusted(body.styleRuns, replacing: deleteRange, withLength: 0)
         }
@@ -1684,14 +1935,18 @@ extension EditorSession {
         // سطر أخير فارغ بعد \n أخيرة هو موضع الجدول نفسه لا سطر فوقه.
         if prefix.hasSuffix("\n") { paragraphs.removeLast() }
         var lines = 0
-        for paragraph in paragraphs {
+        for (index, paragraph) in paragraphs.enumerated() {
             if paragraph.isEmpty {
                 lines += 1
                 continue
             }
+            let paragraphStyle = body.paragraphStyles.indices.contains(index)
+                ? body.paragraphStyles[index] : nil
             let attributes = TextFlow.attributes(paragraph, font: body.font,
                                                  spacing: page.lineSpacing,
-                                                 color: .black, arabic: body.isArabic)
+                                                 color: .black, arabic: body.isArabic,
+                                                 alignment: body.textAlignment,
+                                                 paragraphStyle: paragraphStyle)
             let measured = (paragraph as NSString).boundingRect(
                 with: CGSize(width: max(writable.width, 1), height: .greatestFiniteMagnitude),
                 options: [.usesLineFragmentOrigin], attributes: attributes, context: nil).height

@@ -437,7 +437,28 @@ struct BoardImage: Identifiable, Codable, Equatable {
 
 enum BoardTextAlignment: String, Codable, CaseIterable {
     case natural, left, center, right, justified
-    
+
+    init(nstextAlignment: NSTextAlignment) {
+        switch nstextAlignment {
+        case .left: self = .left
+        case .center: self = .center
+        case .right: self = .right
+        case .justified: self = .justified
+        default: self = .natural
+        }
+    }
+
+    /// nil لـ natural: تُحسم من اتجاه الفقرة نفسها (يمين لـ RTL ويسار لـ LTR).
+    var nsAlignment: NSTextAlignment? {
+        switch self {
+        case .natural: return nil
+        case .left: return .left
+        case .center: return .center
+        case .right: return .right
+        case .justified: return .justified
+        }
+    }
+
     var next: BoardTextAlignment {
         switch self {
         case .natural: return .left
@@ -556,6 +577,129 @@ struct TextStyleRun: Codable, Equatable {
             }
         }
         return result.filter { $0.length > 0 }
+    }
+}
+
+/// اتجاه ومحاذاة فقرة واحدة (سطر مفصول بـ \n) داخل نص الجسم أو
+/// صندوق نص: لكل سطر خصوصيته، فتغيير سطر لا يغيّر بقية الأسطر.
+/// تُحفظ في BoardText.paragraphStyles مفهرسة برقم الفقرة (٠ = أول
+/// سطر)، وغياب العنصر أو nil في أي حقل يعني الافتراضي القديم
+/// (محاذاة الصندوق واتجاه أول حرف قوي)، فالملفات القديمة تُقرأ
+/// وتُعرض كما كانت تماماً.
+struct ParagraphStyle: Codable, Equatable {
+    var alignment: BoardTextAlignment?
+    var rightToLeft: Bool?
+
+    init(alignment: BoardTextAlignment? = nil, rightToLeft: Bool? = nil) {
+        self.alignment = alignment
+        self.rightToLeft = rightToLeft
+    }
+
+    var isDefault: Bool { alignment == nil && rightToLeft == nil }
+
+    /// سقف دفاعي لعدد الفقرات المحفوظة من ملف تالف.
+    static let maxParagraphs = 100_000
+
+    private enum CodingKeys: String, CodingKey { case alignment, rightToLeft }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        alignment = try c.decodeIfPresent(BoardTextAlignment.self, forKey: .alignment)
+        rightToLeft = try c.decodeIfPresent(Bool.self, forKey: .rightToLeft)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(alignment, forKey: .alignment)
+        try c.encodeIfPresent(rightToLeft, forKey: .rightToLeft)
+    }
+
+    /// رقم الفقرة التي يقع فيها موضع حرفي (عدد فواصل \n قبله).
+    static func paragraphIndex(in source: NSString, at location: Int) -> Int {
+        let end = min(max(location, 0), source.length)
+        var index = 0
+        var position = 0
+        while position < end {
+            if source.character(at: position) == 0x0A { index += 1 }
+            position += 1
+        }
+        return index
+    }
+
+    static func paragraphCount(in text: String) -> Int {
+        text.unicodeScalars.reduce(1) { $0 + ($1.value == 0x0A ? 1 : 0) }
+    }
+
+    /// يقصّ العناصر الافتراضية الأخيرة: غيابها = افتراضي أصلاً،
+    /// فلا يتضخم الملف مع كل سطر فارغ في آخر النص.
+    static func trimmed(_ styles: [ParagraphStyle]) -> [ParagraphStyle] {
+        var result = Array(styles.prefix(maxParagraphs))
+        while let last = result.last, last.isDefault { result.removeLast() }
+        return result
+    }
+
+    /// يزيح أنماط الفقرات بعد استبدال نص (إدراج/حذف/لصق) حتى يبقى
+    /// كل نمط على فقرته: ما قبل التعديل ثابت، وما بعده ينزاح بعدد
+    /// الفقرات المضافة/المحذوفة، والفقرات الجديدة التي ينشئها
+    /// الإدراج ترث نمط فقرة بدايته (Enter يرث اتجاه ومحاذاة سابقه؛
+    /// inherited يمرّر النمط الفعّال المحسوم عند Enter وحده).
+    /// حذف فاصل بين فقرتين يدمجهما بنمط الأولى، وحذف فقرة
+    /// كاملة يبقي نمط الفقرة التي تصعد مكانها كما هو.
+    static func adjusted(_ styles: [ParagraphStyle], oldText: String,
+                         replacing range: NSRange, with inserted: String,
+                         inherited: ParagraphStyle? = nil) -> [ParagraphStyle] {
+        let source = oldText as NSString
+        let location = min(max(range.location, 0), source.length)
+        let length = min(max(range.length, 0), source.length - location)
+        let startParagraph = paragraphIndex(in: source, at: location)
+        let endParagraph = paragraphIndex(in: source, at: location + length)
+        let insertedBreaks = inserted.unicodeScalars.reduce(0) {
+            $0 + ($1.value == 0x0A ? 1 : 0)
+        }
+        let oldCount = paragraphCount(in: oldText)
+        let newCount = min(max(oldCount - (endParagraph - startParagraph)
+                               + insertedBreaks, 1), maxParagraphs)
+        func styleAt(_ index: Int) -> ParagraphStyle {
+            styles.indices.contains(index) ? styles[index] : ParagraphStyle()
+        }
+        var result = Array(repeating: ParagraphStyle(), count: newCount)
+        for index in 0..<min(startParagraph, newCount) {
+            result[index] = styleAt(index)
+        }
+        // باقي فقرة نهاية التعديل بعد المجال المحذوف: إن بقي منه
+        // نص ففقرته الأخيرة تحتفظ بنمطها هي، لا بنمط فقرة البداية
+        // (حذف سطر كامل لا يفرض نمطه على السطر الذي يصعد مكانه).
+        let endLocation = location + length
+        let remainderRemains = endParagraph > startParagraph
+            && endLocation < source.length
+            && source.character(at: endLocation) != 0x0A
+        let startsAtParagraphStart = location == 0
+            || source.character(at: location - 1) == 0x0A
+        if startParagraph < newCount {
+            result[startParagraph] = insertedBreaks == 0 && remainderRemains
+                && startsAtParagraphStart
+                ? styleAt(endParagraph) : styleAt(startParagraph)
+        }
+        if insertedBreaks > 0 {
+            let inherit = inherited ?? styleAt(startParagraph)
+            let lastNew = min(startParagraph + insertedBreaks, newCount - 1)
+            if lastNew > startParagraph {
+                for index in (startParagraph + 1)...lastNew {
+                    result[index] = inherit
+                }
+                if remainderRemains {
+                    result[lastNew] = styleAt(endParagraph)
+                }
+            }
+        }
+        var oldIndex = endParagraph + 1
+        while oldIndex < oldCount {
+            let newIndex = startParagraph + insertedBreaks + 1
+                + (oldIndex - endParagraph - 1)
+            if newIndex < newCount { result[newIndex] = styleAt(oldIndex) }
+            oldIndex += 1
+        }
+        return trimmed(result)
     }
 }
 
@@ -684,10 +828,13 @@ struct BoardText: Identifiable, Codable, Equatable {
     var forceRightToLeft: Bool?
     var styleRuns: [TextStyleRun] = []
     var fontName: String? = nil
+    /// اتجاه/محاذاة كل فقرة على حدة مفهرسة برقمها؛ فارغة في
+    /// الملفات القديمة فتسري محاذاة الصندوق والاتجاه التلقائي.
+    var paragraphStyles: [ParagraphStyle] = []
 
     init(id: UUID = UUID(), text: String, rect: CGRect, languageCode: String, fontSize: CGFloat = PageMetrics.fontSize,
          isBold: Bool = false, isItalic: Bool = false, isUnderlined: Bool = false, isStrikethrough: Bool = false,
-         alignment: BoardTextAlignment = .natural, forceRightToLeft: Bool? = nil, styleRuns: [TextStyleRun] = [], fontName: String? = nil) {
+         alignment: BoardTextAlignment = .natural, forceRightToLeft: Bool? = nil, styleRuns: [TextStyleRun] = [], fontName: String? = nil, paragraphStyles: [ParagraphStyle] = []) {
         let s = BoardSafe.rect(rect)
         self.id = id
         self.text = text
@@ -705,6 +852,7 @@ struct BoardText: Identifiable, Codable, Equatable {
         self.forceRightToLeft = forceRightToLeft
         self.styleRuns = styleRuns
         self.fontName = fontName
+        self.paragraphStyles = ParagraphStyle.trimmed(paragraphStyles)
     }
     
     var rect: CGRect { CGRect(x: x, y: y, width: w, height: h).standardized }
@@ -763,7 +911,7 @@ struct BoardText: Identifiable, Codable, Equatable {
     
     func draw(lineSpacing: CGFloat = 1.5) {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        let styled = TextFlow.attributed(text, font: font, spacing: lineSpacing, color: .black, arabic: isArabic, alignment: textAlignment)
+        let styled = TextFlow.attributed(text, font: font, spacing: lineSpacing, color: .black, arabic: isArabic, alignment: textAlignment, paragraphStyles: paragraphStyles)
         let full = NSRange(location: 0, length: styled.length)
         if isUnderlined { styled.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: full) }
         if isStrikethrough { styled.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: full) }
@@ -809,7 +957,7 @@ struct BoardText: Identifiable, Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, text, x, y, w, h, languageCode, fontSize, isBold, isItalic, isUnderlined, isStrikethrough, alignment, forceRightToLeft, styleRuns, fontName
+        case id, text, x, y, w, h, languageCode, fontSize, isBold, isItalic, isUnderlined, isStrikethrough, alignment, forceRightToLeft, styleRuns, fontName, paragraphStyles
     }
     
     init(from decoder: Decoder) throws {
@@ -830,6 +978,8 @@ struct BoardText: Identifiable, Codable, Equatable {
         forceRightToLeft = try c.decodeIfPresent(Bool.self, forKey: .forceRightToLeft)
         styleRuns = try c.decodeIfPresent([TextStyleRun].self, forKey: .styleRuns) ?? []
         fontName = try c.decodeIfPresent(String.self, forKey: .fontName)
+        paragraphStyles = ParagraphStyle.trimmed(
+            try c.decodeIfPresent([ParagraphStyle].self, forKey: .paragraphStyles) ?? [])
     }
     
     func encode(to encoder: Encoder) throws {
@@ -850,6 +1000,10 @@ struct BoardText: Identifiable, Codable, Equatable {
         try c.encodeIfPresent(forceRightToLeft, forKey: .forceRightToLeft)
         if !styleRuns.isEmpty { try c.encode(styleRuns, forKey: .styleRuns) }
         try c.encodeIfPresent(fontName, forKey: .fontName)
+        let savedParagraphStyles = ParagraphStyle.trimmed(paragraphStyles)
+        if !savedParagraphStyles.isEmpty {
+            try c.encode(savedParagraphStyles, forKey: .paragraphStyles)
+        }
     }
 }
 

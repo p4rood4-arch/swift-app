@@ -30,7 +30,7 @@ struct ClaudeHeaderButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .background(RoundedRectangle(cornerRadius: 10)
-                .fill(Color.accentColor.opacity(configuration.isPressed ? 0.22 : 0)))
+                .fill(PagesTheme.accent.opacity(configuration.isPressed ? 0.22 : 0)))
             .scaleEffect(configuration.isPressed ? 1.12 : 1)
             .animation(.spring(response: 0.22, dampingFraction: 0.7), value: configuration.isPressed)
     }
@@ -561,11 +561,11 @@ final class MCPServerManager: ObservableObject {
         Command topic (Muse -> app): \(relay.commandTopic)
         Event topic (app -> Muse): \(relay.eventTopic)
         Publish commands: POST https://ntfy.envs.net/\(relay.commandTopic) body JSON {"kind":"tool","id":"1","name":"get_current_page","arguments":{}}
-        Chat to Omar: {"kind":"chat","from":"muse","text":"..."}
+        Note: Omar chats only in the model interface; do not send chat messages into the app.
         Lesson video tool: record_lesson {title, segments:[{text, point_text?, seconds?}]}
         Window tools (Muse moves/resizes its own panel live): set_window {x,y,width,height fractions 0-1, any subset}, minimize_window {}, maximize_window {}, reset_window {}, get_window {}
         Speaking animation (mini call card): {"kind":"speaking","on":true} / {"kind":"speaking","on":false}
-        Listen results/chat: GET https://ntfy.envs.net/\(relay.eventTopic)/json
+        Listen results: GET https://ntfy.envs.net/\(relay.eventTopic)/json
         Local MCP URL: \(localAddress)
         Authorization: Bearer \(token)
         ملاحظة: الربط التلقائي يعمل بلا نفق ما دام التطبيق مفتوحاً في المقدمة. لا تشارك الرمز؛ الموضوعات مشتقة منه سراً.
@@ -2778,11 +2778,13 @@ struct MCPSettingsView: View {
     @ObservedObject private var server = MCPServerManager.shared
     @ObservedObject private var relay = MuseRelayManager.shared
     @State private var copied = false
+    @State private var showModelPicker = false
     @AppStorage(MuseWebSession.threadURLKey) private var threadURL = MuseWebSession.defaultThreadURL
 
     var body: some View {
         Form {
             serverSection
+            modelPickerSection
             webSection
             LessonVideoSettingsSection()
             tokenSection
@@ -2793,6 +2795,7 @@ struct MCPSettingsView: View {
                 }
             }
         }
+        .sheet(isPresented: $showModelPicker) { AIModelPickerView() }
         .navigationTitle("خادم MCP")
         .environment(\.layoutDirection, .rightToLeft)
     }
@@ -2821,10 +2824,23 @@ struct MCPSettingsView: View {
                 } label: {
                     Label("نسخ معلومات الربط كاملة (العنوان + الرمز)", systemImage: "sparkles")
                 }
-                Text("بعد أول تفعيل، يعمل الخادم تلقائياً كلما فتحت التطبيق، ويبقى الرمز ثابتاً حتى تنشئ رمزاً جديداً بنفسك. الضغط المطوّل على أيقونة Muse في شريط الأدوات ينسخ معلومات الربط كاملة بضغطة واحدة.")
+                Text("بعد أول تفعيل، يعمل الخادم تلقائياً كلما فتحت التطبيق، ويبقى الرمز ثابتاً حتى تنشئ رمزاً جديداً بنفسك. الضغط المطوّل على زر الذكاء في الشريط السفلي يفتح قائمة اختيار النموذج (Muse وChatGPT وGemini وClaude ورابط MCP عام) لنسخ العنوان وفتح موقع النموذج.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
+    }
+
+    private var modelPickerSection: some View {
+        Section("نماذج الذكاء الاصطناعي") {
+            Button {
+                showModelPicker = true
+            } label: {
+                Label("اختيار نموذج وربطه بـ MCP", systemImage: "sparkles")
+            }
+            Text("الدردشة تكون من واجهة النموذج نفسه فقط؛ لا توجد دردشة سريعة داخل التطبيق. الربط يتم من حسابك في موقع النموذج، ولا ربط تلقائياً من التطبيق.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
     }
 
     private var webSection: some View {
@@ -2871,9 +2887,9 @@ struct MCPSettingsView: View {
 
     private var howToSection: some View {
             Section("طريقة الربط مع Muse") {
-                Text("الربط تلقائي الآن وبلا نفق: التطبيق يتصل صادراً إلى ntfy.envs.net بموضوعين سريين مشتقين من رمز الوصول، فيصل Muse إلى أدوات التطبيق ويرد عليك في نافذته داخل التطبيق.")
+                Text("الربط تلقائي الآن وبلا نفق: التطبيق يتصل صادراً إلى ntfy.envs.net بموضوعين سريين مشتقين من رمز الوصول، فيصل Muse إلى أدوات التطبيق، والدردشة تكون من واجهة Muse نفسه لا من داخل التطبيق.")
                 Text("1. شغّل الخادم من الأعلى (أو افتح نافذة Muse من أيقونتها) واترك التطبيق في المقدمة.")
-                Text("2. أول مرة فقط: اضغط «نسخ معلومات الربط كاملة» والصقها عند Muse في المحادثة. بعدها يعمل الربط تلقائياً عند فتح التطبيق.")
+                Text("2. أول مرة فقط: اضغط «نسخ معلومات الربط كاملة» والصقها في محادثتك مع Muse في موقعه. بعدها يعمل الربط تلقائياً عند فتح التطبيق.")
                 Text("النفق (Cloudflare Tunnel أو ngrok على المنفذ \(MCPServerManager.port)) صار اختيارياً لمن يريد MCP المحلي المباشر، وليس مطلوباً للربط التلقائي.")
                 Text("تنبيه أمان: موضوعات الربط مشتقة سراً من رمز الوصول؛ لا تشارك الرمز ولا معلومات الربط مع أحد غير Muse.")
                     .foregroundStyle(.secondary)
@@ -2887,7 +2903,7 @@ struct MCPSettingsView: View {
 
 /// الربط التلقائي: التطبيق يتصل صادراً إلى ntfy.envs.net بموضوعين سريين مشتقين من رمز MCP،
 /// فلا حاجة لنفق (Tunnel) ولا لعنوان عام. Muse ينشر الأوامر/الردود على موضوع cmd،
-/// والتطبيق ينشر النتائج ورسائل عمر على موضوع evt.
+/// والتطبيق ينشر النتائج على موضوع evt.
 /// اشتقاق الموضوع: base = "civilboard-" + أول 32 حرفاً سداسياً من SHA256(token)
 /// cmd = base + "-cmd" ، evt = base + "-evt"
 @MainActor
@@ -3095,9 +3111,7 @@ final class MuseRelayManager: ObservableObject {
                                     "ok": allOK, "text": parts.joined(separator: "\n\n")])
             }
         case "chat":
-            let from = payload["from"] as? String ?? "muse"
-            guard from == "muse", let text = payload["text"] as? String, !text.isEmpty else { return }
-            MuseChatStore.shared.append(from: "muse", text: text)
+            break // أُزيلت الدردشة السريعة؛ الدردشة من واجهة النموذج فقط، والرسالة تُتجاهل بصمت
         case "speaking":
             break // أُزيلت نافذة الأفاتار؛ المكالمة الحقيقية في تطبيق Muse
         case "ping":
@@ -3156,52 +3170,7 @@ final class MuseRelayManager: ObservableObject {
         }
         statusMessage = "تعذّر إرسال نتيجة إلى Muse، تحقق من الاتصال"
     }
-
-    func sendChat(_ text: String) {
-        Task { @MainActor in
-            await publish(["kind": "chat", "from": "omar", "text": text,
-                           "id": UUID().uuidString,
-                           "time": ISO8601DateFormatter().string(from: Date())])
-        }
-    }
 }
-
-// MARK: - Muse chat store (محادثة Muse المحفوظة)
-
-struct MuseChatMessage: Identifiable, Codable, Equatable {
-    var id: UUID = UUID()
-    var from: String // "omar" أو "muse"
-    var text: String
-    var date: Date = Date()
-}
-
-@MainActor
-final class MuseChatStore: ObservableObject {
-    static let shared = MuseChatStore()
-    @Published private(set) var messages: [MuseChatMessage] = []
-    private static let key = "CivilBoard.MuseChat.Messages"
-
-    private init() {
-        if let data = UserDefaults.standard.data(forKey: Self.key),
-           let decoded = try? JSONDecoder().decode([MuseChatMessage].self, from: data) {
-            messages = decoded
-        }
-    }
-
-    func append(from: String, text: String) {
-        messages.append(MuseChatMessage(from: from, text: text))
-        if messages.count > 100 { messages = Array(messages.suffix(100)) }
-        if let data = try? JSONEncoder().encode(messages) {
-            UserDefaults.standard.set(data, forKey: Self.key)
-        }
-    }
-
-    func clear() {
-        messages = []
-        UserDefaults.standard.removeObject(forKey: Self.key)
-    }
-}
-
 
 // MARK: - Muse web session (موقع Muse نفسه داخل النافذة)
 
@@ -3306,10 +3275,11 @@ struct MuseWebView: UIViewRepresentable {
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 }
 
-// MARK: - Muse chat panel (نافذة Muse في النصف العلوي)
+// MARK: - Muse web panel (نافذة موقع Muse في النصف العلوي)
 
-/// لوحة محادثة Muse: تحتل النصف العلوي تقريباً فيبقى الملف ظاهراً تحتها،
-/// والإدخال بكيبورد التطبيق المصنوع (لا كيبورد الجهاز).
+/// لوحة موقع Muse: تحتل النصف العلوي تقريباً فيبقى الملف ظاهراً تحتها،
+/// والدردشة من واجهة النموذج نفسه فقط (لا دردشة سريعة داخل التطبيق)،
+/// والإدخال في الموقع بكيبورد التطبيق المصنوع (لا كيبورد الجهاز).
 /// حدود السحب الحي لنافذة Muse: يحسبها المضيف من الإطار المعروض حتى تبقى
 /// النافذة داخل الشاشة أثناء السحب دون أي كتابة حالة لكل إطار.
 struct MusePanelDragLimits {
@@ -3387,11 +3357,7 @@ struct MuseChatPanelView: View {
 
     @ObservedObject private var relay = MuseRelayManager.shared
     @ObservedObject private var server = MCPServerManager.shared
-    @ObservedObject private var chat = MuseChatStore.shared
-    @State private var draft = ""
-    @State private var showKeyboard = true
     @State private var showSettings = false
-    @AppStorage("CivilBoard.Claude.PanelTab") private var panelTab = 0 // 0 الموقع، 1 المحادثة السريعة
     @State private var webDraft = ""
     @State private var showWebKeyboard = false
     @State private var suppressWebDraft = false
@@ -3403,15 +3369,7 @@ struct MuseChatPanelView: View {
             topMoveGrip
             header
             Divider()
-            Picker("", selection: $panelTab) {
-                Text("الموقع").tag(0)
-                Text("المحادثة السريعة").tag(1)
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            Divider()
-            tabContent
+            webTab
             splitDivider
         }
         .onChange(of: webDraft) { oldValue, newValue in
@@ -3434,22 +3392,13 @@ struct MuseChatPanelView: View {
         .sheet(isPresented: $showSettings) {
             NavigationStack {
                 MCPSettingsView()
-                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("إغلاق") { showSettings = false } } }
             }
+            .pagesBottomDone(title: "إغلاق") { showSettings = false }
         }
         .onAppear {
             server.start()
             web.ensureLoaded()
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        }
-    }
-
-    @ViewBuilder
-    private var tabContent: some View {
-        if panelTab == 0 {
-            webTab
-        } else {
-            chatTab
         }
     }
 
@@ -3466,29 +3415,17 @@ struct MuseChatPanelView: View {
         }
     }
 
-    @ViewBuilder
-    private var chatTab: some View {
-        messagesList
-        Divider()
-        inputBar
-        if showKeyboard {
-            GlobalKeyboardView(text: $draft, usesBindingOnly: true, showsFormatBar: false) {
-                showKeyboard = false
-            }
-        }
-    }
-
     /// شريط علوي واضح بعرض النافذة: اسحبه من أي مكان لتحريك النافذة يميناً ويساراً وأعلى وأسفل.
     private var topMoveGrip: some View {
         ZStack {
-            Color.accentColor.opacity(0.16)
+            PagesTheme.accent.opacity(0.16)
             HStack(spacing: 8) {
                 Image(systemName: "arrow.left.and.right")
-                Capsule().fill(Color.accentColor.opacity(0.75)).frame(width: 72, height: 6)
+                Capsule().fill(PagesTheme.accent.opacity(0.75)).frame(width: 72, height: 6)
                 Image(systemName: "arrow.up.and.down")
             }
             .font(.system(size: 13, weight: .bold))
-            .foregroundStyle(Color.accentColor)
+            .foregroundStyle(PagesTheme.accent)
         }
         .frame(height: 28)
         .contentShape(Rectangle())
@@ -3502,9 +3439,9 @@ struct MuseChatPanelView: View {
     /// ولا يغطي إلا حافة المحتوى فلا يتعارض مع تمرير الموقع في الداخل.
     private var sideMoveGrip: some View {
         ZStack {
-            Color.accentColor.opacity(0.14)
+            PagesTheme.accent.opacity(0.14)
             Capsule()
-                .fill(Color.accentColor.opacity(0.75))
+                .fill(PagesTheme.accent.opacity(0.75))
                 .frame(width: 6, height: 72)
         }
         .frame(width: 28)
@@ -3529,7 +3466,7 @@ struct MuseChatPanelView: View {
     }
 
     private func resizeHandle(leading: Bool) -> some View {
-        Circle().fill(Color.accentColor.opacity(0.9))
+        Circle().fill(PagesTheme.accent.opacity(0.9))
             .frame(width: 26, height: 26)
             .overlay(Image(systemName: leading ? "arrow.down.left" : "arrow.down.right")
                 .font(.system(size: 11, weight: .bold)).foregroundStyle(.white))
@@ -3573,7 +3510,7 @@ struct MuseChatPanelView: View {
             Button { onClose() } label: {
                 Image(systemName: "chevron.up.circle.fill")
                     .font(.system(size: 28))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(PagesTheme.accent)
                     .frame(width: 44, height: 44)
             }
             .accessibilityLabel("إغلاق نافذة Muse")
@@ -3585,23 +3522,23 @@ struct MuseChatPanelView: View {
             .accessibilityLabel(isMinimized ? "استعادة حجم نافذة Muse" : "تصغير نافذة Muse إلى نافذة عائمة صغيرة")
             Button { onSnapToHalf?() } label: {
                 Image(systemName: "rectangle.split.1x2.fill")
-                    .font(.system(size: 22)).foregroundStyle(Color.accentColor)
+                    .font(.system(size: 22)).foregroundStyle(PagesTheme.accent)
                     .frame(width: 38, height: 40)
             }
             .accessibilityLabel("إعادة نافذة Muse إلى النصف العلوي داخل الشاشة")
             Button { ClaudeWindowState.shared.snapPhysical(side: .left) } label: {
                 Image(systemName: "rectangle.lefthalf.inset.filled")
-                    .font(.system(size: 22)).foregroundStyle(Color.accentColor)
+                    .font(.system(size: 22)).foregroundStyle(PagesTheme.accent)
                     .frame(width: 44, height: 44)
             }
             .accessibilityLabel("إلصاق نافذة Muse باليسار الفيزيائي")
             Button { ClaudeWindowState.shared.snapPhysical(side: .right) } label: {
                 Image(systemName: "rectangle.righthalf.inset.filled")
-                    .font(.system(size: 22)).foregroundStyle(Color.accentColor)
+                    .font(.system(size: 22)).foregroundStyle(PagesTheme.accent)
                     .frame(width: 44, height: 44)
             }
             .accessibilityLabel("إلصاق نافذة Muse باليمين الفيزيائي")
-            Image(systemName: "sparkles").foregroundStyle(Color.accentColor)
+            Image(systemName: "sparkles").foregroundStyle(PagesTheme.accent)
             VStack(alignment: .leading, spacing: 1) {
                 Text("Muse").font(.headline)
                 HStack(spacing: 5) {
@@ -3611,7 +3548,7 @@ struct MuseChatPanelView: View {
                 }
             }
             Spacer()
-            if panelTab == 0 {
+            Group {
                 Button { web.goBack() } label: {
                     Image(systemName: "chevron.forward").frame(width: 34, height: 36)
                 }
@@ -3649,79 +3586,6 @@ struct MuseChatPanelView: View {
         .onTapGesture(count: 2) { onSnapToHalf?() }
     }
 
-    private var messagesList: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    if chat.messages.isEmpty {
-                        Text("اكتب لي هنا بكيبورد التطبيق، وسأرد عليك وأعمل معك في الملف مباشرة (شرح، ترجمة، كتابة، تلوين، مقاطع يوتيوب). أول مرة فقط: اضغط مطوّلاً على أيقونة Muse والصق معلومات الربط عندي في المحادثة.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .padding(12)
-                    }
-                    ForEach(chat.messages) { message in
-                        messageRow(message)
-                    }
-                }
-                .padding(12)
-            }
-            .onChange(of: chat.messages.count) { _, _ in
-                if let last = chat.messages.last {
-                    withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
-                }
-            }
-            .onAppear {
-                if let last = chat.messages.last { proxy.scrollTo(last.id, anchor: .bottom) }
-            }
-        }
-        .frame(maxHeight: .infinity)
-    }
-
-    private func messageRow(_ message: MuseChatMessage) -> some View {
-        let mine = message.from == "omar"
-        let bubble: Color = mine ? Color.accentColor : Color(uiColor: .secondarySystemBackground)
-        let foreground: Color = mine ? Color.white : Color.primary
-        return HStack {
-            if mine { Spacer(minLength: 40) }
-            Text(message.text)
-                .font(.body)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(bubble)
-                .foregroundStyle(foreground)
-                .clipShape(RoundedRectangle(cornerRadius: 16))
-            if !mine { Spacer(minLength: 40) }
-        }
-        .id(message.id)
-    }
-
-    private var inputBar: some View {
-        HStack(alignment: .bottom, spacing: 10) {
-            Text(draft.isEmpty ? "اكتب رسالتك إلى Muse…" : draft)
-                .font(.body)
-                .foregroundStyle(draft.isEmpty ? Color.secondary : Color.primary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(Color(uiColor: .secondarySystemBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 14))
-                .contentShape(Rectangle())
-                .onTapGesture { showKeyboard = true }
-            Button {
-                send()
-            } label: {
-                Image(systemName: "arrow.up.circle.fill")
-                    .font(.system(size: 34))
-                    .foregroundStyle(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                     ? Color.gray.opacity(0.5) : Color.accentColor)
-            }
-            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            .accessibilityLabel("إرسال إلى Muse")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-    }
-
     /// يحوّل تغيّر نص كيبورد التطبيق إلى إدخال/حذف داخل حقل موقع Muse المركّز.
     private func applyWebDraftDiff(from oldValue: String, to newValue: String) {
         let oldChars = Array(oldValue)
@@ -3739,14 +3603,5 @@ struct MuseChatPanelView: View {
         let inserted = String(newChars[prefix..<(newChars.count - suffix)])
         if removed > 0 { web.deleteBackward(count: removed) }
         if !inserted.isEmpty { web.insertText(inserted) }
-    }
-
-    private func send() {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        server.start()
-        chat.append(from: "omar", text: text)
-        relay.sendChat(text)
-        draft = ""
     }
 }

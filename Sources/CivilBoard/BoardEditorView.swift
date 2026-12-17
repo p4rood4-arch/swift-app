@@ -1,6 +1,10 @@
 import SwiftUI
 import UIKit
 
+/// ملاحظة: حالة handwriting باقية للتوافق فقط (ترتيب محفوظ قديم
+/// وMCP tap_toolbar)؛ لا زر مستقل لها في الشريط بعد الآن، إذ
+/// انتقل تحويل خط اليد إلى خيارات القلم العادي، وتُصفّى من
+/// toolbarOrder فلا تُرسم أبداً.
 enum ToolbarItemID: String, CaseIterable, Identifiable {
     case pages, split, record, audioRecord, camera, insert, shapes, tables, select, pen, handwriting, highlighter, pointer, prev, next, settings, search, muse
     var id: String { rawValue }
@@ -53,6 +57,7 @@ struct BoardEditorView: View {
     @State private var showHighlighterSettings = false
     @State private var showPageSettings = false
     @State private var showSearch = false
+    @State private var showAIModelPicker = false
     @State private var showShapeGallery = false
     @State private var showInsertMenu = false
     @State private var showGalleryImporter = false
@@ -67,7 +72,7 @@ struct BoardEditorView: View {
     @StateObject private var mcpServer = MCPServerManager.shared
     @StateObject private var museRelay = MuseRelayManager.shared
     @StateObject private var audioRecorder = AudioAnchorRecorder.shared
-    @AppStorage("CivilBoard.ToolbarOrder") private var toolbarOrderString: String = "pages,split,record,audioRecord,camera,insert,shapes,tables,select,pen,handwriting,highlighter,pointer,search,muse,settings"
+    @AppStorage("CivilBoard.ToolbarOrder") private var toolbarOrderString: String = "pages,split,record,audioRecord,camera,insert,shapes,tables,select,pen,highlighter,pointer,search,muse,settings"
     @State private var deleteSelectionRequest = 0
     /// ورقة تالية تنتظر انتهاء إغلاق الورقة الحالية فعلاً،
     /// بدل مؤقّت ثابت قد يفتحها مبكراً فتضيع أو متأخراً فتبدو
@@ -90,12 +95,14 @@ struct BoardEditorView: View {
     private var toolbarOrder: [ToolbarItemID] {
         // الترتيب من الإعدادات/MCP (set_toolbar_order)؛ الناقص يُلحق بالافتراضي.
         // أسهم الصفحات والتراجع/الإعادة في مجموعة عمودية منفصلة أسفل الشريط.
-        let fallback: [ToolbarItemID] = [.pages, .split, .record, .audioRecord, .camera, .insert, .shapes, .tables, .select, .pen, .handwriting, .highlighter, .pointer, .search, .muse, .settings]
+        let fallback: [ToolbarItemID] = [.pages, .split, .record, .audioRecord, .camera, .insert, .shapes, .tables, .select, .pen, .highlighter, .pointer, .search, .muse, .settings]
         var result: [ToolbarItemID] = []
         for raw in toolbarOrderString.split(separator: ",") {
             let id = raw.trimmingCharacters(in: .whitespaces)
+            // handwriting في ترتيب قديم/MCP تُتجاهل هنا فلا تظهر
+            // كزر مستقل ولا تكسر فكّ الترتيب.
             if let item = ToolbarItemID(rawValue: id), item != .prev, item != .next,
-               !result.contains(item) {
+               item != .handwriting, !result.contains(item) {
                 result.append(item)
             }
         }
@@ -209,6 +216,15 @@ struct BoardEditorView: View {
             handleUIControl(note.userInfo ?? [:])
         }
         .onAppear {
+            // ترحيل آمن: حذف handwriting من الترتيب المحفوظ قديماً
+            // (صار داخل القلم) مع إبقاء بقية الترتيب كما هو تماماً.
+            let savedOrderTokens = toolbarOrderString.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && $0 != ToolbarItemID.handwriting.rawValue }
+            if !savedOrderTokens.isEmpty,
+               savedOrderTokens.joined(separator: ",") != toolbarOrderString {
+                toolbarOrderString = savedOrderTokens.joined(separator: ",")
+            }
             let defaults = UserDefaults.standard
             if let hex = defaults.string(forKey: "CivilBoard.PenColorHex"),
                let c = UIColor(hex: hex) { penColor = c }
@@ -335,6 +351,9 @@ struct BoardEditorView: View {
                     insertVideo(fileName: fileName, aspectRatio: aspectRatio)
                 },
                 onClose: { showVideoEditor = false })
+        }
+        .sheet(isPresented: $showAIModelPicker, onDismiss: { runPendingSheetOpen() }) {
+            AIModelPickerView()
         }
         .sheet(isPresented: $showSearch, onDismiss: { runPendingSheetOpen() }) {
             LibrarySearchView(session: session) { documentID, pageIndex in
@@ -571,14 +590,24 @@ struct BoardEditorView: View {
         GeometryReader { geometry in
             if let document = session.document(documentID), !document.pages.isEmpty {
                 ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(spacing: 18) {
+                    // فراغ رفيع أنيق (8pt) بين الصفحات المتتالية بدل
+                    // 18: حدود الصفحة تبقى واضحة بالخط الرفيع والظل
+                    // الخفيف، وتتبع الصفحة الحالية والتمرير لصفحة
+                    // يعتمدان على معرّفات الصفحات لا على المسافة.
+                    LazyVStack(spacing: 8) {
                         ForEach(Array(document.pages.enumerated()), id: \.element.id) { index, page in
                             singlePageEditor(documentID: documentID, index: index,
                                              activeIndex: pageIndex.wrappedValue, pane: pane)
                                 .frame(width: geometry.size.width,
                                        height: displayedPageHeight(page: page, availableWidth: geometry.size.width))
                                 .background(Color.white)
-                                .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
+                                .overlay {
+                                    Rectangle()
+                                        .stroke(Color.black.opacity(0.10),
+                                                lineWidth: 0.5)
+                                        .allowsHitTesting(false)
+                                }
+                                .shadow(color: .black.opacity(0.08), radius: 4, y: 1)
                                 .id(index)
                         }
 
@@ -699,25 +728,42 @@ struct BoardEditorView: View {
         case .tables: editorToolbarButton(selected: false, icon: "tablecells", action: { insertTableNow() }, longPress: nil)
         case .search: editorToolbarButton(selected: false, icon: "magnifyingglass", action: { commitPageText(); showSearch = true }, longPress: nil)
         case .select: editorToolbarButton(selected: tool == .select, icon: BoardTool.select.systemImage, action: { tool = (tool == .select) ? .none : .select }, longPress: { showYouTube = true })
-        case .pen: editorToolbarButton(selected: tool == .pen, icon: BoardTool.pen.systemImage, action: { tool = (tool == .pen) ? .none : .pen }, longPress: { tool = .pen; showPenSettings = true })
-        case .handwriting: editorToolbarButton(selected: handwritingEnabled, icon: "scribble.variable", action: {
-            handwritingEnabled.toggle()
-            if handwritingEnabled { tool = .pen }
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        }, longPress: { tool = .pen; showPenSettings = true })
+        case .pen:
+            // القلم العادي يحمل تحويل خط اليد: نقرة تختار القلم
+            // فوراً، وضغط مطوّل يفتح خيارات القلم وفيها مفتاح
+            // «تحويل خط اليد إلى نص». النقطة الخضراء على الزر نفسه
+            // تعني أن التحويل مفعّل، حتى لو لم يكن القلم مختاراً.
+            editorToolbarButton(selected: tool == .pen, icon: BoardTool.pen.systemImage, action: { tool = (tool == .pen) ? .none : .pen }, longPress: { tool = .pen; showPenSettings = true })
+                .overlay(alignment: .topTrailing) {
+                    if handwritingEnabled {
+                        Circle().fill(Color.green)
+                            .frame(width: 9, height: 9)
+                            .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                            .offset(x: 2, y: -2)
+                    }
+                }
+                .accessibilityLabel(handwritingEnabled
+                    ? "القلم، تحويل خط اليد إلى نص مفعّل"
+                    : "القلم، تحويل خط اليد إلى نص غير مفعّل")
+                .accessibilityHint("ضغط مطوّل لخيارات القلم وتحويل خط اليد إلى نص")
+        case .handwriting:
+            // لا زر مستقل بعد الآن: الحالة للتوافق فقط وتُصفّى من
+            // toolbarOrder، فهذا الفرع لا يُرسم أبداً.
+            EmptyView()
         case .highlighter: editorToolbarButton(selected: tool == .highlighter, icon: BoardTool.highlighter.systemImage, action: { tool = (tool == .highlighter) ? .none : .highlighter }, longPress: { tool = .highlighter; showHighlighterSettings = true })
         case .pointer: pointerToolbarButton
         case .prev: NavigationButtonView(icon: "chevron.up", tap: { previousPage() })
         case .next: NavigationButtonView(icon: "chevron.down", tap: { nextPageOrCreate() })
         case .muse:
-            // أيقونة Muse: نقر يفتح نافذة المحادثة في النصف العلوي، وضغط مطوّل ينسخ معلومات الربط.
+            // أيقونة الذكاء: نقر يفتح نافذة موقع النموذج، وضغط مطوّل يفتح اختيار النموذج وربطه بـMCP.
             editorToolbarButton(selected: museWindow.isVisible, icon: "sparkles", action: {
                 commitPageText()
                 mcpServer.start()
                 withAnimation { museWindow.isVisible.toggle() }
             }, longPress: {
+                commitPageText()
                 mcpServer.start()
-                mcpServer.copyConnectionInfo()
+                presentSheet { showAIModelPicker = true }
             })
             .overlay(alignment: .topTrailing) {
                 Circle().fill(museRelay.isConnected ? Color.green : Color.gray.opacity(0.6))
@@ -946,7 +992,7 @@ extension BoardEditorView {
             || showAudioClips || showShapeGallery
             || showSearch || showPhotos || showCamera
             || showInsertMenu || showGalleryImporter || showFileImporter
-            || showDrawingInsert || showVideoEditor
+            || showDrawingInsert || showVideoEditor || showAIModelPicker
     }
 
     private func closeSheets() {
@@ -958,7 +1004,7 @@ extension BoardEditorView {
         showPhotos = false; showCamera = false
         showInsertMenu = false; showGalleryImporter = false
         showFileImporter = false; showDrawingInsert = false
-        showVideoEditor = false
+        showVideoEditor = false; showAIModelPicker = false
     }
 
     /// يغلق أي نافذة مفتوحة أولاً، وتُفتح الجديدة من onDismiss
@@ -1099,7 +1145,8 @@ extension BoardEditorView {
         case "muse":
             mcpServer.start()
             if longPress {
-                mcpServer.copyConnectionInfo()
+                commitPageText()
+                presentSheet { showAIModelPicker = true }
             } else {
                 commitPageText()
                 withAnimation { museWindow.isVisible.toggle() }

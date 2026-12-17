@@ -96,10 +96,10 @@ enum TextFlow {
         }
     }
 
-    static func attributes(_ line: String, font: UIFont, spacing: CGFloat, color: UIColor, arabic: Bool, alignment: NSTextAlignment? = nil) -> [NSAttributedString.Key: Any] {
-        // علامة اتجاه صريحة (تتركها الممحاة مكان الكلمة المحذوفة) تحسم
-        // اتجاه الفقرة قبل أول حرف: حذف أول كلمة عربية من سطر مختلط لا
-        // يقلب اتجاه/محاذاة بقية السطر فيتغير موضعها وشكلها.
+    /// الاتجاه التلقائي لفقرة بلا نمط صريح: علامة اتجاه صريحة
+    /// (تتركها الممحاة مكان الكلمة المحذوفة) تحسم قبل أول حرف،
+    /// فحذف أول كلمة عربية من سطر مختلط لا يقلب اتجاه بقية السطر.
+    private static func autoRightToLeft(_ line: String, arabic: Bool) -> Bool {
         var mark: UnicodeScalar?
         for scalar in line.unicodeScalars {
             if scalar.properties.isAlphabetic { break }
@@ -108,19 +108,45 @@ enum TextFlow {
                 break
             }
         }
+        if let mark { return mark.value != 0x200E }
         let letter = line.unicodeScalars.first { $0.properties.isAlphabetic }
-        let rightToLeft: Bool
-        if let mark {
-            rightToLeft = mark.value != 0x200E
+        return letter.map { (0x0590...0x08FF).contains($0.value) } ?? arabic
+    }
+
+    /// النمط الفعّال المحسوم لفقرة: نمطها الصريح أولاً، ثم محاذاة
+    /// الصندوق الافتراضية، ثم اتجاه أول حرف قوي. يُستخدم عند Enter
+    /// ليرث السطر الجديد اتجاه ومحاذاة سابقه كما يظهران فعلاً.
+    static func effectiveParagraphStyle(_ line: String, arabic: Bool,
+                                        defaultAlignment: NSTextAlignment?,
+                                        style: ParagraphStyle?) -> ParagraphStyle {
+        let rightToLeft = style?.rightToLeft ?? autoRightToLeft(line, arabic: arabic)
+        let naturalSide: BoardTextAlignment = rightToLeft ? .right : .left
+        let alignment: BoardTextAlignment
+        if let explicit = style?.alignment {
+            alignment = explicit == .natural ? naturalSide : explicit
+        } else if let defaultAlignment {
+            let fallback = BoardTextAlignment(nstextAlignment: defaultAlignment)
+            alignment = fallback == .natural ? naturalSide : fallback
         } else {
-            rightToLeft = letter.map { (0x0590...0x08FF).contains($0.value) } ?? arabic
+            alignment = naturalSide
         }
+        return ParagraphStyle(alignment: alignment, rightToLeft: rightToLeft)
+    }
+
+    static func attributes(_ line: String, font: UIFont, spacing: CGFloat, color: UIColor, arabic: Bool, alignment: NSTextAlignment? = nil, paragraphStyle: ParagraphStyle? = nil) -> [NSAttributedString.Key: Any] {
+        // نمط الفقرة الصريح (اتجاه/محاذاة هذا السطر وحده) يسبق
+        // محاذاة الصندوق والاتجاه التلقائي؛ غيابه = السلوك القديم.
+        let effective = effectiveParagraphStyle(line, arabic: arabic,
+                                                defaultAlignment: alignment,
+                                                style: paragraphStyle)
+        let rightToLeft = effective.rightToLeft ?? arabic
         // تباعد/حجم NaN كان ينتج paragraphStyle وخطاً غير صالحين.
         let spacing = BoardSafe.spacing(spacing)
         let pointSize = BoardSafe.fontSize(font.pointSize)
         let style = NSMutableParagraphStyle()
         style.baseWritingDirection = rightToLeft ? .rightToLeft : .leftToRight
-        style.alignment = alignment ?? (rightToLeft ? .right : .left)
+        style.alignment = effective.alignment?.nsAlignment
+            ?? (rightToLeft ? .right : .left)
         style.minimumLineHeight = pointSize * spacing
         style.maximumLineHeight = pointSize * spacing
         let scaledFont: UIFont = font.withSize(BoardSafe.fontSize(pointSize * spacing / 1.5))
@@ -142,10 +168,12 @@ enum TextFlow {
     /// بمعامل التباعد)، لصندوق مستقل بعرض الكلمة نفسها لا بعرض
     /// الصفحة: المحاذاة داخل صندوق بعرض النص لا تنقله لأي هامش.
     static func measuredSize(_ text: String, font: UIFont, spacing: CGFloat,
-                             arabic: Bool, maxWidth: CGFloat) -> CGSize {
+                             arabic: Bool, maxWidth: CGFloat,
+                             paragraphStyles: [ParagraphStyle] = []) -> CGSize {
         let width = maxWidth.isFinite ? min(max(maxWidth, 1), 100_000) : 100_000
         let styled = attributed(text, font: font, spacing: spacing, color: .black,
-                                arabic: arabic, alignment: arabic ? .right : .left)
+                                arabic: arabic, alignment: arabic ? .right : .left,
+                                paragraphStyles: paragraphStyles)
         let rect = styled.boundingRect(
             with: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
@@ -153,16 +181,23 @@ enum TextFlow {
         return CGSize(width: ceil(rect.width), height: ceil(rect.height))
     }
 
-    static func attributed(_ text: String, font: UIFont, spacing: CGFloat, color: UIColor, arabic: Bool, alignment: NSTextAlignment? = nil) -> NSMutableAttributedString {
+    static func attributed(_ text: String, font: UIFont, spacing: CGFloat, color: UIColor, arabic: Bool, alignment: NSTextAlignment? = nil, paragraphStyles: [ParagraphStyle] = []) -> NSMutableAttributedString {
         let result = NSMutableAttributedString(string: text)
         let source = text as NSString
         var location = 0
+        var paragraphIndex = 0
         while location < source.length {
             let range = source.paragraphRange(for: NSRange(location: location, length: 0))
             // حارس تقدم: مجال فارغ كان يدور للأبد.
             guard range.length > 0, NSMaxRange(range) > location else { break }
-            result.setAttributes(attributes(source.substring(with: range), font: font, spacing: spacing, color: color, arabic: arabic, alignment: alignment), range: range)
+            // لكل فقرة نمطها برقمها؛ الفقرة الأخيرة الفارغة بعد \n
+            // بلا حروف فلا تحتاج سمات، والمؤشر يأخذ نمطها من
+            // typingAttributes في المحرر.
+            let paragraphStyle = paragraphStyles.indices.contains(paragraphIndex)
+                ? paragraphStyles[paragraphIndex] : nil
+            result.setAttributes(attributes(source.substring(with: range), font: font, spacing: spacing, color: color, arabic: arabic, alignment: alignment, paragraphStyle: paragraphStyle), range: range)
             location = NSMaxRange(range)
+            paragraphIndex += 1
         }
         let safeSpacing = BoardSafe.spacing(spacing)
         applyEquations(to: result, source: source,

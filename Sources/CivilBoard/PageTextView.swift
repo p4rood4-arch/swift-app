@@ -10,9 +10,13 @@ class CustomTextView: UITextView {
     /// تنسيقات الأجزاء المحددة (ألوان/خطوط/عريض...) وتُحفظ مع النص.
     var styleRuns: [TextStyleRun] = []
     var onStyleRunsChange: (([TextStyleRun]) -> Void)?
-    /// محاذاة فقرة صندوق النص (من شريط تنسيق الكيبورد مثل Pages).
+    /// محاذاة الصندوق الافتراضية القديمة: تسري على الفقرات التي
+    /// لا نمط خاصاً بها فقط، ولا تتغير بأزرار المحاذاة/الاتجاه.
     var paragraphAlignment: NSTextAlignment?
-    var onAlignmentChange: ((NSTextAlignment) -> Void)?
+    /// اتجاه/محاذاة كل فقرة على حدة مفهرسة برقمها؛ تغيير سطر
+    /// واحد لا يمسّ بقية الأسطر.
+    var paragraphStyles: [ParagraphStyle] = []
+    var onParagraphStylesChange: (([ParagraphStyle]) -> Void)?
     /// ضغطة مطوّلة على سطر فارغ (بإحداثيات الحقل) أثناء أداة التحديد لإدراج صورة.
     var onBlankLongPress: ((CGPoint) -> Void)?
     var baseFont = UIFont.systemFont(ofSize: 16)
@@ -21,6 +25,8 @@ class CustomTextView: UITextView {
     private var redoStack: [String] = []
     private var undoRunsStack: [[TextStyleRun]] = []
     private var redoRunsStack: [[TextStyleRun]] = []
+    private var undoParagraphStack: [[ParagraphStyle]] = []
+    private var redoParagraphStack: [[ParagraphStyle]] = []
     private var dictationStart: Int?
     private var dictationLength = 0
     private var selectionPress: UILongPressGestureRecognizer?
@@ -51,14 +57,21 @@ class CustomTextView: UITextView {
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
             return
         }
-        if dictationStart == nil { undoStack.append(text); undoRunsStack.append(styleRuns); redoStack.removeAll(); redoRunsStack.removeAll() }
+        if dictationStart == nil {
+            pushUndo(text)
+            redoStack.removeAll(); redoRunsStack.removeAll(); redoParagraphStack.removeAll()
+        }
         let length: Int = (value as NSString).length
         dictationStart = start
         dictationLength = length
+        paragraphStyles = ParagraphStyle.adjusted(
+            paragraphStyles, oldText: current as String,
+            replacing: NSRange(location: start, length: replaced), with: value)
         text = result
         selectedRange = NSRange(location: start + length, length: 0)
         restyle()
         onTextChange?(result)
+        onParagraphStylesChange?(paragraphStyles)
     }
 
     /// يثبّت النص الحالي ويبدأ مقطع إملاء جديد بعده.
@@ -77,18 +90,24 @@ class CustomTextView: UITextView {
         guard let previous = undoStack.popLast() else { return }
         redoStack.append(text)
         redoRunsStack.append(styleRuns)
+        redoParagraphStack.append(paragraphStyles)
         styleRuns = undoRunsStack.popLast() ?? styleRuns
+        paragraphStyles = undoParagraphStack.popLast() ?? paragraphStyles
         apply(previous)
         onStyleRunsChange?(styleRuns)
+        onParagraphStylesChange?(paragraphStyles)
     }
 
     func redoTyping() {
         guard let next = redoStack.popLast() else { return }
         undoStack.append(text)
         undoRunsStack.append(styleRuns)
+        undoParagraphStack.append(paragraphStyles)
         styleRuns = redoRunsStack.popLast() ?? styleRuns
+        paragraphStyles = redoParagraphStack.popLast() ?? paragraphStyles
         apply(next)
         onStyleRunsChange?(styleRuns)
+        onParagraphStylesChange?(paragraphStyles)
     }
 
     private func apply(_ value: String) {
@@ -105,35 +124,52 @@ class CustomTextView: UITextView {
     private func measure(_ value: String) -> CGFloat {
         var padded: String = value
         if value.isEmpty || value.hasSuffix("\n") { padded.append(" ") }
-        let styled = TextFlow.attributed(padded, font: baseFont, spacing: spacing, color: .clear, arabic: arabic, alignment: paragraphAlignment)
+        let styled = TextFlow.attributed(padded, font: baseFont, spacing: spacing, color: .clear, arabic: arabic, alignment: paragraphAlignment, paragraphStyles: paragraphStyles)
         return styled.boundingRect(with: CGSize(width: bounds.width, height: .greatestFiniteMagnitude), options: .usesLineFragmentOrigin, context: nil).height
     }
 
     private var appliedStyleKey = ""
 
-    private func currentStyleKey() -> String { "\(baseFont.pointSize)|\(spacing)|\(arabic)|\(text ?? "")|\(styleRuns.count)|\(styleRuns.map { "\($0.location)-\($0.length)-\($0.colorHex ?? "")-\($0.fontName ?? "")" }.joined(separator: ","))" }
+    private func currentStyleKey() -> String {
+        let runsKey = styleRuns.map {
+            "\($0.location)-\($0.length)-\($0.colorHex ?? "")-\($0.fontName ?? "")"
+        }.joined(separator: ",")
+        let paragraphsKey = paragraphStyles.map {
+            "\($0.alignment?.rawValue ?? "-")/\($0.rightToLeft.map { $0 ? "rtl" : "ltr" } ?? "-")"
+        }.joined(separator: ",")
+        return "\(baseFont.pointSize)|\(spacing)|\(arabic)|\(paragraphAlignment?.rawValue ?? -1)|\(text ?? "")|\(runsKey)|\(paragraphsKey)"
+    }
 
     /// يعيد التنسيق فقط عند تغيّر النص أو الخط أو التباعد أو اللغة (أسرع بكثير من إعادة التنسيق عند كل تحديث).
     func restyleIfNeeded() {
         if currentStyleKey() != appliedStyleKey { restyle() }
     }
 
+    /// نمط فقرة المؤشر الحالية (للكتابة الجديدة ووراثة Enter).
+    private func paragraphStyleAtCaret() -> ParagraphStyle? {
+        let source = (text ?? "") as NSString
+        let index = ParagraphStyle.paragraphIndex(
+            in: source, at: min(selectedRange.location, source.length))
+        return paragraphStyles.indices.contains(index)
+            ? paragraphStyles[index] : nil
+    }
+
     func refreshTypingAttributes() {
         let source = (text ?? "") as NSString
         let line = source.substring(with: source.paragraphRange(for: NSRange(location: min(selectedRange.location, source.length), length: 0)))
-        typingAttributes = TextFlow.attributes(line, font: baseFont, spacing: spacing, color: .clear, arabic: arabic, alignment: paragraphAlignment)
+        typingAttributes = TextFlow.attributes(line, font: baseFont, spacing: spacing, color: .clear, arabic: arabic, alignment: paragraphAlignment, paragraphStyle: paragraphStyleAtCaret())
     }
 
     func restyle() {
         defer { appliedStyleKey = currentStyleKey() }
         textContainerInset = UIEdgeInsets(top: TextFlow.baselineShift(font: baseFont, spacing: spacing), left: 0, bottom: 0, right: 0)
         let selection = selectedRange
-        textStorage.setAttributedString(TextFlow.attributed(text, font: baseFont, spacing: spacing, color: .clear, arabic: arabic, alignment: paragraphAlignment))
+        textStorage.setAttributedString(TextFlow.attributed(text, font: baseFont, spacing: spacing, color: .clear, arabic: arabic, alignment: paragraphAlignment, paragraphStyles: paragraphStyles))
         selectedRange = selection
         contentOffset = .zero
         let source = text as NSString
         let line = source.substring(with: source.paragraphRange(for: NSRange(location: min(selection.location, source.length), length: 0)))
-        typingAttributes = TextFlow.attributes(line, font: baseFont, spacing: spacing, color: .clear, arabic: arabic, alignment: paragraphAlignment)
+        typingAttributes = TextFlow.attributes(line, font: baseFont, spacing: spacing, color: .clear, arabic: arabic, alignment: paragraphAlignment, paragraphStyle: paragraphStyleAtCaret())
     }
 
     private func adjustedInput(_ value: String) -> String {
@@ -171,12 +207,30 @@ class CustomTextView: UITextView {
         pushUndo(text)
         redoStack.removeAll()
         redoRunsStack.removeAll()
+        redoParagraphStack.removeAll()
         styleRuns = TextStyleRun.adjusted(styleRuns, replacing: selection, withLength: inputLength)
+        // Enter وحده يورّث النمط الفعّال المحسوم لسابقه (اتجاهه
+        // ومحاذاته كما يظهران)؛ اللصق متعدد الأسطر يرث النمط
+        // الصريح لفقرة البداية فقط فلا يفرض اتجاهاً على نص ملصوق.
+        var inherited: ParagraphStyle?
+        if input == "\n" {
+            let lineRange = current.paragraphRange(
+                for: NSRange(location: min(selection.location, current.length),
+                             length: 0))
+            inherited = TextFlow.effectiveParagraphStyle(
+                current.substring(with: lineRange), arabic: arabic,
+                defaultAlignment: paragraphAlignment,
+                style: paragraphStyleAtCaret())
+        }
+        paragraphStyles = ParagraphStyle.adjusted(
+            paragraphStyles, oldText: current as String,
+            replacing: selection, with: input, inherited: inherited)
         text = result
         selectedRange = NSRange(location: caret, length: 0)
         restyle()
         onTextChange?(result)
         onStyleRunsChange?(styleRuns)
+        onParagraphStylesChange?(paragraphStyles)
     }
 
     override func deleteBackward() {
@@ -192,19 +246,28 @@ class CustomTextView: UITextView {
         let deleting = selectedRange.length > 0 ? selectedRange
             : NSRange(location: max(selectedRange.location - 1, 0), length: selectedRange.location > 0 ? 1 : 0)
         pushUndo(text)
+        redoStack.removeAll()
+        redoRunsStack.removeAll()
+        redoParagraphStack.removeAll()
         styleRuns = TextStyleRun.adjusted(styleRuns, replacing: deleting, withLength: 0)
+        paragraphStyles = ParagraphStyle.adjusted(
+            paragraphStyles, oldText: source as String,
+            replacing: deleting, with: "")
         super.deleteBackward()
         restyle()
         onTextChange?(text)
         onStyleRunsChange?(styleRuns)
+        onParagraphStylesChange?(paragraphStyles)
     }
 
     private func pushUndo(_ value: String?) {
         undoStack.append(value ?? "")
         undoRunsStack.append(styleRuns)
+        undoParagraphStack.append(paragraphStyles)
         if undoStack.count > 200 {
             undoStack.removeFirst(undoStack.count - 200)
             undoRunsStack.removeFirst(max(undoRunsStack.count - 200, 0))
+            undoParagraphStack.removeFirst(max(undoParagraphStack.count - 200, 0))
         }
     }
 
@@ -432,9 +495,18 @@ class CustomTextView: UITextView {
         } else if target >= used {
             let missing: Int = used.distance(to: target).advanced(by: 1)
             let breaks: String = String(repeating: "\n", count: missing)
-            text = (text ?? "").appending(breaks)
+            let oldText = text ?? ""
+            // أسطر النقر أسفل النص ترث النمط الصريح لآخر فقرة فقط؛
+            // لا نثبّت اتجاهاً ضمنياً فتبقى كلمة خط يد إنجليزية LTR.
+            paragraphStyles = ParagraphStyle.adjusted(
+                paragraphStyles, oldText: oldText,
+                replacing: NSRange(location: (oldText as NSString).length,
+                                   length: 0),
+                with: breaks)
+            text = oldText.appending(breaks)
             selectedRange = NSRange(location: (text as NSString).length, length: 0)
             onTextChange?(text)
+            onParagraphStylesChange?(paragraphStyles)
         } else if let position = closestPosition(to: point) {
             selectedTextRange = textRange(from: position, to: position)
         }
@@ -482,6 +554,8 @@ extension CustomTextView {
         guard range.length > 0 else { return }
         pushUndo(text)
         redoStack.removeAll()
+        redoRunsStack.removeAll()
+        redoParagraphStack.removeAll()
         var run = TextStyleRun(location: range.location, length: range.length)
         // وراثة التنسيق الحالي على المجال حتى لا يلغي تغييرٌ واحد بقية التنسيقات.
         if let existing = styleRuns.last(where: { $0.range.intersection(range) != nil }) {
@@ -499,12 +573,78 @@ extension CustomTextView {
         onStyleRunsChange?(styleRuns)
     }
 
-    /// محاذاة صندوق النص كله مثل Pages (يمين/وسط/يسار/ضبط)، تُحفظ مع النص.
-    func applyAlignment(_ alignment: NSTextAlignment) {
-        paragraphAlignment = alignment
-        textAlignment = alignment
+    /// فقرات التحديد الحالي، أو فقرة المؤشر وحدها بلا تحديد.
+    /// تحديد ينتهي عند أول حرف من فقرة لا يشمل تلك الفقرة.
+    private var selectedParagraphRange: ClosedRange<Int> {
+        let source = (text ?? "") as NSString
+        let location = min(max(selectedRange.location, 0), source.length)
+        let start = ParagraphStyle.paragraphIndex(in: source, at: location)
+        guard selectedRange.length > 0 else { return start...start }
+        let endLocation = min(max(NSMaxRange(selectedRange) - 1, location),
+                              source.length)
+        let end = ParagraphStyle.paragraphIndex(in: source, at: endLocation)
+        return start...max(end, start)
+    }
+
+    /// يعدّل أنماط فقرات المؤشر/التحديد وحدها ويحفظها، دون مسّ
+    /// محاذاة الصندوق الافتراضية ولا بقية الأسطر.
+    private func mutateParagraphStyles(
+        _ mutate: (inout ParagraphStyle, ParagraphStyle) -> Void
+    ) {
+        let source = (text ?? "") as NSString
+        let paragraphs = selectedParagraphRange
+        pushUndo(text)
+        redoStack.removeAll()
+        redoRunsStack.removeAll()
+        redoParagraphStack.removeAll()
+        var styles = paragraphStyles
+        if styles.count <= paragraphs.upperBound {
+            styles += Array(repeating: ParagraphStyle(),
+                            count: paragraphs.upperBound - styles.count + 1)
+        }
+        // نص كل فقرة لحساب نمطها الفعّال قبل التعديل.
+        var lines: [String] = []
+        var location = 0
+        while location < source.length {
+            let range = source.paragraphRange(
+                for: NSRange(location: location, length: 0))
+            guard range.length > 0, NSMaxRange(range) > location else { break }
+            lines.append(source.substring(with: range))
+            location = NSMaxRange(range)
+        }
+        for index in paragraphs {
+            let line = lines.indices.contains(index) ? lines[index] : ""
+            let effective = TextFlow.effectiveParagraphStyle(
+                line, arabic: arabic, defaultAlignment: paragraphAlignment,
+                style: styles[index])
+            mutate(&styles[index], effective)
+        }
+        paragraphStyles = ParagraphStyle.trimmed(styles)
         restyle()
-        onAlignmentChange?(alignment)
+        onParagraphStylesChange?(paragraphStyles)
+    }
+
+    /// محاذاة فقرة المؤشر وحدها (يمين/وسط/يسار/ضبط) مثل Pages،
+    /// تُحفظ مع النص ولا تغيّر اتجاه الفقرة ولا بقية الأسطر.
+    func applyAlignment(_ alignment: NSTextAlignment) {
+        mutateParagraphStyles { style, _ in
+            style.alignment = BoardTextAlignment(nstextAlignment: alignment)
+        }
+    }
+
+    /// اتجاه فقرة المؤشر وحدها (RTL/LTR): تنتقل لمحاذاة جهتها
+    /// الطبيعية، إلا إن كانت وسطاً/ضبطاً فتبقى محاذاتها ويتغير
+    /// اتجاهها فقط. بقية الأسطر لا تتغير.
+    func applyDirection(rightToLeft: Bool) {
+        mutateParagraphStyles { style, effective in
+            style.rightToLeft = rightToLeft
+            if effective.alignment == .center
+                || effective.alignment == .justified {
+                style.alignment = effective.alignment
+            } else {
+                style.alignment = rightToLeft ? .right : .left
+            }
+        }
     }
 
     func toggleBold() { mutateRuns { $0.isBold = !($0.isBold ?? false) } }
@@ -524,11 +664,24 @@ extension CustomTextView {
     }
     func clearFormatting() {
         let range = formattingRange
-        guard range.length > 0 else { return }
         pushUndo(text)
-        styleRuns.removeAll { $0.range.intersection(range) != nil }
+        redoStack.removeAll()
+        redoRunsStack.removeAll()
+        redoParagraphStack.removeAll()
+        if range.length > 0 {
+            styleRuns.removeAll { $0.range.intersection(range) != nil }
+        }
+        // مسح التنسيق يعيد فقرة المؤشر أيضاً للافتراضي (اتجاه
+        // تلقائي ومحاذاة الصندوق)، دون مسّ بقية الأسطر.
+        var styles = paragraphStyles
+        for index in selectedParagraphRange
+        where styles.indices.contains(index) {
+            styles[index] = ParagraphStyle()
+        }
+        paragraphStyles = ParagraphStyle.trimmed(styles)
         restyle()
         onStyleRunsChange?(styleRuns)
+        onParagraphStylesChange?(paragraphStyles)
     }
 
     /// قائمة نقطية/مرقمة على أسطر التحديد (تبديل: إضافتها أو إزالتها).
@@ -566,6 +719,8 @@ extension CustomTextView {
         let replacement = lines.joined(separator: "\n")
         pushUndo(text)
         redoStack.removeAll()
+        redoRunsStack.removeAll()
+        redoParagraphStack.removeAll()
         styleRuns = TextStyleRun.adjusted(styleRuns, replacing: paragraph, withLength: (replacement as NSString).length)
         text = source.replacingCharacters(in: paragraph, with: replacement)
         selectedRange = NSRange(location: paragraph.location, length: (replacement as NSString).length)

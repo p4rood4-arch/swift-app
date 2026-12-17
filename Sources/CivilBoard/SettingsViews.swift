@@ -35,8 +35,13 @@ struct PenSettingsView: View {
                 }
                 Toggle("التعرف على الأشكال", isOn: $shapeRecognitionEnabled)
                     .tint(PagesTheme.accent)
-                Toggle("تحويل خط اليد", isOn: $handwritingEnabled)
-                    .tint(PagesTheme.accent)
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("تحويل خط اليد إلى نص", isOn: $handwritingEnabled)
+                        .tint(PagesTheme.accent)
+                    Text("يُفتح من الضغط المطوّل على زر القلم في الشريط السفلي، والنقطة الخضراء على زر القلم تعني أنه مفعّل.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
                 Picker("لغة التعرف", selection: $recognitionLanguage) {
                     Text("تلقائي (عربي + English)").tag("auto")
                     Text("العربية").tag("ar-SA")

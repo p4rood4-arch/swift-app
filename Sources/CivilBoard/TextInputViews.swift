@@ -44,7 +44,10 @@ struct CustomUITextView: UIViewRepresentable {
     var onBlankLongPress: ((CGPoint) -> Void)? = nil
     var styleRuns: [TextStyleRun] = []
     var onStyleRunsChange: (([TextStyleRun]) -> Void)? = nil
-    var onAlignmentChange: ((NSTextAlignment) -> Void)? = nil
+    /// اتجاه/محاذاة كل فقرة على حدة؛ alignment أعلاه افتراضي
+    /// الصندوق القديم للفقرات بلا نمط خاص فقط.
+    var paragraphStyles: [ParagraphStyle] = []
+    var onParagraphStylesChange: (([ParagraphStyle]) -> Void)? = nil
     @AppStorage("CivilBoard.KeyboardArabic") private var keyboardArabic = true
     
     private static func direction(for alignment: NSTextAlignment) -> UISemanticContentAttribute {
@@ -66,7 +69,8 @@ struct CustomUITextView: UIViewRepresentable {
         tv.showsHorizontalScrollIndicator = false
         tv.textDragInteraction?.isEnabled = false
         tv.font = font
-        tv.textAlignment = alignment
+        // لا textAlignment على الحقل كله: محاذاة كل فقرة في سماتها،
+        // وتعيين خاصية الحقل كان سيفرض محاذاة واحدة على كل الأسطر.
         tv.backgroundColor = .clear
         tv.textContainerInset = .zero
         tv.textContainer.lineFragmentPadding = 0
@@ -75,24 +79,28 @@ struct CustomUITextView: UIViewRepresentable {
         tv.styleRuns = styleRuns
         tv.onStyleRunsChange = onStyleRunsChange
         tv.paragraphAlignment = alignment
-        tv.onAlignmentChange = onAlignmentChange
+        tv.paragraphStyles = paragraphStyles
+        tv.onParagraphStylesChange = onParagraphStylesChange
         return tv
     }
     
     func updateUIView(_ uiView: CustomTextView, context: Context) {
         if uiView.text != text { uiView.text = text }
-        if uiView.textAlignment != alignment {
-            uiView.textAlignment = alignment
-            uiView.semanticContentAttribute = Self.direction(for: alignment)
-        }
         uiView.passPencil = passPencil
         uiView.onBlankLongPress = onBlankLongPress
         uiView.onStyleRunsChange = onStyleRunsChange
-        uiView.onAlignmentChange = onAlignmentChange
-        if uiView.paragraphAlignment != alignment { uiView.paragraphAlignment = alignment; uiView.restyle() }
-        if uiView.styleRuns != styleRuns { uiView.styleRuns = styleRuns }
+        uiView.onParagraphStylesChange = onParagraphStylesChange
         uiView.baseFont = font
         uiView.spacing = lineSpacing
+        // افتراضي الصندوق فقط؛ أنماط الفقرات الصريحة تسبقه في
+        // TextFlow، ومفتاح restyleIfNeeded يشمل الاثنين.
+        if uiView.paragraphAlignment != alignment {
+            uiView.paragraphAlignment = alignment
+        }
+        if uiView.styleRuns != styleRuns { uiView.styleRuns = styleRuns }
+        if uiView.paragraphStyles != paragraphStyles {
+            uiView.paragraphStyles = paragraphStyles
+        }
         _ = keyboardArabic
         uiView.restyleIfNeeded()
         if isFirstResponder && !uiView.isFirstResponder && !CustomTextView.focusSuspended { _ = uiView.becomeFirstResponder() }
@@ -112,20 +120,6 @@ struct CustomUITextView: UIViewRepresentable {
             let previous: String = parent.text
             if current.elementsEqual(previous) { return }
             parent.text = current
-        }
-    }
-}
-
-
-
-extension BoardTextAlignment {
-    init(nstextAlignment: NSTextAlignment) {
-        switch nstextAlignment {
-        case .left: self = .left
-        case .center: self = .center
-        case .right: self = .right
-        case .justified: self = .justified
-        default: self = .natural
         }
     }
 }

@@ -28,6 +28,10 @@ private struct SnapEdges: OptionSet {
 
 enum BoardPageSpace { static let name = "boardPage" }
 
+/// صندوق مرجعي لإطار الصفحة المعروضة: يُحدَّث أثناء التمرير دون
+/// إعادة رسم المحرر (ليس @State)، ويُقرأ عند إفلات الترجمة فقط.
+private final class PageFrameBox { var frame: CGRect = .zero }
+
 struct BoardEmptyState: View {
     let title: String
     let systemImage: String
@@ -135,6 +139,18 @@ struct BoardPageEditor: View {
     // تحرير خلية مباشرة داخل الجدول (بدون نافذة): الخلية + المسودة + لقطة ما قبل الكتابة.
     @State private var translateSourceText: String?
     @State private var translatedText: String?
+    /// بطاقة الترجمة السفلية: موضع التحديد الأصلي للإدراج الاحتياطي،
+    /// وحالات القراءة/الفشل داخل البطاقة نفسها (لا تنبيه منبثق أبداً).
+    @State private var translateAnchorRect: CGRect?
+    @State private var translationFailed = false
+    @State private var translationNotice: String?
+    @State private var translationReadingPrinted = false
+    @State private var translateRequestID = 0
+    /// موضع إصبع/قلم سحب الترجمة بإحداثيات الشاشة العامة.
+    @State private var translationDragLocation: CGPoint?
+    /// إطار الصفحة كما تُعرض فعلاً على الشاشة (بعد المقياس
+    /// والتمرير الخارجي)، لتحويل نقطة إفلات الترجمة بدقة.
+    @State private var pageFrameBox = PageFrameBox()
     @State private var editingCellTableID: UUID?
     @State private var editingCellRow = 0
     @State private var editingCellCol = 0
@@ -147,24 +163,32 @@ struct BoardPageEditor: View {
     
     var body: some View {
         GeometryReader { geometry in
-            if let document = session.document(documentID), document.pages.indices.contains(pageIndex) {
-                pageBody(page: document.pages[pageIndex], availableSize: geometry.size)
-            } else {
-                BoardEmptyState(title: "تعذّر فتح الصفحة", systemImage: "doc.badge.exclamationmark")
+            ZStack {
+                if let document = session.document(documentID), document.pages.indices.contains(pageIndex) {
+                    pageBody(page: document.pages[pageIndex], availableSize: geometry.size)
+                } else {
+                    BoardEmptyState(title: "تعذّر فتح الصفحة", systemImage: "doc.badge.exclamationmark")
+                }
+                translationDragPreview(editorFrame: geometry.frame(in: .global))
+            }
+            .overlay(alignment: .bottom) {
+                VStack(spacing: 0) {
+                    translationCard(editorFrame: geometry.frame(in: .global),
+                                    availableSize: geometry.size)
+                    cellEditBar
+                }
             }
         }
         .clipped()
-        .sheet(isPresented: Binding(get: { translateSourceText != nil },
-                                     set: { if !$0 { translateSourceText = nil; translatedText = nil } })) {
-            translationSheet
-        }
         .background {
-            if #available(iOS 18.0, *), let source = translateSourceText {
-                TranslationRunner(source: source, result: $translatedText)
+            if #available(iOS 18.0, *), let source = translateSourceText,
+               !source.isEmpty {
+                TranslationRunner(source: source, result: $translatedText,
+                                  failed: $translationFailed)
+                    .id(translateRequestID)
             }
         }
         .ignoresSafeArea(.container, edges: .top)
-        .overlay(alignment: .bottom) { cellEditBar }
         .onChange(of: cellDraft) { _, newValue in
             if let tableID = editingCellTableID {
                 session.updateTableCellLive(tableID: tableID, row: editingCellRow, col: editingCellCol, text: newValue, documentID: documentID, pageIndex: pageIndex)
@@ -182,8 +206,8 @@ struct BoardPageEditor: View {
             if activeTextId != nil { onDoneEditing?() }
             showMarginGuides = false
         }
-        .onChange(of: pageIndex) { finishCellEditing(); normalizePageIndex(); selectedImageIDs.removeAll(); selectedVideoID = nil; selectedShapeID = nil; shapeLiveRects = [:]; tableLivePreviews = [:]; tableRowBadges = [:]; tableColumnBadges = [:]; selectedTableID = nil; clearRegionSelection(); currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false; prefetchAdjacentPages() }
-        .onChange(of: documentID) { normalizePageIndex(); selectedImageIDs.removeAll(); selectedVideoID = nil; selectedShapeID = nil; shapeLiveRects = [:]; tableLivePreviews = [:]; tableRowBadges = [:]; tableColumnBadges = [:]; selectedTableID = nil; clearRegionSelection(); currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false }
+        .onChange(of: pageIndex) { dismissTranslation(); finishCellEditing(); normalizePageIndex(); selectedImageIDs.removeAll(); selectedVideoID = nil; selectedShapeID = nil; shapeLiveRects = [:]; tableLivePreviews = [:]; tableRowBadges = [:]; tableColumnBadges = [:]; selectedTableID = nil; clearRegionSelection(); currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false; prefetchAdjacentPages() }
+        .onChange(of: documentID) { dismissTranslation(); normalizePageIndex(); selectedImageIDs.removeAll(); selectedVideoID = nil; selectedShapeID = nil; shapeLiveRects = [:]; tableLivePreviews = [:]; tableRowBadges = [:]; tableColumnBadges = [:]; selectedTableID = nil; clearRegionSelection(); currentAlignmentGuides = []; if activeTextId != nil { onDoneEditing?() }; showMarginGuides = false }
         .onChange(of: deleteSelectionRequest) { handleDeleteSelectionRequest() }
         .sheet(isPresented: $showPhotoPicker) {
             BoardPhotoImporter(onPick: { image in
@@ -326,63 +350,365 @@ struct BoardPageEditor: View {
         return rect
     }
     
-    /// ترجمة النص المحدد بالإصبع إلى العربية على الجهاز نفسه.
-    private func startTranslation(_ text: String) {
+    /// ترجمة نص محدد (منطقة أو تحديد مباشر بالضغط المطوّل) عربياً
+    /// ↔ إنجليزياً تلقائياً على الجهاز، في بطاقة سفلية لا تحجب
+    /// الصفحة ولا تنبيه منبثق فيها.
+    private func startTranslation(_ text: String,
+                                  anchorRect: CGRect? = nil) {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
+        translateRequestID += 1
         translatedText = nil
+        translationFailed = false
+        translationNotice = nil
+        translationReadingPrinted = false
+        translationDragLocation = nil
+        translateAnchorRect = anchorRect
         translateSourceText = clean
         if #available(iOS 18.0, *) {
             // TranslationRunner في الخلفية يتولى الترجمة.
         } else {
-            translatedText = "الترجمة على الجهاز تحتاج iPadOS 18 أو أحدث. النص المحدد جاهز للنسخ أسفل."
+            translationFailed = true
+            translationNotice =
+                "الترجمة على الجهاز تحتاج iPadOS 18 أو أحدث."
         }
     }
 
-    private var translationSheet: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("ترجمة النص المحدد").font(.headline)
-            Group {
-                if let translatedText {
-                    Text(translatedText)
-                        .font(.title3)
-                        .environment(\.layoutDirection, .rightToLeft)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .textSelection(.enabled)
-                } else {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                        Text("جارٍ الترجمة…").foregroundStyle(.secondary)
+    /// ترجمة كل نص داخل مستطيل التحديد الشامل. إن كان النص مطبوعاً
+    /// ولم يكتمل OCR الصفحة بعد، يُقرأ الآن عند الطلب وتظهر
+    /// الترجمة في البطاقة نفسها فور جاهزيتها.
+    private func startRegionTranslation(rect: CGRect,
+                                        page: BoardPageData) {
+        let text = session.regionSelectionText(
+            rect: rect, documentID: documentID, pageIndex: pageIndex)
+        if !text.isEmpty {
+            startTranslation(text, anchorRect: rect)
+            return
+        }
+        guard page.background.kind != .plain,
+              let key = HiddenOCRStore.key(for: page.background),
+              HiddenOCRStore.shared.lines(forKey: key) == nil else {
+            translateRequestID += 1
+            translatedText = nil
+            translateSourceText = nil
+            translateAnchorRect = rect
+            translationFailed = false
+            translationReadingPrinted = false
+            translationNotice = "لا نص مقروء داخل التحديد."
+            return
+        }
+        translateRequestID += 1
+        let requestID = translateRequestID
+        let background = page.background
+        let pageSize = page.pageSize
+        let docID = documentID
+        let index = pageIndex
+        translatedText = nil
+        translateSourceText = nil
+        translateAnchorRect = rect
+        translationFailed = false
+        translationNotice = nil
+        translationReadingPrinted = true
+        HiddenOCRRecognizer.ocrQueue.async {
+            guard let cg = HiddenOCRRecognizer.renderForOCR(
+                background: background, pageSize: pageSize) else {
+                Task { @MainActor in
+                    guard translateRequestID == requestID else { return }
+                    translationReadingPrinted = false
+                    translationNotice = "لا نص مقروء داخل التحديد."
+                }
+                return
+            }
+            HiddenOCRRecognizer.recognise(cgImage: cg) { lines in
+                HiddenOCRStore.shared.store(lines, forKey: key)
+                Task { @MainActor in
+                    guard translateRequestID == requestID,
+                          docID == documentID, index == pageIndex else {
+                        return
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    translationReadingPrinted = false
+                    let gathered = session.regionSelectionText(
+                        rect: rect, documentID: docID, pageIndex: index)
+                    if gathered.isEmpty {
+                        translationNotice = "لا نص مقروء داخل التحديد."
+                    } else {
+                        startTranslation(gathered, anchorRect: rect)
+                    }
                 }
             }
-            .padding(16)
-            .background(PagesTheme.card, in: RoundedRectangle(cornerRadius: 14))
-            VStack(alignment: .leading, spacing: 8) {
-                Text("النص الأصلي").font(.subheadline).foregroundStyle(.secondary)
-                Text(translateSourceText ?? "")
-                    .environment(\.layoutDirection, .leftToRight)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
+        }
+    }
+
+    private func dismissTranslation() {
+        translateRequestID += 1
+        translateSourceText = nil
+        translatedText = nil
+        translateAnchorRect = nil
+        translationFailed = false
+        translationNotice = nil
+        translationReadingPrinted = false
+        translationDragLocation = nil
+    }
+
+    /// تحويل إحداثيات الشاشة العامة إلى إحداثيات الصفحة: أصل
+    /// الصفحة المعروضة ومقياسها كما يحسبهما pageBody تماماً
+    /// (ملاءمة العرض × الزوم، تمرير الصفحة الداخلي معطّل فالأصل
+    /// أعلى المحرر، والتوسيط الأفقي من إطار المحرر العام).
+    private func pageDisplayMapping(
+        editorFrame: CGRect, availableSize: CGSize
+    ) -> (origin: CGPoint, scale: CGFloat, pageRect: CGRect)? {
+        guard let document = session.document(documentID),
+              document.pages.indices.contains(pageIndex) else {
+            return nil
+        }
+        let pageSize = document.pages[pageIndex].pageSize
+        // الإطار المقاس فعلياً أدق: يشمل التمرير الخارجي بين
+        // الصفحات وأي إزاحة من التخطيط المحيط.
+        let measuredFrame = pageFrameBox.frame
+        if measuredFrame.width > 1, pageSize.width > 0 {
+            let measuredScale = measuredFrame.width / pageSize.width
+            if measuredScale.isFinite, measuredScale > 0 {
+                return (measuredFrame.origin, measuredScale,
+                        pageSize.rect)
             }
-            .padding(16)
-            .background(PagesTheme.card, in: RoundedRectangle(cornerRadius: 14))
+        }
+        let scale = PageMetrics.fitWidthScale(
+            pageSize: pageSize, availableWidth: availableSize.width,
+            horizontalPadding: horizontalPagePadding)
+            * CGFloat(min(max(pageZoom, 0.4), 3))
+        guard scale > 0, scale.isFinite else { return nil }
+        let origin = CGPoint(
+            x: editorFrame.minX
+                + (availableSize.width - pageSize.width * scale) / 2,
+            y: editorFrame.minY + verticalPagePadding)
+        return (origin, scale, pageSize.rect)
+    }
+
+    /// إدراج الترجمة الحالية عند مركز نقطة صفحة (إفلات أو زر
+    /// احتياطي): صندوق واحد وتراجع واحد، ثم إغلاق البطاقة
+    /// وتحديد الصندوق الجديد إن كانت أداة التحديد فعالة.
+    private func insertTranslation(atPagePoint point: CGPoint) {
+        guard let translatedText,
+              let rect = session.insertTranslatedText(
+                translatedText, centeredAt: point,
+                documentID: documentID, pageIndex: pageIndex)
+        else { return }
+        dismissTranslation()
+        if tool == .select {
+            committedSelectionRect = rect
+            showRegionPalette = false
+            refreshRegionSummary(rect: rect)
+        }
+        reportMessage("أُدرجت الترجمة في الصفحة.")
+    }
+
+    private func insertTranslationFallback() {
+        if let anchor = translateAnchorRect {
+            insertTranslation(atPagePoint: CGPoint(
+                x: anchor.midX, y: anchor.maxY + 36))
+        } else if let document = session.document(documentID),
+                  document.pages.indices.contains(pageIndex) {
+            let writable = document.pages[pageIndex].writableRect
+            insertTranslation(atPagePoint: CGPoint(
+                x: writable.midX, y: writable.midY))
+        }
+    }
+
+    static func isMostlyArabic(_ text: String) -> Bool {
+        let arabic = text.unicodeScalars.filter {
+            (0x0600...0x06FF).contains($0.value)
+        }.count
+        let latin = text.unicodeScalars.filter {
+            (0x41...0x5A).contains($0.value)
+                || (0x61...0x7A).contains($0.value)
+        }.count
+        return arabic >= latin
+    }
+
+    /// بطاقة الترجمة السفلية: النص المترجم نفسه يُسحب منها
+    /// بالإصبع أو القلم ويُفلت في أي موقع على الصفحة.
+    @ViewBuilder
+    private func translationCard(editorFrame: CGRect,
+                                 availableSize: CGSize) -> some View {
+        if translateSourceText != nil || translationReadingPrinted
+            || translationNotice != nil {
+            VStack(alignment: .leading, spacing: 8) {
+                translationCardHeader
+                translationCardText(editorFrame: editorFrame,
+                                    availableSize: availableSize)
+                translationCardButtons
+            }
+            .padding(.horizontal, 16).padding(.vertical, 12)
+            .frame(maxWidth: 640)
+            .background(RoundedRectangle(cornerRadius: 16)
+                .fill(Color(uiColor: .systemBackground))
+                .shadow(color: .black.opacity(0.2), radius: 12, y: 4))
+            .padding(.horizontal, 12).padding(.bottom, 10)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    private var translationCardHeader: some View {
+        HStack(spacing: 8) {
+            Label("ترجمة", systemImage: "character.book.closed")
+                .font(.headline)
+            if let source = translateSourceText, !source.isEmpty {
+                Text(Self.isMostlyArabic(source)
+                     ? "عربي ← إنجليزي" : "إنجليزي ← عربي")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button { dismissTranslation() } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 22))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("إغلاق الترجمة")
+        }
+    }
+
+    @ViewBuilder
+    private func translationCardText(editorFrame: CGRect,
+                                     availableSize: CGSize) -> some View {
+        if translationReadingPrinted {
+            HStack(spacing: 10) {
+                ProgressView()
+                Text("جارٍ قراءة النص المطبوع…")
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else if let translatedText {
+            let arabic = Self.isMostlyArabic(translatedText)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(translatedText)
+                    .font(.title3)
+                    .lineLimit(8)
+                    .environment(\.layoutDirection,
+                                 arabic ? .rightToLeft : .leftToRight)
+                    .frame(maxWidth: .infinity,
+                           alignment: arabic ? .trailing : .leading)
+                Label("اسحب النص المترجم وضعه في أي موقع على الصفحة",
+                      systemImage: "hand.draw")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity)
+            .background(PagesTheme.card,
+                        in: RoundedRectangle(cornerRadius: 12))
+            .contentShape(Rectangle())
+            .highPriorityGesture(
+                translationDragGesture(editorFrame: editorFrame,
+                                       availableSize: availableSize))
+            .accessibilityLabel("النص المترجم، قابل للسحب إلى الصفحة")
+        } else if translationFailed || translationNotice != nil {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(translationNotice
+                     ?? "تعذّرت الترجمة على الجهاز.")
+                    .foregroundStyle(.secondary)
+                if let source = translateSourceText, !source.isEmpty {
+                    Text(source)
+                        .lineLimit(4)
+                        .environment(
+                            \.layoutDirection,
+                            Self.isMostlyArabic(source)
+                                ? .rightToLeft : .leftToRight)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            HStack(spacing: 10) {
+                ProgressView()
+                Text("جارٍ الترجمة…").foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var translationCardButtons: some View {
+        HStack(spacing: 10) {
+            Button { insertTranslationFallback() } label: {
+                Label("إدراج في الصفحة", systemImage: "plus.square")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(minHeight: 44)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(PagesTheme.accent)
+            .disabled(translatedText == nil)
             Button {
-                UIPasteboard.general.string = translatedText ?? translateSourceText
+                UIPasteboard.general.string =
+                    translatedText ?? translateSourceText
                 reportMessage("نُسخ النص.")
             } label: {
                 Label("نسخ", systemImage: "doc.on.doc")
+                    .frame(minHeight: 44)
             }
             .buttonStyle(.bordered)
             .tint(PagesTheme.accent)
+            .disabled(translatedText == nil
+                      && (translateSourceText ?? "").isEmpty)
             Spacer()
         }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(PagesTheme.groupedBackground)
-        .pagesBottomDone(title: "إغلاق") { translateSourceText = nil; translatedText = nil }
-        .presentationDetents([.medium, .large])
+    }
+
+    /// سحب الترجمة من البطاقة: معاينة تتبع الإصبع/القلم، والإفلات
+    /// داخل الصفحة يُدرج الصندوق مركزه عند نقطة الإفلات بالضبط،
+    /// والإفلات خارجها يلغي بلا أي تغيير.
+    private func translationDragGesture(
+        editorFrame: CGRect, availableSize: CGSize
+    ) -> some Gesture {
+        DragGesture(minimumDistance: 10, coordinateSpace: .global)
+            .onChanged { value in
+                guard translatedText != nil else { return }
+                translationDragLocation = value.location
+            }
+            .onEnded { value in
+                translationDragLocation = nil
+                guard translatedText != nil,
+                      let mapping = pageDisplayMapping(
+                        editorFrame: editorFrame,
+                        availableSize: availableSize)
+                else { return }
+                let point = CGPoint(
+                    x: (value.location.x - mapping.origin.x)
+                        / mapping.scale,
+                    y: (value.location.y - mapping.origin.y)
+                        / mapping.scale)
+                guard mapping.pageRect.insetBy(dx: -12, dy: -12)
+                    .contains(point) else { return }
+                insertTranslation(atPagePoint: point)
+            }
+    }
+
+    /// معاينة النص المترجم أثناء سحبه، مركزها عند الإصبع/القلم
+    /// نفسه فموضع الإفلات هو موضع الصندوق.
+    @ViewBuilder
+    private func translationDragPreview(editorFrame: CGRect) -> some View {
+        if let location = translationDragLocation,
+           let translatedText {
+            Text(translatedText)
+                .font(.body)
+                .lineLimit(4)
+                .environment(\.layoutDirection,
+                             Self.isMostlyArabic(translatedText)
+                                ? .rightToLeft : .leftToRight)
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .frame(maxWidth: 300)
+                .background(RoundedRectangle(cornerRadius: 10)
+                    .fill(Color(uiColor: .systemBackground)
+                        .opacity(0.92))
+                    .shadow(color: .black.opacity(0.25),
+                            radius: 8, y: 3))
+                .overlay(RoundedRectangle(cornerRadius: 10)
+                    .stroke(PagesTheme.selection, lineWidth: 1.5))
+                .position(x: location.x - editorFrame.minX,
+                          y: location.y - editorFrame.minY)
+                .allowsHitTesting(false)
+                .zIndex(2000)
+        }
     }
 
     /// تجهيز الصفحتين المجاورتين قبل التقليب إليهما.
@@ -407,6 +733,10 @@ struct BoardPageEditor: View {
                 .clipShape(Rectangle())
                 .scaleEffect(scale, anchor: .top)
                 .frame(width: displayedWidth, height: displayedHeight, alignment: .top)
+                .onGeometryChange(for: CGRect.self,
+                                  of: { $0.frame(in: .global) }) { frame in
+                    pageFrameBox.frame = frame
+                }
                 .padding(.vertical, verticalPagePadding)
                 .frame(maxWidth: .infinity, alignment: .top)
         }
@@ -587,7 +917,7 @@ struct BoardPageEditor: View {
     private func textsLayer(page: BoardPageData) -> some View {
             ForEach(page.extras.texts) { textItem in
                 if activeTextId == textItem.id {
-                    CustomUITextView(text: $activeTextString, font: textItem.font, alignment: textItem.textAlignment, isFirstResponder: true, lineSpacing: page.lineSpacing, passPencil: handwritingEnabled, onBlankLongPress: blankLongPressHandler(for: textItem), styleRuns: textItem.styleRuns, onStyleRunsChange: { runs in session.updateTextStyleRuns(id: textItem.id, runs: runs, documentID: documentID, pageIndex: pageIndex) }, onAlignmentChange: { alignment in session.updateTextAlignment(id: textItem.id, alignment: BoardTextAlignment(nstextAlignment: alignment), documentID: documentID, pageIndex: pageIndex) })
+                    CustomUITextView(text: $activeTextString, font: textItem.font, alignment: textItem.textAlignment, isFirstResponder: true, lineSpacing: page.lineSpacing, passPencil: handwritingEnabled, onBlankLongPress: blankLongPressHandler(for: textItem), styleRuns: textItem.styleRuns, onStyleRunsChange: { runs in session.updateTextStyleRuns(id: textItem.id, runs: runs, documentID: documentID, pageIndex: pageIndex) }, paragraphStyles: textItem.paragraphStyles, onParagraphStylesChange: { styles in session.updateTextParagraphStyles(id: textItem.id, styles: styles, documentID: documentID, pageIndex: pageIndex) })
                         .frame(width: textItem.rect.width, height: textItem.rect.height)
                         .position(x: textItem.rect.midX, y: textItem.rect.midY)
                         .onChange(of: activeTextString) { _, newValue in session.updateText(id: textItem.id, text: newValue, documentID: documentID, pageIndex: pageIndex) }
@@ -730,7 +1060,7 @@ struct BoardPageEditor: View {
                     let barY = SelectionChromeLayout.actionBarCenterY(
                         selection: rect, pageHeight: page.pageSize.height,
                         barHeight: barHalfHeight * 2)
-                    let barHalfWidth = min(210, max(page.pageSize.width / 2 - 8, 60))
+                    let barHalfWidth = min(246, max(page.pageSize.width / 2 - 8, 60))
                     regionActionBar(rect: rect, page: page)
                         .position(x: min(max(rect.midX, barHalfWidth), max(page.pageSize.width - barHalfWidth, barHalfWidth)),
                                   y: max(barY, barHalfHeight + 4))
@@ -2056,6 +2386,13 @@ struct BoardPageEditor: View {
                         showRegionPalette.toggle()
                     }
                 }
+                if summary.hasTranslatableText
+                    || page.background.kind != .plain {
+                    regionButton(systemName: "character.book.closed",
+                                 title: "ترجمة") {
+                        startRegionTranslation(rect: rect, page: page)
+                    }
+                }
                 if summary.total > 0 {
                     regionButton(systemName: "doc.on.doc", title: "نسخ") {
                         if session.regionSelectionCopy(
@@ -3194,11 +3531,15 @@ struct BoardShapeGalleryView: View {
     }
 }
 
-/// يشغّل ترجمة آبل على الجهاز (iPadOS 18+) للنص المحدد بالإصبع.
+/// يشغّل ترجمة آبل على الجهاز (iPadOS 18+) عربياً ↔ إنجليزياً
+/// باتجاه تلقائي من لغة النص نفسه. prepareTranslation لا يعرض
+/// شيئاً إن كانت حزمة اللغة مثبّتة؛ وإن غابت يعرض نظام آبل
+/// تنزيلها مرة واحدة، وبدونه تفشل الترجمة دائماً.
 @available(iOS 18.0, *)
 private struct TranslationRunner: View {
     let source: String
     @Binding var result: String?
+    @Binding var failed: Bool
     @State private var config: TranslationSession.Configuration?
 
     var body: some View {
@@ -3206,16 +3547,22 @@ private struct TranslationRunner: View {
             .frame(width: 0, height: 0)
             .translationTask(config) { session in
                 do {
+                    try await session.prepareTranslation()
                     let response = try await session.translate(source)
                     result = response.targetText
+                    failed = false
                 } catch {
-                    result = "تعذّرت الترجمة على الجهاز. النص المحدد جاهز للنسخ أسفل."
+                    result = nil
+                    failed = true
                 }
             }
             .onAppear {
+                let arabic = BoardPageEditor.isMostlyArabic(source)
                 config = TranslationSession.Configuration(
-                    source: Locale.Language(identifier: "en"),
-                    target: Locale.Language(identifier: "ar"))
+                    source: Locale.Language(
+                        identifier: arabic ? "ar" : "en"),
+                    target: Locale.Language(
+                        identifier: arabic ? "en" : "ar"))
             }
     }
 }

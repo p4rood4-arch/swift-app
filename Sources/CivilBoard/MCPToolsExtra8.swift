@@ -350,6 +350,8 @@ extension MCPTools {
               let bi = session.documents[di].pages[pageIndex].extras.texts
                   .firstIndex(where: { $0.id == boxID }) else { return }
         session.documents[di].pages[pageIndex].extras.texts[bi].text = text
+        // استبدال كامل للنص: أنماط فقرات النص القديم لا تنطبق عليه.
+        session.documents[di].pages[pageIndex].extras.texts[bi].paragraphStyles = []
     }
 
     /// احتياط إن تعذّر بناء مسارات الحروف: إظهار تدريجي بإيقاع النطق.
