@@ -2,6 +2,8 @@ import SwiftUI
 import UIKit
 import Combine
 
+// Focus sessions tie deep-work timers to Omar's own study material.
+
 // MARK: - محرك التركيز (Focus Engine)
 // جلسات تركيز عميق على طريقة بومودورو لكن مربوطة بدراسة عمر نفسه:
 // Muse يبدأ الجلسة بموضوع الدرس، والتطبيق يحسب دقائق اليوم نحو هدف
